@@ -2,15 +2,9 @@
 
 module Nokogiri
   module Decorators
-    ###
-    # The Slop decorator implements method missing such that a methods may be
-    # used instead of XPath or CSS.  See Nokogiri.Slop
     module Slop
-      # The default XPath search context for Slop
       XPATH_PREFIX = "./"
 
-      ###
-      # look for node with +name+.  See Nokogiri.Slop
       def method_missing(name, *args, &block)
         if args.empty?
           list = xpath("#{XPATH_PREFIX}#{name.to_s.sub(/^_/, "")}")
@@ -21,6 +15,8 @@ module Nokogiri
           elsif hash[:xpath]
             conds = Array(hash[:xpath]).join(" and ")
             list = xpath("#{XPATH_PREFIX}#{name}[#{conds}]")
+          else
+            list = XML::NodeSet.new(document)
           end
         else
           list = xpath(
@@ -34,7 +30,6 @@ module Nokogiri
 
       def respond_to_missing?(name, include_private = false)
         list = xpath("#{XPATH_PREFIX}#{name.to_s.sub(/^_/, "")}")
-
         !list.empty?
       end
     end

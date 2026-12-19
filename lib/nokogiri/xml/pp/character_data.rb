@@ -2,7 +2,6 @@
 
 module Nokogiri
   module XML
-    # :nodoc: all
     module PP
       module CharacterData
         def pretty_print(pp)

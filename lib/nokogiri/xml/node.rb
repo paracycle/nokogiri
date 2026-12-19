@@ -1,311 +1,516 @@
-# encoding: utf-8
 # frozen_string_literal: true
 
 require "stringio"
 
 module Nokogiri
   module XML
-    # \Class XML::Node defines many methods and constants
-    # that are important for working with an \XML document.
-    #
-    # XML::Node itself includes modules that add still more methods and constants:
-    #
-    # - Nokogiri::XML::Searchable
-    # - Ruby core's {Enumerable}[https://docs.ruby-lang.org/en/master/Enumerable.html]
-    #
-    # == Node Hierarchy
-    #
-    # Each of the following classes is, directly or indirectly, a subclass of XML::Node,
-    # and so inherits all the methods and constants mentioned above:
-    #
-    # - Nokogiri::XML::Attr
-    # - Nokogiri::XML::AttributeDecl
-    # - Nokogiri::XML::CharacterData
-    #   - Nokogiri::XML::Comment
-    #   - Nokogiri::XML::Text
-    #     - Nokogiri::XML::CDATA
-    # - Nokogiri::XML::DTD
-    # - Nokogiri::XML::Document
-    # - Nokogiri::XML::DocumentFragment
-    # - Nokogiri::XML::Element
-    # - Nokogiri::XML::ElementDecl
-    # - Nokogiri::XML::EntityDecl
-    # - Nokogiri::XML::EntityReference
-    # - Nokogiri::XML::ProcessingInstruction
-    #
-    # == About the Examples
-    #
-    # Examples on this page may assume that certain setup code has been executed.
-    #
-    #   :include: doc/examples/bookstore_setup.rb
-    #
-    #    # == Attributes
-    #
-    # A Nokogiri::XML::Node may be treated similarly to a hash with regard to attributes. For
-    # example:
-    #
-    #   node = Nokogiri::XML::DocumentFragment.parse("<a href='#foo' id='link'>link</a>").at_css("a")
-    #   node.to_html # => "<a href=\"#foo\" id=\"link\">link</a>"
-    #   node['href'] # => "#foo"
-    #   node.keys # => ["href", "id"]
-    #   node.values # => ["#foo", "link"]
-    #   node['class'] = 'green' # => "green"
-    #   node.to_html # => "<a href=\"#foo\" id=\"link\" class=\"green\">link</a>"
-    #
-    # See the method group entitled Node@Working+With+Node+Attributes for the full set of methods.
-    #
-    # == Navigation
-    #
-    # Nokogiri::XML::Node also has methods that let you move around your tree:
-    #
-    # [#parent, #children, #next, #previous]
-    #   Navigate up, down, or through siblings.
-    #
-    # See the method group entitled Node@Traversing+Document+Structure for the full set of methods.
-    #
-    # == Serialization
-    #
-    # When printing or otherwise emitting a document or a node (and its subtree), there are a few
-    # methods you might want to use:
-    #
-    # [#content, #text, #inner_text, #to_str]
-    #   These methods will all **emit plaintext**,
-    #   meaning that entities will be replaced (e.g., +&lt;+ will be replaced with +<+), meaning
-    #   that any sanitizing will likely be un-done in the output.
-    #
-    # [#to_s, #to_xml, #to_html, #inner_html]
-    #   These methods will all **emit properly-escaped markup**, meaning that it's suitable for
-    #   consumption by browsers, parsers, etc.
-    #
-    # See the method group entitled Node@Serialization+and+Generating+Output for the full set of methods.
-    #
-    # == Searching
-    #
-    # You may search this node's subtree using methods like #xpath and #css.
-    #
-    # See the method group entitled Node@Searching+via+XPath+or+CSS+Queries for the full set of methods.
-    #
     class Node
       include Nokogiri::XML::PP::Node
       include Nokogiri::XML::Searchable
       include Nokogiri::ClassResolver
       include Enumerable
 
-      # Element node type, see Nokogiri::XML::Node#element?
-      ELEMENT_NODE = 1
-      # Attribute node type
-      ATTRIBUTE_NODE = 2
-      # Text node type, see Nokogiri::XML::Node#text?
-      TEXT_NODE = 3
-      # CDATA node type, see Nokogiri::XML::Node#cdata?
+      ELEMENT_NODE       = 1
+      ATTRIBUTE_NODE     = 2
+      TEXT_NODE          = 3
       CDATA_SECTION_NODE = 4
-      # Entity reference node type
-      ENTITY_REF_NODE = 5
-      # Entity node type
-      ENTITY_NODE = 6
-      # PI node type
-      PI_NODE = 7
-      # Comment node type, see Nokogiri::XML::Node#comment?
-      COMMENT_NODE = 8
-      # Document node type, see Nokogiri::XML::Node#xml?
-      DOCUMENT_NODE = 9
-      # Document type node type
+      ENTITY_REF_NODE    = 5
+      ENTITY_NODE        = 6
+      PI_NODE            = 7
+      COMMENT_NODE       = 8
+      DOCUMENT_NODE      = 9
       DOCUMENT_TYPE_NODE = 10
-      # Document fragment node type
       DOCUMENT_FRAG_NODE = 11
-      # Notation node type
-      NOTATION_NODE = 12
-      # HTML document node type, see Nokogiri::XML::Node#html?
+      NOTATION_NODE      = 12
       HTML_DOCUMENT_NODE = 13
-      # DTD node type
-      DTD_NODE = 14
-      # Element declaration type
-      ELEMENT_DECL = 15
-      # Attribute declaration type
-      ATTRIBUTE_DECL = 16
-      # Entity declaration type
-      ENTITY_DECL = 17
-      # Namespace declaration type
-      NAMESPACE_DECL = 18
-      # XInclude start type
-      XINCLUDE_START = 19
-      # XInclude end type
-      XINCLUDE_END = 20
-      # DOCB document node type
+      DTD_NODE           = 14
+      ELEMENT_DECL       = 15
+      ATTRIBUTE_DECL     = 16
+      ENTITY_DECL        = 17
+      NAMESPACE_DECL     = 18
+      XINCLUDE_START     = 19
+      XINCLUDE_END       = 20
       DOCB_DOCUMENT_NODE = 21
 
-      #
-      # :call-seq:
-      #   new(name, document) -> Nokogiri::XML::Node
-      #   new(name, document) { |node| ... } -> Nokogiri::XML::Node
-      #
-      # Create a new node with +name+ that belongs to +document+.
-      #
-      # If you intend to add a node to a document tree, it's likely that you will prefer one of the
-      # Nokogiri::XML::Node methods like #add_child, #add_next_sibling, #replace, etc. which will
-      # both create an element (or subtree) and place it in the document tree.
-      #
-      # Another alternative, if you are concerned about performance, is
-      # Nokogiri::XML::Document#create_element which accepts additional arguments for contents or
-      # attributes but (like this method) avoids parsing markup.
-      #
-      # [Parameters]
-      # - +name+ (String)
-      # - +document+ (Nokogiri::XML::Document) The document to which the the returned node will belong.
-      # [Yields] Nokogiri::XML::Node
-      # [Returns] Nokogiri::XML::Node
-      #
-      def initialize(name, document)
-        # This is intentionally empty, and sets the method signature for subclasses.
+      XML_NS_URI = "http://www.w3.org/XML/1998/namespace"
+
+      IMPLIED_XPATH_CONTEXTS = [".//"].freeze # :nodoc:
+      DECONSTRUCT_KEYS = [:name, :attributes, :children, :namespace, :content, :elements, :inner_html].freeze # :nodoc:
+      DECONSTRUCT_METHODS = { attributes: :attribute_nodes }.freeze # :nodoc:
+
+      # Shape-stable initialization of ALL 13 core instance variables in one fixed order.
+      # Every Node subclass MUST call _init_node first so ZJIT maintains monomorphic shapes.
+      def _init_node(doc, node_type, name, content, line)
+        @document     = doc
+        @node_type    = node_type
+        @name         = name
+        @parent       = nil
+        @first_child  = nil
+        @last_child   = nil
+        @prev_sibling = nil
+        @next_sibling = nil
+        @content      = content
+        @attrs        = nil
+        @namespace    = nil
+        @ns_defs      = nil
+        @line         = line
+        self
       end
 
-      #
-      # :call-seq:
-      #   dup → Nokogiri::XML::Node
-      #   dup(level) → Nokogiri::XML::Node
-      #   dup(level, new_parent_doc) → Nokogiri::XML::Node
-      #
-      # Duplicate this node.
-      #
-      # [Parameters]
-      # - +level+ (optional Integer). 0 is a shallow copy, 1 (the default) is a deep copy.
-      # - +new_parent_doc+ (optional Nokogiri::XML::Document)
-      #   The new node's parent Document. Defaults to the the Document of the current node.
-      # [Returns] The new Nokogiri::XML::Node
-      #
-      def dup(level = 1, new_parent_doc = document)
-        super().initialize_copy_with_args(self, level, new_parent_doc)
+      # Fast internal accessors using VM_METHOD_TYPE_IVAR / VM_METHOD_TYPE_ATTRSET so ZJIT
+      # compiles every read/write directly to an inline LoadField/StoreField with zero call frames.
+      %i[document node_type name parent first_child last_child prev_sibling next_sibling content attrs namespace ns_defs line].each do |iv|
+        attr_reader iv
+        attr_writer iv
+        alias_method :"_#{iv}", iv
+        alias_method :"_#{iv}=", :"#{iv}="
+        remove_method iv, :"#{iv}="
       end
 
-      #
-      # :call-seq:
-      #   clone → Nokogiri::XML::Node
-      #   clone(level) → Nokogiri::XML::Node
-      #   clone(level, new_parent_doc) → Nokogiri::XML::Node
-      #
-      # Clone this node.
-      #
-      # [Parameters]
-      # - +level+ (optional Integer). 0 is a shallow copy, 1 (the default) is a deep copy.
-      # - +new_parent_doc+
-      #   The new node's parent Document. Defaults to the the Document of the current node.
-      # [Returns] The new Nokogiri::XML::Node
-      #
-      def clone(level = 1, new_parent_doc = document)
-        super().initialize_copy_with_args(self, level, new_parent_doc)
+      class << self
+        def new(name, doc_or_node, *rest, &block)
+          if doc_or_node.is_a?(Node) && !doc_or_node.is_a?(Document)
+            warn("Passing a Node as the second parameter to Node.new is deprecated. Please pass a Document instead, or prefer an alternative constructor like Node#add_child. This will become an error in Nokogiri v1.17.0.", uplevel: 1, category: :deprecated)
+          end
+          doc = _extract_document(doc_or_node)
+          klass = equal?(Node) ? Element : self
+          node = klass.allocate
+          node._init_node(doc, Node::ELEMENT_NODE, name.to_s, nil, 0)
+          node.send(:initialize, name, doc, *rest)
+          doc.decorate(node) if doc._has_decorators?
+          yield node if block_given?
+          node
+        end
+
+        def _extract_document(doc_or_node)
+          if doc_or_node.is_a?(Document)
+            doc_or_node
+          elsif doc_or_node.is_a?(Node)
+            doc_or_node.document
+          else
+            raise ArgumentError, "Expected a Nokogiri::XML::Document or Nokogiri::XML::Node, got #{doc_or_node.class}"
+          end
+        end
       end
 
-      ###
-      # Decorate this node with the decorators set up in this node's Document
+      def initialize(_name, _document, *_rest)
+        # Hook for user subclasses
+      end
+
+      # Ultra-fast parser child append: monomorphic, zero allocations, zero coercion
+      def _append_child_fast(child)
+        child._parent = self
+        last = @last_child
+        if last
+          last._next_sibling = child
+          child._prev_sibling = last
+          @last_child = child
+        else
+          @first_child = child
+          @last_child = child
+        end
+        child
+      end
+
+      def data_ptr?
+        true
+      end
+
+      def pointer_id
+        object_id
+      end
+
+      alias_method :document, :_document
+      alias_method :node_type, :_node_type
+      alias_method :type, :_node_type
+      alias_method :node_name, :_name
+      alias_method :name, :_name
+
+      def node_name=(string)
+        @name = string.to_s
+      end
+      alias_method :name=, :node_name=
+
+      alias_method :line, :_line
+
+      def line=(num)
+        unless num.is_a?(Integer)
+          raise TypeError, "no implicit conversion of #{num.class} into Integer"
+        end
+        @line = num
+      end
+
+      alias_method :parent, :_parent
+
+      def parent=(parent_node)
+        parent_node.add_child(self)
+      end
+
+      alias_method :child, :_first_child
+      alias_method :first_child, :_first_child
+      alias_method :last_child, :_last_child
+      alias_method :next_sibling, :_next_sibling
+      alias_method :next, :_next_sibling
+      alias_method :previous_sibling, :_prev_sibling
+      alias_method :previous, :_prev_sibling
+
+      def first_element_child
+        c = @first_child
+        while c
+          return c if c._node_type == ELEMENT_NODE
+          c = c._next_sibling
+        end
+        nil
+      end
+
+      def last_element_child
+        c = @last_child
+        while c
+          return c if c._node_type == ELEMENT_NODE
+          c = c._prev_sibling
+        end
+        nil
+      end
+
+      def next_element
+        c = @next_sibling
+        while c
+          return c if c._node_type == ELEMENT_NODE
+          c = c._next_sibling
+        end
+        nil
+      end
+
+      def previous_element
+        c = @prev_sibling
+        while c
+          return c if c._node_type == ELEMENT_NODE
+          c = c._prev_sibling
+        end
+        nil
+      end
+
+      def children
+        arr = []
+        c = @first_child
+        doc = @document
+        while c
+          arr << c
+          doc._pin_node_in_cache(c) if c._node_type == TEXT_NODE && doc && c.blank?
+          c = c._next_sibling
+        end
+        NodeSet._from_array(doc, arr)
+      end
+
+      def element_children
+        arr = []
+        c = @first_child
+        while c
+          arr << c if c._node_type == ELEMENT_NODE
+          c = c._next_sibling
+        end
+        NodeSet._from_array(@document, arr)
+      end
+      alias_method :elements, :element_children
+
+      def ancestors(selector = nil)
+        return NodeSet.new(@document) unless respond_to?(:parent)
+
+        p = @parent
+        return NodeSet.new(@document) unless p
+
+        parents = []
+        while p
+          parents << p
+          break unless p.respond_to?(:parent)
+          p = p._parent
+        end
+
+        return NodeSet._from_array(@document, parents) unless selector
+
+        root_ancestor = parents.last
+        search_results = root_ancestor.search(selector)
+        NodeSet._from_array(@document, parents.find_all { |anc| search_results.include?(anc) })
+      end
+
+      # Zero-allocation iterative post-order traversal matching upstream semantics
+      def traverse
+        return to_enum(:traverse) unless block_given?
+
+        child = @first_child
+        unless child
+          yield self
+          return self
+        end
+
+        cur = child
+        while true
+          kc = cur.class
+          if XML::Text.equal?(kc)
+            nxt = cur._next_sibling
+            par = cur._parent
+            yield cur
+            if nxt
+              cur = nxt
+              next
+            end
+          elsif XML::Element.equal?(kc)
+            c = cur._first_child
+            if c
+              cur = c
+              next
+            end
+            nxt = cur._next_sibling
+            par = cur._parent
+            yield cur
+            if nxt
+              cur = nxt
+              next
+            end
+          else
+            c = cur._first_child
+            if c
+              cur = c
+              next
+            end
+            nxt = cur._next_sibling
+            par = cur._parent
+            yield cur
+            if nxt
+              cur = nxt
+              next
+            end
+          end
+
+          # Walk up ancestors yielding each completed parent
+          cur = par
+          while cur
+            if cur.equal?(self)
+              yield self
+              return self
+            end
+            kc = cur.class
+            if XML::Element.equal?(kc)
+              nxt = cur._next_sibling
+              par = cur._parent
+            else
+              nxt = cur._next_sibling
+              par = cur._parent
+            end
+            yield cur
+            if nxt
+              cur = nxt
+              break
+            end
+            cur = par
+          end
+          return self unless cur
+        end
+      end
+
+      def accept(visitor)
+        visitor.visit(self)
+      end
+
+      # Node type predicates (monomorphic integer == checks)
+      def element?
+        @node_type == ELEMENT_NODE
+      end
+      alias_method :elem?, :element?
+
+      def text?
+        @node_type == TEXT_NODE
+      end
+
+      def cdata?
+        @node_type == CDATA_SECTION_NODE
+      end
+
+      def comment?
+        @node_type == COMMENT_NODE
+      end
+
+      def processing_instruction?
+        @node_type == PI_NODE
+      end
+
+      def xml?
+        @node_type == DOCUMENT_NODE
+      end
+
+      def html?
+        @node_type == HTML_DOCUMENT_NODE
+      end
+
+      def document?
+        @node_type == DOCUMENT_NODE || @node_type == HTML_DOCUMENT_NODE || is_a?(XML::Document)
+      end
+
+      def fragment?
+        @node_type == DOCUMENT_FRAG_NODE
+      end
+
+      def read_only?
+        t = @node_type
+        t == NOTATION_NODE || t == ENTITY_NODE || t == ENTITY_DECL
+      end
+
+      def blank?
+        t = @node_type
+        if t == TEXT_NODE || t == CDATA_SECTION_NODE
+          s = @content
+          return true if s.nil? || s.empty?
+          i = 0
+          len = s.bytesize
+          while i < len
+            b = s.getbyte(i)
+            return false unless b == 32 || b == 9 || b == 10 || b == 13
+            i += 1
+          end
+          true
+        else
+          false
+        end
+      end
+
+      def description
+        return nil if @document.xml?
+        HTML4::ElementDescription[name]
+      end
+
       def decorate!
-        document.decorate(self)
+        @document.decorate(self) if @document
       end
 
-      # :section: Manipulating Document Structure
+      # Content extraction: 0-alloc fast path for leaf nodes and single-text-child elements
+      def content
+        t = @node_type
+        if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == COMMENT_NODE || t == PI_NODE || t == ATTRIBUTE_NODE
+          @content || ""
+        elsif t == ENTITY_REF_NODE
+          @content || ""
+        else
+          fc = @first_child
+          return "" unless fc
 
-      # :call-seq:
-      #   add_child(object) -> Node or NodeSet
-      #
-      # Appends specified Nodes to the children of +self+;
-      # each appended Node has +self+ as its #parent value,
-      # and <tt>self.document</tt> as its #document value.
-      #
-      # [Arguments]
-      #
-      # - +object+ (Node, NodeSet, DocumentFragment, String):
-      #   Specifies the Node objects to be appended;
-      #   the Nodes may be in the same Document or DocumentFragment as +self+,
-      #   or in a different one.
-      #
-      # [Returns]
-      #
-      # - The given +object+, if +object+ is a Node or a NodeSet
-      # - A new NodeSet, if +object+ is a DocumentFragment or String.
-      #
-      # When +object+ is a Node,
-      # moves it to become the last child of +self+;
-      # returns +object+:
-      #
-      #   src_xml = '<src_root><src_parent><src_child/></src_parent></src_root>'
-      #   src_doc = Nokogiri::XML::Document.parse(src_xml)
-      #   src_parent_node = src_doc.at_xpath('//src_parent')
-      #   dst_xml = '<dst_root><dst_parent><dst_child/></dst_parent></dst_root>'
-      #   dst_doc = Nokogiri::XML::Document.parse(dst_xml)
-      #   dst_parent_node = dst_doc.root
-      #   node_to_move = src_doc.at_xpath('//src_child')
-      #   # Before.
-      #   src_parent_node.children.map {|child| child.name } # => ["src_child"]
-      #   dst_parent_node.children.map {|child| child.name } # => ["dst_parent"]
-      #   node_to_move.parent.name                           # => "src_parent"
-      #   # Move the node.
-      #   dst_parent_node.add_child(node_to_move)
-      #   # After.
-      #   src_parent_node.children.map {|child| child.name } # => []
-      #   dst_parent_node.children.map {|child| child.name } # => ["dst_parent", "src_child"]
-      #   node_to_move.parent.name                           # => "dst_root"
-      #
-      # When +object+ is a NodeSet,
-      # appends each of its nodes to the children of +self+;
-      # returns +object+:
-      #
-      #   src_xml = '<src_root><foo/><bar/></src_root>'
-      #   src_doc = Nokogiri::XML::Document.parse(src_xml)
-      #   nodeset_to_move = src_doc.root.children
-      #   nodeset_to_move.class                          # => Nokogiri::XML::NodeSet
-      #   dst_doc = Nokogiri::XML::Document.parse('<dst_root><baz/></dst_root>')
-      #   dst_node = dst_doc.root
-      #   # Before.
-      #   nodeset_to_move.map {|node| node.name }        # => ["foo", "bar"]
-      #   nodeset_to_move.map {|node| node.parent.name } # => ["src_root", "src_root"]
-      #   dst_node.children.map {|child| child.name }    # => ["baz"]
-      #   # Move the nodeset.
-      #   dst_node.add_child(nodeset_to_move)
-      #   # After.
-      #   nodeset_to_move.map {|node| node.name }        # => ["foo", "bar"]
-      #   nodeset_to_move.map {|node| node.parent.name } # => ["dst_root", "dst_root"]
-      #   dst_node.children.map {|child| child.name }    # => ["baz", "foo", "bar"]
-      #
-      # When +object+ is a DocumentFragment,
-      # creates a NodeSet object from the DocumentFragment;
-      # appends each of its nodes to the children of +self+;
-      # returns the NodeSet:
-      #
-      #   src_xml = '<foo/><bar/>'
-      #   src_frag = Nokogiri::XML::DocumentFragment.parse(src_xml)
-      #   dst_xml = '<dst_root><baz/></dst_root>'
-      #   dst_doc = Nokogiri::XML::Document.parse(dst_xml)
-      #   dst_node = dst_doc.root
-      #   # Before.
-      #   src_frag.children.map {|child| child.name }        # => ["foo", "bar"]
-      #   src_frag.children.map {|child| child.parent.name } # => ["#document-fragment", "#document-fragment"]
-      #   dst_node.children.map {|child| child.name }        # => ["baz"]
-      #   # Move the fragment.
-      #   dst_node.add_child(src_frag)
-      #   # After.
-      #   src_frag.children.map {|child| child.name }        # => []
-      #   dst_node.children.map {|child| child.name }        # => ["baz", "foo", "bar"]
-      #   dst_node.children.map {|child| child.parent.name } # => ["dst_root", "dst_root", "dst_root"]
-      #
-      # When +object+ is a String,
-      # creates a NodeSet object from the string;
-      # appends each of its nodes to the children of +self+;
-      # returns the NodeSet:
-      #
-      #   src_xml = '<foo/><bar/>'
-      #   dst_xml = '<dst_root><baz/></dst_root>'
-      #   dst_doc = Nokogiri::XML::Document.parse(dst_xml)
-      #   dst_node = dst_doc.root
-      #   # Before.
-      #   dst_node.children.map {|child| child.name }        # => ["baz"]
-      #   dst_node.children.map {|child| child.parent.name } # => ["dst_root"]
-      #   # Add the NodeSet created from src_xml.
-      #   dst_node.add_child(src_xml)
-      #   # After.
-      #   dst_node.children.map {|child| child.name }        # => ["baz", "foo", "bar"]
-      #   dst_node.children.map {|child| child.parent.name } # => ["dst_root", "dst_root", "dst_root"]
-      #
-      # Related: #<<, #after, #before, #children=, #prepend_child.
-      #
+          if fc.equal?(@last_child)
+            ft = fc._node_type
+            return fc._content || "" if ft == TEXT_NODE || ft == CDATA_SECTION_NODE
+          end
+
+          _extract_subtree_content
+        end
+      end
+      alias_method :inner_text, :content
+      alias_method :text, :content
+      alias_method :to_str, :content
+
+      def content=(string)
+        str = string.to_s
+        t = @node_type
+        if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == COMMENT_NODE || t == PI_NODE
+          @content = str
+        elsif t == ATTRIBUTE_NODE
+          @content = str
+          _sync_attr_to_parent
+        else
+          _unlink_all_children
+          _append_child_fast(Text._fast_new(@document, str, 0)) unless str.empty?
+        end
+        str
+      end
+
+      def native_content=(string)
+        str = string.to_s
+        t = @node_type
+        if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == COMMENT_NODE || t == PI_NODE
+          @content = str
+        elsif t == ATTRIBUTE_NODE
+          @content = _decode_entities_basic(str)
+          _sync_attr_to_parent
+        else
+          # Remove existing children and replace with decoded text/entity children
+          _unlink_all_children
+          unless str.empty?
+            decoded = _decode_entities_basic(str)
+            _append_child_fast(Text._fast_new(@document, decoded, 0))
+          end
+        end
+        str
+      end
+
+      def encode_special_chars(string)
+        str = string.to_s
+        Pure::Serializer.escape_text(str)
+      end
+
+      # Language attribute (xml:lang)
+      def lang
+        cur = self
+        while cur && cur._node_type == ELEMENT_NODE
+          val = cur._get_attr_with_ns_raw("lang", XML_NS_URI)
+          return val unless val.nil?
+          cur = cur._parent
+        end
+        nil
+      end
+
+      def lang=(value)
+        if value.nil?
+          attr = attribute_with_ns("lang", XML_NS_URI)
+          attr&.unlink
+          return nil
+        end
+        xml_ns = @document._xml_namespace
+        _set_attr_with_ns_raw("lang", value.to_s, xml_ns)
+        value
+      end
+
+      # --- Duplication / Cloning ---
+
+      def dup(level = 1, new_parent_doc = document)
+        Object.instance_method(:dup).bind_call(self).initialize_copy_with_args(self, level, new_parent_doc)
+      end
+
+      def clone(level = 1, new_parent_doc = document)
+        Object.instance_method(:clone).bind_call(self).initialize_copy_with_args(self, level, new_parent_doc)
+      end
+
+      # --- Tree Manipulation ---
+
+      def unlink
+        if @node_type == ATTRIBUTE_NODE
+          p = @parent
+          if p
+            p._remove_attr_node(self)
+            @parent = nil
+          end
+          return self
+        end
+
+        p = @parent
+        if p
+          prev_s = @prev_sibling
+          next_s = @next_sibling
+          if prev_s
+            prev_s._next_sibling = next_s
+          else
+            p._first_child = next_s
+          end
+          if next_s
+            next_s._prev_sibling = prev_s
+          else
+            p._last_child = prev_s
+          end
+          @parent = nil
+          @prev_sibling = nil
+          @next_sibling = nil
+          p._on_child_unlinked(self) if p._node_type == DOCUMENT_NODE || p._node_type == HTML_DOCUMENT_NODE
+        end
+        self
+      end
+      alias_method :remove, :unlink
+
       def add_child(node_or_tags)
         node_or_tags = coerce(node_or_tags)
         if node_or_tags.is_a?(XML::NodeSet)
@@ -316,20 +521,16 @@ module Nokogiri
         node_or_tags
       end
 
-      ###
-      # Add +node_or_tags+ as the first child of this Node.
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a ::DocumentFragment, a ::NodeSet, or a String
-      # containing markup.
-      #
-      # Returns the reparented node (if +node_or_tags+ is a Node), or NodeSet (if +node_or_tags+ is
-      # a DocumentFragment, NodeSet, or String).
-      #
-      # Also see related method +add_child+.
+      def <<(node_or_tags)
+        add_child(node_or_tags)
+        self
+      end
+
       def prepend_child(node_or_tags)
-        if (first = children.first)
-          # Mimic the error add_child would raise.
-          raise "Document already has a root node" if document? && !(node_or_tags.comment? || node_or_tags.processing_instruction?)
+        if (first = @first_child)
+          if document? && !(node_or_tags.respond_to?(:comment?) && (node_or_tags.comment? || node_or_tags.processing_instruction?))
+            raise "Document already has a root node"
+          end
 
           first.__send__(:add_sibling, :previous, node_or_tags)
         else
@@ -337,176 +538,34 @@ module Nokogiri
         end
       end
 
-      # :call-seq:
-      #   wrap(markup) -> self
-      #   wrap(node) -> self
-      #
-      # Wrap this Node with the node parsed from +markup+ or a dup of the +node+.
-      #
-      # [Parameters]
-      # - *markup* (String)
-      #   Markup that is parsed and used as the wrapper. This node's parent, if it exists, is used
-      #   as the context node for parsing; otherwise the associated document is used. If the parsed
-      #   fragment has multiple roots, the first root node is used as the wrapper.
-      # - *node* (Nokogiri::XML::Node)
-      #   An element that is `#dup`ed and used as the wrapper.
-      #
-      # [Returns] +self+, to support chaining.
-      #
-      # Also see NodeSet#wrap
-      #
-      # *Example* with a +String+ argument:
-      #
-      #   doc = Nokogiri::HTML5(<<~HTML)
-      #     <html><body>
-      #       <a>asdf</a>
-      #     </body></html>
-      #   HTML
-      #   doc.at_css("a").wrap("<div></div>")
-      #   doc.to_html
-      #   # => <html><head></head><body>
-      #   #      <div><a>asdf</a></div>
-      #   #    </body></html>
-      #
-      # *Example* with a +Node+ argument:
-      #
-      #   doc = Nokogiri::HTML5(<<~HTML)
-      #     <html><body>
-      #       <a>asdf</a>
-      #     </body></html>
-      #   HTML
-      #   doc.at_css("a").wrap(doc.create_element("div"))
-      #   doc.to_html
-      #   # <html><head></head><body>
-      #   #   <div><a>asdf</a></div>
-      #   # </body></html>
-      #
-      def wrap(node_or_tags)
-        case node_or_tags
-        when String
-          context_node = parent || document
-          new_parent = context_node.coerce(node_or_tags).first
-          if new_parent.nil?
-            raise "Failed to parse '#{node_or_tags}' in the context of a '#{context_node.name}' element"
-          end
-        when Node
-          new_parent = node_or_tags.dup
-        else
-          raise ArgumentError, "Requires a String or Node argument, and cannot accept a #{node_or_tags.class}"
-        end
-
-        if parent
-          add_next_sibling(new_parent)
-        else
-          new_parent.unlink
-        end
-        new_parent.add_child(self)
-
-        self
-      end
-
-      ###
-      # Add +node_or_tags+ as a child of this Node.
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a ::DocumentFragment, a ::NodeSet, or a String
-      # containing markup.
-      #
-      # Returns +self+, to support chaining of calls (e.g., root << child1 << child2)
-      #
-      # Also see related method +add_child+.
-      def <<(node_or_tags)
-        add_child(node_or_tags)
-        self
-      end
-
-      ###
-      # Insert +node_or_tags+ before this Node (as a sibling).
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a ::DocumentFragment, a ::NodeSet, or a String
-      # containing markup.
-      #
-      # Returns the reparented node (if +node_or_tags+ is a Node), or NodeSet (if +node_or_tags+ is
-      # a DocumentFragment, NodeSet, or String).
-      #
-      # Also see related method +before+.
       def add_previous_sibling(node_or_tags)
-        raise ArgumentError,
-          "A document may not have multiple root nodes." if parent&.document? && !(node_or_tags.comment? || node_or_tags.processing_instruction?)
+        if @parent&.document? && !(node_or_tags.respond_to?(:comment?) && (node_or_tags.comment? || node_or_tags.processing_instruction?))
+          raise ArgumentError, "A document may not have multiple root nodes."
+        end
 
         add_sibling(:previous, node_or_tags)
       end
+      alias_method :previous=, :add_previous_sibling
 
-      ###
-      # Insert +node_or_tags+ after this Node (as a sibling).
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a ::DocumentFragment, a ::NodeSet, or a String
-      # containing markup.
-      #
-      # Returns the reparented node (if +node_or_tags+ is a Node), or NodeSet (if +node_or_tags+ is
-      # a DocumentFragment, NodeSet, or String).
-      #
-      # Also see related method +after+.
       def add_next_sibling(node_or_tags)
-        raise ArgumentError,
-          "A document may not have multiple root nodes." if parent&.document? && !(node_or_tags.comment? || node_or_tags.processing_instruction?)
+        if @parent&.document? && !(node_or_tags.respond_to?(:comment?) && (node_or_tags.comment? || node_or_tags.processing_instruction?))
+          raise ArgumentError, "A document may not have multiple root nodes."
+        end
 
         add_sibling(:next, node_or_tags)
       end
+      alias_method :next=, :add_next_sibling
 
-      ####
-      # Insert +node_or_tags+ before this node (as a sibling).
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a ::DocumentFragment, a ::NodeSet, or a String
-      # containing markup.
-      #
-      # Returns +self+, to support chaining of calls.
-      #
-      # Also see related method +add_previous_sibling+.
       def before(node_or_tags)
         add_previous_sibling(node_or_tags)
         self
       end
 
-      ####
-      # Insert +node_or_tags+ after this node (as a sibling).
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a Nokogiri::XML::DocumentFragment, or a String
-      # containing markup.
-      #
-      # Returns +self+, to support chaining of calls.
-      #
-      # Also see related method +add_next_sibling+.
       def after(node_or_tags)
         add_next_sibling(node_or_tags)
         self
       end
 
-      ####
-      # Set the content for this Node to +node_or_tags+.
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a Nokogiri::XML::DocumentFragment, or a String
-      # containing markup.
-      #
-      # ⚠️️️ Please note that despite the name, this method will *not* always parse a String argument
-      # as HTML. A String argument will be parsed with the +DocumentFragment+ parser related to this
-      # node's document.
-      #
-      # For example, if the document is an HTML4::Document then the string will be parsed as HTML4
-      # using HTML4::DocumentFragment; but if the document is an XML::Document then it will
-      # parse the string as XML using XML::DocumentFragment.
-      #
-      # Also see related method +children=+
-      def inner_html=(node_or_tags)
-        self.children = node_or_tags
-      end
-
-      ####
-      # Set the content for this Node +node_or_tags+
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a Nokogiri::XML::DocumentFragment, or a String
-      # containing markup.
-      #
-      # Also see related method +inner_html=+
       def children=(node_or_tags)
         node_or_tags = coerce(node_or_tags)
         children.unlink
@@ -517,31 +576,21 @@ module Nokogiri
         end
       end
 
-      ####
-      # Replace this Node with +node_or_tags+.
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a ::DocumentFragment, a ::NodeSet, or a String
-      # containing markup.
-      #
-      # Returns the reparented node (if +node_or_tags+ is a Node), or NodeSet (if +node_or_tags+ is
-      # a DocumentFragment, NodeSet, or String).
-      #
-      # Also see related method +swap+.
-      def replace(node_or_tags)
-        raise("Cannot replace a node with no parent") unless parent
+      def inner_html=(node_or_tags)
+        self.children = node_or_tags
+      end
 
-        # We cannot replace a text node directly, otherwise libxml will return
-        # an internal error at parser.c:13031, I don't know exactly why
-        # libxml is trying to find a parent node that is an element or document
-        # so I can't tell if this is bug in libxml or not. issue #775.
+      def replace(node_or_tags)
+        raise("Cannot replace a node with no parent") unless @parent
+
         if text?
-          replacee = Nokogiri::XML::Node.new("dummy", document)
+          replacee = Nokogiri::XML::Node.new("dummy", @document)
           add_previous_sibling_node(replacee)
           unlink
           return replacee.replace(node_or_tags)
         end
 
-        node_or_tags = parent.coerce(node_or_tags)
+        node_or_tags = @parent.coerce(node_or_tags)
 
         if node_or_tags.is_a?(XML::NodeSet)
           node_or_tags.each { |n| add_previous_sibling(n) }
@@ -552,596 +601,243 @@ module Nokogiri
         node_or_tags
       end
 
-      ####
-      # Swap this Node for +node_or_tags+
-      #
-      # +node_or_tags+ can be a Nokogiri::XML::Node, a ::DocumentFragment, a ::NodeSet, or a String
-      # Containing markup.
-      #
-      # Returns self, to support chaining of calls.
-      #
-      # Also see related method +replace+.
       def swap(node_or_tags)
         replace(node_or_tags)
         self
       end
 
-      ####
-      # call-seq:
-      #   content=(input)
-      #
-      # Set the content of this node to +input+.
-      #
-      # [Parameters]
-      # - +input+ (String) The new content for this node. Input is considered to be raw content, and
-      #   so will be entity-escaped in the final DOM string.
-      #
-      # [Example]
-      # Note how entities are handled:
-      #
-      #   doc = Nokogiri::HTML::Document.parse(<<~HTML)
-      #     <html>
-      #       <body>
-      #         <div id="first">asdf</div>
-      #         <div id="second">asdf</div>
-      #   HTML
-      #
-      #   text_node = doc.at_css("div#first").children.first
-      #   div_node = doc.at_css("div#second")
-      #
-      #   value = "You &amp; Me"
-      #
-      #   text_node.content = value
-      #   div_node.content = value
-      #
-      #   doc.css("div").to_html
-      #   # => "<div id=\"first\">You &amp;amp; Me</div>
-      #   #     <div id=\"second\">You &amp;amp; Me</div>"
-      #
-      # For content that is already entity-escaped, use CGI::unescapeHTML to decode it:
-      #
-      #   text_node.content = CGI::unescapeHTML(value)
-      #   div_node.content = CGI::unescapeHTML(value)
-      #
-      #   doc.css("div").to_html
-      #   # => "<div id=\"first\">You &amp; Me</div>
-      #   #     <div id=\"second\">You &amp; Me</div>"
-      #
-      # See also: #native_content=
-      #
-      def content=(string)
-        self.native_content = encode_special_chars(string.to_s)
-      end
-
-      ###
-      # Set the parent Node for this Node
-      def parent=(parent_node)
-        parent_node.add_child(self)
-      end
-
-      ###
-      # Adds a default namespace supplied as a string +url+ href, to self.
-      # The consequence is as an xmlns attribute with supplied argument were
-      # present in parsed XML.  A default namespace set with this method will
-      # now show up in #attributes, but when this node is serialized to XML an
-      # "xmlns" attribute will appear. See also #namespace and #namespace=
-      def default_namespace=(url)
-        add_namespace_definition(nil, url)
-      end
-
-      ###
-      # Set the namespace of this node to the Namespace object +ns+, which must belong to this
-      # node's document. Pass +nil+ to remove the node's namespace.
-      #
-      # If no declaration of the namespace's prefix is in scope on this node, a declaration of
-      # +ns+ is added to this node.
-      #
-      # To declare a prefixed namespace without putting this node in it, use #add_namespace_definition.
-      def namespace=(ns)
-        return set_namespace(ns) if ns.nil?
-
-        unless Nokogiri::XML::Namespace === ns
-          raise TypeError, "#{ns.class} can't be coerced into Nokogiri::XML::Namespace"
-        end
-        if ns.document != document
-          raise ArgumentError, "namespace must be declared on the same document"
-        end
-
-        set_namespace(ns)
-      end
-
-      XINCLUDE_NAMESPACES = {
-        "xi2001" => "http://www.w3.org/2001/XInclude",
-        "xi2003" => "http://www.w3.org/2003/XInclude",
-      }.freeze
-      private_constant :XINCLUDE_NAMESPACES
-
-      # Every top-level <xi:include> in the subtree, in either XInclude namespace, excluding
-      # includes nested inside another include's fallback (libxml2 only expands those if the
-      # parent include fails).
-      XINCLUDE_QUERY =
-        "descendant-or-self::xi2001:include[not(ancestor::xi2001:include) and not(ancestor::xi2003:include)] | " \
-        "descendant-or-self::xi2003:include[not(ancestor::xi2001:include) and not(ancestor::xi2003:include)]"
-      private_constant :XINCLUDE_QUERY
-
-      ###
-      # :call-seq:
-      #   do_xinclude(options = ParseOptions::DEFAULT_XML, safe_copy: true) → self
-      #   do_xinclude(options = ParseOptions::DEFAULT_XML, safe_copy: true) { |options| ... } → self
-      #
-      # Do XInclude substitution on the subtree below this node, replacing each +<xi:include>+ with
-      # the content it references.
-      #
-      # [Parameters]
-      # - +options+ (Nokogiri::XML::ParseOptions) The parser options for the substitution. (default
-      #   +ParseOptions::DEFAULT_XML+)
-      #
-      # [Optional Keyword Arguments]
-      # - +safe_copy:+ (Boolean) Operate on a defensive copy of each +<xi:include>+ element, to
-      #   prevent libxml2 from freeing memory that is bound to live Ruby objects. (default +true+)
-      #
-      #   When +true+, each +<xi:include>+ is processed on an unwrapped copy of itself, so libxml2
-      #   frees the copy while the original node is unlinked from the document and kept alive. This
-      #   prevents a use-after-free when the +<xi:include>+ node, or any of its descendants or
-      #   namespaces, has already been exposed to Ruby; as a consequence such a wrapped node ends up
-      #   detached from the document rather than removed or converted in place.
-      #
-      #   When +false+, the document is processed in place. This is faster but only safe when nothing
-      #   in the subtree has been exposed to Ruby (for example, immediately after parsing), which is
-      #   why Document.parse uses it.
-      #
-      #   This option has no effect on the pure-Java backend, which performs XInclude substitution
-      #   during parsing.
-      #
-      # [Yields]
-      #   If a block is given, a Nokogiri::XML::ParseOptions object initialized from +options+ is
-      #   yielded to it, which can be configured before substitution.
-      #
-      # [Returns] +self+ (Nokogiri::XML::Node)
-      def do_xinclude(options = XML::ParseOptions::DEFAULT_XML, safe_copy: true)
-        options = Nokogiri::XML::ParseOptions.new(options) if Integer === options
-        yield options if block_given?
-
-        if safe_copy && Nokogiri.uses_libxml?
-          xpath(XINCLUDE_QUERY, XINCLUDE_NAMESPACES).each do |include_node|
-            include_node.safe_process_xinclude(options.to_i)
+      def wrap(node_or_tags)
+        case node_or_tags
+        when String
+          context_node = @parent || @document
+          new_parent = context_node.coerce(node_or_tags).first
+          if new_parent.nil?
+            raise "Failed to parse '#{node_or_tags}' in the context of a '#{context_node.name}' element"
           end
+        when Node
+          new_parent = node_or_tags.dup
         else
-          process_xincludes(options.to_i)
+          raise ArgumentError, "Requires a String or Node argument, and cannot accept a #{node_or_tags.class}"
         end
 
+        if @parent
+          add_next_sibling(new_parent)
+        else
+          new_parent.unlink
+        end
+        new_parent.add_child(self)
         self
       end
 
-      alias_method :next, :next_sibling
-      alias_method :previous, :previous_sibling
-      alias_method :next=, :add_next_sibling
-      alias_method :previous=, :add_previous_sibling
-      alias_method :remove, :unlink
-      alias_method :name=, :node_name=
-      alias_method :add_namespace, :add_namespace_definition
+      # --- Attributes (compact flat array: [name, value, ns, attr_obj, ...] stride 4) ---
 
-      # :section:
-
-      alias_method :inner_text, :content
-      alias_method :text, :content
-      alias_method :to_str, :content
-      alias_method :name, :node_name
-      alias_method :type, :node_type
-      alias_method :elements, :element_children
-
-      # :section: Working With Node Attributes
-
-      # :call-seq: [](name) → (String, nil)
-      #
-      # Fetch an attribute from this node.
-      #
-      # ⚠️️️ Note that attributes with namespaces cannot be accessed with this method. To access
-      # namespaced attributes, use #attribute_with_ns.
-      #
-      # [Returns] (String, nil) value of the attribute +name+, or +nil+ if no matching attribute exists
-      #
-      # *Example*
-      #
-      #   doc = Nokogiri::XML("<root><child size='large' class='big wide tall'/></root>")
-      #   child = doc.at_css("child")
-      #   child["size"] # => "large"
-      #   child["class"] # => "big wide tall"
-      #
-      # *Example:* Namespaced attributes will not be returned.
-      #
-      # ⚠️️️ Note namespaced attributes may be accessed with #attribute or #attribute_with_ns
-      #
-      #   doc = Nokogiri::XML(<<~EOF)
-      #     <root xmlns:width='http://example.com/widths'>
-      #       <child width:size='broad'/>
-      #     </root>
-      #   EOF
-      #   doc.at_css("child")["size"] # => nil
-      #   doc.at_css("child").attribute("size").value # => "broad"
-      #   doc.at_css("child").attribute_with_ns("size", "http://example.com/widths").value
-      #   # => "broad"
-      #
       def [](name)
         get(name.to_s)
       end
+      alias_method :get_attribute, :[]
+      alias_method :attr, :[]
 
-      # :call-seq: []=(name, value) → value
-      #
-      # Update the attribute +name+ to +value+, or create the attribute if it does not exist.
-      #
-      # ⚠️️️ Note that attributes with namespaces cannot be accessed with this method. To access
-      # namespaced attributes for update, use #attribute_with_ns. To add a namespaced attribute,
-      # see the example below.
-      #
-      # [Returns] +value+
-      #
-      # *Example*
-      #
-      #   doc = Nokogiri::XML("<root><child/></root>")
-      #   child = doc.at_css("child")
-      #   child["size"] = "broad"
-      #   child.to_html
-      #   # => "<child size=\"broad\"></child>"
-      #
-      # *Example:* Add a namespaced attribute.
-      #
-      #   doc = Nokogiri::XML(<<~EOF)
-      #     <root xmlns:width='http://example.com/widths'>
-      #       <child/>
-      #     </root>
-      #   EOF
-      #   child = doc.at_css("child")
-      #   child["size"] = "broad"
-      #   ns = doc.root.namespace_definitions.find { |ns| ns.prefix == "width" }
-      #   child.attribute("size").namespace = ns
-      #   doc.to_html
-      #   # => "<root xmlns:width=\"http://example.com/widths\">\n" +
-      #   #    "  <child width:size=\"broad\"></child>\n" +
-      #   #    "</root>\n"
-      #
       def []=(name, value)
         set(name.to_s, value.to_s)
       end
+      alias_method :set_attribute, :[]=
 
-      #
-      # :call-seq: attributes() → Hash<String ⇒ Nokogiri::XML::Attr>
-      #
-      # Fetch this node's attributes.
-      #
-      # ⚠️️️ Because the keys do not include any namespace information for the attribute, in case of a
-      # simple name collision, not all attributes will be returned. In this case, you will need to
-      # use #attribute_nodes.
-      #
-      # [Returns]
-      #   Hash containing attributes belonging to +self+. The hash keys are String attribute
-      #   names (without the namespace), and the hash values are Nokogiri::XML::Attr.
-      #
-      # *Example* with no namespaces:
-      #
-      #   doc = Nokogiri::XML("<root><child size='large' class='big wide tall'/></root>")
-      #   doc.at_css("child").attributes
-      #   # => {"size"=>#(Attr:0x550 { name = "size", value = "large" }),
-      #   #     "class"=>#(Attr:0x564 { name = "class", value = "big wide tall" })}
-      #
-      # *Example* with a namespace:
-      #
-      #   doc = Nokogiri::XML("<root xmlns:desc='http://example.com/sizes'><child desc:size='large'/></root>")
-      #   doc.at_css("child").attributes
-      #   # => {"size"=>
-      #   #      #(Attr:0x550 {
-      #   #        name = "size",
-      #   #        namespace = #(Namespace:0x564 {
-      #   #          prefix = "desc",
-      #   #          href = "http://example.com/sizes"
-      #   #          }),
-      #   #        value = "large"
-      #   #        })}
-      #
-      # *Example* with an attribute name collision:
-      #
-      # ⚠️️️ Note that only one of the attributes is returned in the Hash.
-      #
-      #   doc = Nokogiri::XML(<<~EOF)
-      #     <root xmlns:width='http://example.com/widths'
-      #           xmlns:height='http://example.com/heights'>
-      #       <child width:size='broad' height:size='tall'/>
-      #     </root>
-      #   EOF
-      #   doc.at_css("child").attributes
-      #   # => {"size"=>
-      #   #      #(Attr:0x550 {
-      #   #        name = "size",
-      #   #        namespace = #(Namespace:0x564 {
-      #   #          prefix = "height",
-      #   #          href = "http://example.com/heights"
-      #   #          }),
-      #   #        value = "tall"
-      #   #        })}
-      #
+      def attribute(name)
+        attrs = @attrs
+        return nil unless attrs
+
+        key = name.to_s
+        len = attrs.length
+        # First prefer exact non-namespaced match if present, otherwise first matching local name
+        fallback_idx = -1
+        i = 0
+        while i < len
+          if attrs[i] == key
+            if attrs[i + 2].nil?
+              return _materialize_attr(attrs, i)
+            elsif fallback_idx < 0
+              fallback_idx = i
+            end
+          end
+          i += 4
+        end
+        fallback_idx >= 0 ? _materialize_attr(attrs, fallback_idx) : nil
+      end
+
+      def attribute_with_ns(name, namespace)
+        attrs = @attrs
+        return nil unless attrs
+
+        key = name.to_s
+        len = attrs.length
+        i = 0
+        while i < len
+          if attrs[i] == key
+            ns = attrs[i + 2]
+            if namespace.nil?
+              return _materialize_attr(attrs, i) if ns.nil?
+            elsif ns && ns.href == namespace
+              return _materialize_attr(attrs, i)
+            end
+          end
+          i += 4
+        end
+        nil
+      end
+
+      def attribute_nodes
+        attrs = @attrs
+        return [] unless attrs
+
+        len = attrs.length
+        res = []
+        i = 0
+        while i < len
+          res << _materialize_attr(attrs, i)
+          i += 4
+        end
+        res
+      end
+
       def attributes
-        attribute_nodes.each_with_object({}) do |node, hash|
-          hash[node.node_name] = node
+        attrs = @attrs
+        return {} unless attrs
+
+        hash = {}
+        len = attrs.length
+        i = 0
+        while i < len
+          hash[attrs[i]] = _materialize_attr(attrs, i)
+          i += 4
         end
+        hash
       end
 
-      ###
-      # Get the attribute values for this Node.
-      def values
-        attribute_nodes.map(&:value)
+      def key?(name)
+        attrs = @attrs
+        return false unless attrs
+
+        key = name.to_s
+        len = attrs.length
+        i = 0
+        while i < len
+          return true if attrs[i] == key
+          i += 4
+        end
+        false
+      end
+      alias_method :has_attribute?, :key?
+
+      def namespaced_key?(name, namespace)
+        !attribute_with_ns(name, namespace).nil?
       end
 
-      ###
-      # Does this Node's attributes include <value>
-      def value?(value)
-        values.include?(value)
-      end
-
-      ###
-      # Get the attribute names for this Node.
       def keys
-        attribute_nodes.map(&:node_name)
-      end
+        attrs = @attrs
+        return [] unless attrs
 
-      ###
-      # Iterate over each attribute name and value pair for this Node.
-      def each
-        attribute_nodes.each do |node|
-          yield [node.node_name, node.value]
+        res = []
+        len = attrs.length
+        i = 0
+        while i < len
+          res << attrs[i]
+          i += 4
         end
+        res
       end
 
-      ###
-      # Remove the attribute named +name+
+      def values
+        attrs = @attrs
+        return [] unless attrs
+
+        res = []
+        len = attrs.length
+        i = 0
+        while i < len
+          res << (attrs[i + 1] || "")
+          i += 4
+        end
+        res
+      end
+
+      def value?(value)
+        attrs = @attrs
+        return false unless attrs
+
+        len = attrs.length
+        i = 1
+        while i < len
+          return true if (attrs[i] || "") == value
+          i += 4
+        end
+        false
+      end
+
+      def each
+        return to_enum(:each) unless block_given?
+
+        attrs = @attrs
+        return self unless attrs
+
+        # Iterate over snapshot of names/values so deletion during iteration is safe
+        i = 0
+        len = attrs.length
+        pairs = []
+        while i < len
+          pairs << [attrs[i], attrs[i + 1] || ""]
+          i += 4
+        end
+        pairs.each { |pair| yield pair }
+        self
+      end
+
       def remove_attribute(name)
-        attr = attributes[name].remove if key?(name)
-        clear_xpath_context if Nokogiri.jruby?
-        attr
-      end
+        attrs = @attrs
+        return nil unless attrs
 
-      #
-      # :call-seq: classes() → Array<String>
-      #
-      # Fetch CSS class names of a Node.
-      #
-      # This is a convenience function and is equivalent to:
-      #
-      #   node.kwattr_values("class")
-      #
-      # See related: #kwattr_values, #add_class, #append_class, #remove_class
-      #
-      # [Returns]
-      #   The CSS classes (Array of String) present in the Node's "class" attribute. If the
-      #   attribute is empty or non-existent, the return value is an empty array.
-      #
-      # *Example*
-      #
-      #   node         # => <div class="section title header"></div>
-      #   node.classes # => ["section", "title", "header"]
-      #
+        key = name.to_s
+        len = attrs.length
+        # Match same logic as attributes[name] (last match or unnamespaced)
+        found = -1
+        i = 0
+        while i < len
+          if attrs[i] == key
+            found = i
+          end
+          i += 4
+        end
+        return nil if found < 0
+
+        attr_obj = _materialize_attr(attrs, found)
+        attrs.slice!(found, 4)
+        @attrs = nil if attrs.empty?
+        attr_obj._parent = nil
+        attr_obj
+      end
+      alias_method :delete, :remove_attribute
+
+      # --- Keyword / CSS Class Attribute Helpers ---
+
       def classes
         kwattr_values("class")
       end
 
-      #
-      # :call-seq: add_class(names) → self
-      #
-      # Ensure HTML CSS classes are present on +self+. Any CSS classes in +names+ that already exist
-      # in the "class" attribute are _not_ added. Note that any existing duplicates in the
-      # "class" attribute are not removed. Compare with #append_class.
-      #
-      # This is a convenience function and is equivalent to:
-      #
-      #   node.kwattr_add("class", names)
-      #
-      # See related: #kwattr_add, #classes, #append_class, #remove_class
-      #
-      # [Parameters]
-      # - +names+ (String, Array<String>)
-      #
-      #   CSS class names to be added to the Node's "class" attribute. May be a string containing
-      #   whitespace-delimited names, or an Array of String names. Any class names already present
-      #   will not be added. Any class names not present will be added. If no "class" attribute
-      #   exists, one is created.
-      #
-      # [Returns] +self+ (Node) for ease of chaining method calls.
-      #
-      # *Example:* Ensure that the node has CSS class "section"
-      #
-      #   node                      # => <div></div>
-      #   node.add_class("section") # => <div class="section"></div>
-      #   node.add_class("section") # => <div class="section"></div> # duplicate not added
-      #
-      # *Example:* Ensure that the node has CSS classes "section" and "header", via a String argument
-      #
-      # Note that the CSS class "section" is not added because it is already present.
-      # Note also that the pre-existing duplicate CSS class "section" is not removed.
-      #
-      #   node                             # => <div class="section section"></div>
-      #   node.add_class("section header") # => <div class="section section header"></div>
-      #
-      # *Example:* Ensure that the node has CSS classes "section" and "header", via an Array argument
-      #
-      #   node                                  # => <div></div>
-      #   node.add_class(["section", "header"]) # => <div class="section header"></div>
-      #
       def add_class(names)
         kwattr_add("class", names)
       end
 
-      #
-      # :call-seq: append_class(names) → self
-      #
-      # Add HTML CSS classes to +self+, regardless of duplication. Compare with #add_class.
-      #
-      # This is a convenience function and is equivalent to:
-      #
-      #   node.kwattr_append("class", names)
-      #
-      # See related: #kwattr_append, #classes, #add_class, #remove_class
-      #
-      # [Parameters]
-      # - +names+ (String, Array<String>)
-      #
-      #   CSS class names to be appended to the Node's "class" attribute. May be a string containing
-      #   whitespace-delimited names, or an Array of String names. All class names passed in will be
-      #   appended to the "class" attribute even if they are already present in the attribute
-      #   value. If no "class" attribute exists, one is created.
-      #
-      # [Returns] +self+ (Node) for ease of chaining method calls.
-      #
-      # *Example:* Append "section" to the node's CSS "class" attribute
-      #
-      #   node                         # => <div></div>
-      #   node.append_class("section") # => <div class="section"></div>
-      #   node.append_class("section") # => <div class="section section"></div> # duplicate added!
-      #
-      # *Example:* Append "section" and "header" to the noded's CSS "class" attribute, via a String argument
-      #
-      # Note that the CSS class "section" is appended even though it is already present
-      #
-      #   node                                # => <div class="section section"></div>
-      #   node.append_class("section header") # => <div class="section section section header"></div>
-      #
-      # *Example:* Append "section" and "header" to the node's CSS "class" attribute, via an Array argument
-      #
-      #   node                                     # => <div></div>
-      #   node.append_class(["section", "header"]) # => <div class="section header"></div>
-      #   node.append_class(["section", "header"]) # => <div class="section header section header"></div>
-      #
       def append_class(names)
         kwattr_append("class", names)
       end
 
-      # :call-seq:
-      #   remove_class(css_classes) → self
-      #
-      # Remove HTML CSS classes from this node. Any CSS class names in +css_classes+ that exist in
-      # this node's "class" attribute are removed, including any multiple entries.
-      #
-      # If no CSS classes remain after this operation, or if +css_classes+ is +nil+, the "class"
-      # attribute is deleted from the node.
-      #
-      # This is a convenience function and is equivalent to:
-      #
-      #   node.kwattr_remove("class", css_classes)
-      #
-      # Also see #kwattr_remove, #classes, #add_class, #append_class
-      #
-      # [Parameters]
-      # - +css_classes+ (String, Array<String>)
-      #
-      #   CSS class names to be removed from the Node's
-      #   "class" attribute. May be a string containing whitespace-delimited names, or an Array of
-      #   String names. Any class names already present will be removed. If no CSS classes remain,
-      #   the "class" attribute is deleted.
-      #
-      # [Returns] +self+ (Nokogiri::XML::Node) for ease of chaining method calls.
-      #
-      # *Example*: Deleting a CSS class
-      #
-      # Note that all instances of the class "section" are removed from the "class" attribute.
-      #
-      #   node                         # => <div class="section header section"></div>
-      #   node.remove_class("section") # => <div class="header"></div>
-      #
-      # *Example*: Deleting the only remaining CSS class
-      #
-      # Note that the attribute is removed once there are no remaining classes.
-      #
-      #   node                         # => <div class="section"></div>
-      #   node.remove_class("section") # => <div></div>
-      #
-      # *Example*: Deleting multiple CSS classes
-      #
-      # Note that the "class" attribute is deleted once it's empty.
-      #
-      #   node                                    # => <div class="section header float"></div>
-      #   node.remove_class(["section", "float"]) # => <div class="header"></div>
-      #
       def remove_class(names = nil)
         kwattr_remove("class", names)
       end
 
-      # :call-seq:
-      #   kwattr_values(attribute_name) → Array<String>
-      #
-      # Fetch values from a keyword attribute of a Node.
-      #
-      # A "keyword attribute" is a node attribute that contains a set of space-delimited
-      # values. Perhaps the most familiar example of this is the HTML "class" attribute used to
-      # contain CSS classes. But other keyword attributes exist, for instance
-      # {the "rel" attribute}[https://developer.mozilla.org/en-US/docs/Web/HTML/Attributes/rel].
-      #
-      # See also #classes, #kwattr_add, #kwattr_append, #kwattr_remove
-      #
-      # [Parameters]
-      # - +attribute_name+ (String) The name of the keyword attribute to be inspected.
-      #
-      # [Returns]
-      #   (Array<String>) The values present in the Node's +attribute_name+ attribute. If the
-      #   attribute is empty or non-existent, the return value is an empty array.
-      #
-      # *Example:*
-      #
-      #   node                      # => <a rel="nofollow noopener external">link</a>
-      #   node.kwattr_values("rel") # => ["nofollow", "noopener", "external"]
-      #
-      # Since v1.11.0
       def kwattr_values(attribute_name)
         keywordify(get_attribute(attribute_name) || [])
       end
 
-      # :call-seq:
-      #   kwattr_add(attribute_name, keywords) → self
-      #
-      # Ensure that values are present in a keyword attribute.
-      #
-      # Any values in +keywords+ that already exist in the Node's attribute values are _not_
-      # added. Note that any existing duplicates in the attribute values are not removed. Compare
-      # with #kwattr_append.
-      #
-      # A "keyword attribute" is a node attribute that contains a set of space-delimited
-      # values. Perhaps the most familiar example of this is the HTML "class" attribute used to
-      # contain CSS classes. But other keyword attributes exist, for instance
-      # {the "rel" attribute}[https://developer.mozilla.org/en-US/docs/Web/HTML/Attributes/rel].
-      #
-      # See also #add_class, #kwattr_values, #kwattr_append, #kwattr_remove
-      #
-      # [Parameters]
-      # - +attribute_name+ (String) The name of the keyword attribute to be modified.
-      # - +keywords+ (String, Array<String>)
-      #   Keywords to be added to the attribute named +attribute_name+. May be a string containing
-      #   whitespace-delimited values, or an Array of String values. Any values already present will
-      #   not be added. Any values not present will be added. If the named attribute does not exist,
-      #   it is created.
-      #
-      # [Returns] +self+ (Nokogiri::XML::Node) for ease of chaining method calls.
-      #
-      # *Example:* Ensure that a +Node+ has "nofollow" in its +rel+ attribute.
-      #
-      # Note that duplicates are not added.
-      #
-      #   node                               # => <a></a>
-      #   node.kwattr_add("rel", "nofollow") # => <a rel="nofollow"></a>
-      #   node.kwattr_add("rel", "nofollow") # => <a rel="nofollow"></a>
-      #
-      # *Example:* Ensure that a +Node+ has "nofollow" and "noreferrer" in its +rel+ attribute, via a
-      # String argument.
-      #
-      #  Note that "nofollow" is not added because it is already present. Note also that the
-      #  pre-existing duplicate "nofollow" is not removed.
-      #
-      #   node                                          # => <a rel="nofollow nofollow"></a>
-      #   node.kwattr_add("rel", "nofollow noreferrer") # => <a rel="nofollow nofollow noreferrer"></a>
-      #
-      # *Example:* Ensure that a +Node+ has "nofollow" and "noreferrer" in its +rel+ attribute, via
-      # an Array argument.
-      #
-      #   node                                               # => <a></a>
-      #   node.kwattr_add("rel", ["nofollow", "noreferrer"]) # => <a rel="nofollow noreferrer"></a>
-      #
-      # Since v1.11.0
       def kwattr_add(attribute_name, keywords)
         keywords = keywordify(keywords)
         current_kws = kwattr_values(attribute_name)
@@ -1150,51 +846,6 @@ module Nokogiri
         self
       end
 
-      # :call-seq:
-      #   kwattr_append(attribute_name, keywords) → self
-      #
-      # Add keywords to a Node's keyword attribute, regardless of duplication. Compare with
-      # #kwattr_add.
-      #
-      # A "keyword attribute" is a node attribute that contains a set of space-delimited
-      # values. Perhaps the most familiar example of this is the HTML "class" attribute used to
-      # contain CSS classes. But other keyword attributes exist, for instance
-      # {the "rel" attribute}[https://developer.mozilla.org/en-US/docs/Web/HTML/Attributes/rel].
-      #
-      # See also #append_class, #kwattr_values, #kwattr_add, #kwattr_remove
-      #
-      # [Parameters]
-      # - +attribute_name+ (String) The name of the keyword attribute to be modified.
-      # - +keywords+ (String, Array<String>)
-      #   Keywords to be added to the attribute named +attribute_name+. May be a string containing
-      #   whitespace-delimited values, or an Array of String values. All values passed in will be
-      #   appended to the named attribute even if they are already present in the attribute. If the
-      #   named attribute does not exist, it is created.
-      #
-      # [Returns] +self+ (Node) for ease of chaining method calls.
-      #
-      # *Example:* Append "nofollow" to the +rel+ attribute.
-      #
-      # Note that duplicates are added.
-      #
-      #   node                                  # => <a></a>
-      #   node.kwattr_append("rel", "nofollow") # => <a rel="nofollow"></a>
-      #   node.kwattr_append("rel", "nofollow") # => <a rel="nofollow nofollow"></a>
-      #
-      # *Example:* Append "nofollow" and "noreferrer" to the +rel+ attribute, via a String argument.
-      #
-      # Note that "nofollow" is appended even though it is already present.
-      #
-      #   node                                             # => <a rel="nofollow"></a>
-      #   node.kwattr_append("rel", "nofollow noreferrer") # => <a rel="nofollow nofollow noreferrer"></a>
-      #
-      #
-      # *Example:* Append "nofollow" and "noreferrer" to the +rel+ attribute, via an Array argument.
-      #
-      #   node                                                  # => <a></a>
-      #   node.kwattr_append("rel", ["nofollow", "noreferrer"]) # => <a rel="nofollow noreferrer"></a>
-      #
-      # Since v1.11.0
       def kwattr_append(attribute_name, keywords)
         keywords = keywordify(keywords)
         current_kws = kwattr_values(attribute_name)
@@ -1203,41 +854,6 @@ module Nokogiri
         self
       end
 
-      # :call-seq:
-      #   kwattr_remove(attribute_name, keywords) → self
-      #
-      # Remove keywords from a keyword attribute. Any matching keywords that exist in the named
-      # attribute are removed, including any multiple entries.
-      #
-      # If no keywords remain after this operation, or if +keywords+ is +nil+, the attribute is
-      # deleted from the node.
-      #
-      # A "keyword attribute" is a node attribute that contains a set of space-delimited
-      # values. Perhaps the most familiar example of this is the HTML "class" attribute used to
-      # contain CSS classes. But other keyword attributes exist, for instance
-      # {the "rel" attribute}[https://developer.mozilla.org/en-US/docs/Web/HTML/Attributes/rel].
-      #
-      # See also #remove_class, #kwattr_values, #kwattr_add, #kwattr_append
-      #
-      # [Parameters]
-      # - +attribute_name+ (String) The name of the keyword attribute to be modified.
-      # - +keywords+ (String, Array<String>)
-      #   Keywords to be removed from the attribute named +attribute_name+. May be a string
-      #   containing whitespace-delimited values, or an Array of String values. Any keywords present
-      #   in the named attribute will be removed. If no keywords remain, or if +keywords+ is nil,
-      #   the attribute is deleted.
-      #
-      # [Returns] +self+ (Node) for ease of chaining method calls.
-      #
-      # *Example:*
-      #
-      # Note that the +rel+ attribute is deleted when empty.
-      #
-      #   node                                    # => <a rel="nofollow noreferrer">link</a>
-      #   node.kwattr_remove("rel", "nofollow")   # => <a rel="noreferrer">link</a>
-      #   node.kwattr_remove("rel", "noreferrer") # => <a>link</a>
-      #
-      # Since v1.11.0
       def kwattr_remove(attribute_name, keywords)
         if keywords.nil?
           remove_attribute(attribute_name)
@@ -1255,126 +871,121 @@ module Nokogiri
         self
       end
 
-      alias_method :delete, :remove_attribute
-      alias_method :get_attribute, :[]
-      alias_method :attr, :[]
-      alias_method :set_attribute, :[]=
-      alias_method :has_attribute?, :key?
+      # --- Namespaces ---
 
-      # :section:
-
-      ###
-      # Returns true if this Node matches +selector+
-      def matches?(selector)
-        ancestors.last.search(selector).include?(self)
+      def namespace
+        ns = @namespace
+        @document._pin_node_in_cache(ns) if ns && @document
+        ns
       end
 
-      ###
-      # Create a DocumentFragment containing +tags+ that is relative to _this_
-      # context node.
-      def fragment(tags)
-        document.related_class("DocumentFragment").new(document, tags, self)
-      end
-
-      ###
-      # Parse +string_or_io+ as a document fragment within the context of
-      # *this* node.  Returns a XML::NodeSet containing the nodes parsed from
-      # +string_or_io+.
-      def parse(string_or_io, options = nil)
-        ##
-        # When the current node is unparented and not an element node, use the
-        # document as the parsing context instead. Otherwise, the in-context
-        # parser cannot find an element or a document node.
-        # Document Fragments are also not usable by the in-context parser.
-        if !element? && !document? && (!parent || parent.fragment?)
-          return document.parse(string_or_io, options)
+      def namespace=(ns)
+        if ns.nil?
+          @namespace = nil
+          _sync_attr_to_parent if @node_type == ATTRIBUTE_NODE
+          return nil
         end
 
-        options ||= (document.html? ? ParseOptions::DEFAULT_HTML : ParseOptions::DEFAULT_XML)
-        options = Nokogiri::XML::ParseOptions.new(options) if Integer === options
-        yield options if block_given?
-
-        contents = if string_or_io.respond_to?(:read)
-          string_or_io.read
-        else
-          string_or_io
+        unless Nokogiri::XML::Namespace === ns
+          raise TypeError, "#{ns.class} can't be coerced into Nokogiri::XML::Namespace"
+        end
+        if ns.document != @document
+          raise ArgumentError, "namespace must be declared on the same document"
         end
 
-        return Nokogiri::XML::NodeSet.new(document) if contents.empty?
-
-        error_count = document.errors.length
-        node_set = in_context(contents, options.to_i)
-
-        if document.errors.length > error_count
-          raise document.errors[error_count] unless options.recover?
-
-          # TODO: remove this block when libxml2 < 2.13 is no longer supported
-          if node_set.empty?
-            # libxml2 < 2.13 does not obey the +recover+ option after encountering errors during
-            # +in_context+ parsing, and so this horrible hack is here to try to emulate recovery
-            # behavior.
-            #
-            # (Note that HTML4 fragment parsing seems to have been fixed in abd74186, and XML
-            # fragment parsing is fixed in 1c106edf. Both are in 2.13.)
-            #
-            # Unfortunately, this means we're no longer parsing "in context" and so namespaces that
-            # would have been inherited from the context node won't be handled correctly. This hack
-            # was written in 2010, and I regret it, because it's silently degrading functionality in
-            # a way that's not easily prevented (or even detected).
-            #
-            # I think preferable behavior would be to either:
-            #
-            # a. add an error noting that we "fell back" and pointing the user to turning off the
-            #    +recover+ option
-            # b. don't recover, but raise a sensible exception
-            #
-            # For context and background:
-            # - https://github.com/sparklemotion/nokogiri/issues/313
-            # - https://github.com/sparklemotion/nokogiri/issues/2092
-            fragment = document.related_class("DocumentFragment").parse(contents)
-            node_set = fragment.children
+        if @node_type == ELEMENT_NODE
+          # If prefix is not in scope on this node, add a namespace definition for it
+          in_scope = _lookup_namespace(ns.prefix)
+          if in_scope.nil? || in_scope.href != ns.href
+            ns = add_namespace_definition(ns.prefix, ns.href)
           end
         end
 
-        node_set
+        @namespace = ns
+        _sync_attr_to_parent if @node_type == ATTRIBUTE_NODE
+        ns
       end
 
-      # :call-seq:
-      #   namespaces() → Hash<String(Namespace#prefix) ⇒ String(Namespace#href)>
-      #
-      # Fetch all the namespaces on this node and its ancestors.
-      #
-      # Note that the keys in this hash XML attributes that would be used to define this namespace,
-      # such as "xmlns:prefix", not just the prefix.
-      #
-      # The default namespace for this node will be included with key "xmlns".
-      #
-      # See also #namespace_scopes
-      #
-      # [Returns]
-      #   Hash containing all the namespaces on this node and its ancestors. The hash keys are the
-      #   namespace prefix, and the hash value for each key is the namespace URI.
-      #
-      # *Example:*
-      #
-      #   doc = Nokogiri::XML(<<~EOF)
-      #     <root xmlns="http://example.com/root" xmlns:in_scope="http://example.com/in_scope">
-      #       <first/>
-      #       <second xmlns="http://example.com/child"/>
-      #       <third xmlns:foo="http://example.com/foo"/>
-      #     </root>
-      #   EOF
-      #   doc.at_xpath("//root:first", "root" => "http://example.com/root").namespaces
-      #   # => {"xmlns"=>"http://example.com/root",
-      #   #     "xmlns:in_scope"=>"http://example.com/in_scope"}
-      #   doc.at_xpath("//child:second", "child" => "http://example.com/child").namespaces
-      #   # => {"xmlns"=>"http://example.com/child",
-      #   #     "xmlns:in_scope"=>"http://example.com/in_scope"}
-      #   doc.at_xpath("//root:third", "root" => "http://example.com/root").namespaces
-      #   # => {"xmlns:foo"=>"http://example.com/foo",
-      #   #     "xmlns"=>"http://example.com/root",
-      #   #     "xmlns:in_scope"=>"http://example.com/in_scope"}
-      #
+      def default_namespace=(url)
+        add_namespace_definition(nil, url)
+      end
+
+      def add_namespace_definition(prefix, href)
+        prefix = nil if prefix == ""
+        prefix = prefix.to_s unless prefix.nil?
+        href = href.to_s unless href.nil?
+
+        if @node_type == ATTRIBUTE_NODE
+          ns = if @parent && @parent._node_type == ELEMENT_NODE
+            @parent.add_namespace_definition(prefix, href)
+          else
+            Namespace.new(@document, prefix, href)
+          end
+          @namespace = ns
+          _sync_attr_to_parent
+          return ns
+        end
+
+        defs = @ns_defs
+        if defs
+          i = 0
+          len = defs.length
+          while i < len
+            existing = defs[i]
+            if existing.prefix == prefix
+              return existing if existing.href == href
+              # Replace existing definition with same prefix
+              ns = Namespace.new(@document, prefix, href)
+              defs[i] = ns
+              @namespace = ns if prefix.nil? && @namespace.nil?
+              return ns
+            end
+            i += 1
+          end
+        else
+          defs = []
+          @ns_defs = defs
+        end
+
+        ns = Namespace.new(@document, prefix, href)
+        defs << ns
+        if prefix.nil? && @node_type == ELEMENT_NODE && @namespace.nil?
+          @namespace = ns
+        end
+        ns
+      end
+      alias_method :add_namespace, :add_namespace_definition
+
+      def namespace_definitions
+        @ns_defs ? @ns_defs.dup : []
+      end
+
+      def namespace_scopes
+        return [] unless @node_type == ELEMENT_NODE
+
+        scopes = []
+        seen = {}
+        cur = self
+        while cur && cur._node_type == ELEMENT_NODE
+          defs = cur._ns_defs
+          if defs
+            i = 0
+            len = defs.length
+            while i < len
+              ns = defs[i]
+              key = ns.prefix # nil for default ns
+              unless seen.key?(key)
+                seen[key] = true
+                scopes << ns
+              end
+              i += 1
+            end
+          end
+          cur = cur._parent
+        end
+        scopes
+      end
+
       def namespaces
         namespace_scopes.each_with_object({}) do |ns, hash|
           prefix = ns.prefix
@@ -1383,128 +994,55 @@ module Nokogiri
         end
       end
 
-      # Returns true if this is a Comment
-      def comment?
-        type == COMMENT_NODE
+      # --- Fragment / In-context Parsing ---
+
+      def fragment(tags)
+        @document.related_class("DocumentFragment").new(@document, tags, self)
       end
 
-      # Returns true if this is a CDATA
-      def cdata?
-        type == CDATA_SECTION_NODE
-      end
-
-      # Returns true if this is an XML::Document node
-      def xml?
-        type == DOCUMENT_NODE
-      end
-
-      # Returns true if this is an HTML4::Document or HTML5::Document node
-      def html?
-        type == HTML_DOCUMENT_NODE
-      end
-
-      # Returns true if this is a Document
-      def document?
-        is_a?(XML::Document)
-      end
-
-      # Returns true if this is a ProcessingInstruction node
-      def processing_instruction?
-        type == PI_NODE
-      end
-
-      # Returns true if this is a Text node
-      def text?
-        type == TEXT_NODE
-      end
-
-      # Returns true if this is a DocumentFragment
-      def fragment?
-        type == DOCUMENT_FRAG_NODE
-      end
-
-      ###
-      # Fetch the Nokogiri::HTML4::ElementDescription for this node.  Returns
-      # nil on XML documents and on unknown tags.
-      def description
-        return if document.xml?
-
-        Nokogiri::HTML4::ElementDescription[name]
-      end
-
-      ###
-      # Is this a read only node?
-      def read_only?
-        # According to gdome2, these are read-only node types
-        [NOTATION_NODE, ENTITY_NODE, ENTITY_DECL].include?(type)
-      end
-
-      # Returns true if this is an Element node
-      def element?
-        type == ELEMENT_NODE
-      end
-
-      alias_method :elem?, :element?
-
-      ###
-      # Turn this node in to a string.  If the document is HTML, this method
-      # returns html.  If the document is XML, this method returns XML.
-      def to_s
-        document.xml? ? to_xml : to_html
-      end
-
-      # Get the inner_html for this node's Node#children
-      def inner_html(*args)
-        children.map { |x| x.to_html(*args) }.join
-      end
-
-      # Get the path to this node as a CSS expression
-      def css_path
-        path.split(%r{/}).filter_map do |part|
-          part.empty? ? nil : part.gsub(/\[(\d+)\]/, ':nth-of-type(\1)')
-        end.join(" > ")
-      end
-
-      ###
-      # Get a list of ancestor Node for this Node.  If +selector+ is given,
-      # the ancestors must match +selector+
-      def ancestors(selector = nil)
-        return NodeSet.new(document) unless respond_to?(:parent)
-        return NodeSet.new(document) unless parent
-
-        parents = [parent]
-
-        while parents.last.respond_to?(:parent)
-          break unless (ctx_parent = parents.last.parent)
-
-          parents << ctx_parent
+      def parse(string_or_io, options = nil, &block)
+        if !element? && !document? && (!@parent || @parent.fragment?)
+          return @document.parse(string_or_io, options, &block)
         end
 
-        return NodeSet.new(document, parents) unless selector
+        options ||= (@document.html? ? ParseOptions::DEFAULT_HTML : ParseOptions::DEFAULT_XML)
+        options = Nokogiri::XML::ParseOptions.new(options) if Integer === options
+        yield options if block_given?
 
-        root = parents.last
-        search_results = root.search(selector)
+        contents = string_or_io.respond_to?(:read) ? string_or_io.read : string_or_io.to_s
+        return Nokogiri::XML::NodeSet.new(@document) if contents.empty?
 
-        NodeSet.new(document, parents.find_all do |parent|
-          search_results.include?(parent)
-        end)
+        in_context(contents, options.to_i)
       end
 
-      ####
-      # Yields all children to +block+ recursively, then yields self.
-      def traverse(&block)
-        children.each { |j| j.traverse(&block) }
-        yield(self)
+      def do_xinclude(options = XML::ParseOptions::DEFAULT_XML, safe_copy: true)
+        options = XML::ParseOptions.new(options) if Integer === options
+        yield options if block_given?
+
+        Pure::XInclude.process(self, options.to_i, safe_copy: safe_copy)
+        self
       end
 
-      ###
-      # Accept a visitor.  This method calls "visit" on +visitor+ with self.
-      def accept(visitor)
-        visitor.visit(self)
+      def matches?(selector)
+        top = @parent
+        return false unless top
+
+        while (p = top._parent)
+          top = p
+        end
+
+        if @node_type == ELEMENT_NODE && selector.is_a?(String) &&
+            !Searchable::LOOKS_LIKE_XPATH.match?(selector) &&
+            (top._node_type == DOCUMENT_NODE || top._node_type == HTML_DOCUMENT_NODE)
+          res = Pure::CssMatcher.matches_node?(self, selector, top)
+          return res unless res.equal?(Pure::CssMatcher::FALLBACK)
+        end
+
+        top.search(selector).include?(self)
       end
 
-      ###
-      # Test to see if this Node is equal to +other+
+      # --- Identity, Comparison & Paths ---
+
       def ==(other)
         return false unless other
         return false unless other.respond_to?(:pointer_id)
@@ -1512,35 +1050,67 @@ module Nokogiri
         pointer_id == other.pointer_id
       end
 
-      ###
-      # Compare two Node objects with respect to their Document.  Nodes from
-      # different documents cannot be compared.
       def <=>(other)
-        return unless other.is_a?(Nokogiri::XML::Node)
-        return unless document == other.document
+        return nil unless other.is_a?(Nokogiri::XML::Node)
+        return nil unless @document == other._document
+        return 0 if equal?(other)
 
         compare(other)
       end
 
-      # :section: Serialization and Generating Output
+      def path
+        t = @node_type
+        return "/" if t == DOCUMENT_NODE || t == HTML_DOCUMENT_NODE
 
-      ###
-      # Serialize Node using +options+. Save options can also be set using a block.
-      #
-      # See also Nokogiri::XML::Node::SaveOptions and Node@Serialization+and+Generating+Output.
-      #
-      # These two statements are equivalent:
-      #
-      #   node.serialize(encoding: 'UTF-8', save_with: FORMAT | AS_XML)
-      #
-      # or
-      #
-      #   node.serialize(encoding: 'UTF-8') do |config|
-      #     config.format.as_xml
-      #   end
-      #
+        if t == ATTRIBUTE_NODE
+          p_path = @parent ? @parent.path : ""
+          qname = (@namespace && @namespace.prefix) ? "#{@namespace.prefix}:#{@name}" : @name
+          return "#{p_path}/@#{qname}"
+        end
+
+        parts = []
+        cur = self
+        while cur
+          ct = cur._node_type
+          break if ct == DOCUMENT_NODE || ct == HTML_DOCUMENT_NODE || ct == DOCUMENT_FRAG_NODE
+
+          seg = _path_segment(cur)
+          parts << seg
+          cur = cur._parent
+        end
+        return "" if parts.empty?
+
+        parts.reverse!
+        "/#{parts.join("/")}"
+      end
+
+      def css_path
+        path.split("/").filter_map do |part|
+          part.empty? ? nil : part.gsub(/\[(\d+)\]/, ':nth-of-type(\1)')
+        end.join(" > ")
+      end
+
+      # --- Serialization ---
+
+      def to_s
+        @document.xml? ? to_xml : to_html
+      end
+
+      def inner_html(*args)
+        children.map { |x| x.to_html(*args) }.join
+      end
+
       def serialize(*args, &block)
-        # TODO: deprecate non-hash options, see 46c68ed 2009-06-20 for context
+        if args.empty? && !block
+          enc_name = @document.encoding
+          out = Pure::Serializer.serialize_to_string(self, enc_name, "  ", SaveOptions::FORMAT)
+          if enc_name && !enc_name.casecmp?("UTF-8") && !enc_name.casecmp?("UTF8")
+            enc = EncodingHandler.resolve_encoding(enc_name)
+            out = _encode_serialized_output(out, enc) if enc && out.encoding != enc
+          end
+          return out
+        end
+
         options = if args.first.is_a?(Hash)
           args.shift
         else
@@ -1550,121 +1120,82 @@ module Nokogiri
           }
         end
 
-        options[:encoding] ||= document.encoding
-        encoding = Encoding.find(options[:encoding] || "UTF-8")
+        enc_name = options[:encoding] || @document.encoding
+        save_options = options[:save_with] || SaveOptions::FORMAT
+        indent_times = options[:indent] || 2
+        indent_text = options[:indent_text] || " "
+        indentation = indent_times == 0 ? "" : (indent_times == 2 && indent_text == " " ? "  " : indent_text * indent_times)
 
-        io = StringIO.new(String.new(encoding: encoding))
+        opts_int = if block
+          config = SaveOptions.new(save_options.to_i)
+          yield config
+          config.options
+        else
+          save_options.to_i
+        end
 
-        write_to(io, options, &block)
-        io.string
+        enc_str = enc_name.is_a?(Encoding) ? enc_name.name : enc_name
+        out = Pure::Serializer.serialize_to_string(self, enc_str, indentation, opts_int)
+        if enc_name
+          encoding = enc_name.is_a?(Encoding) ? enc_name : EncodingHandler.resolve_encoding(enc_name)
+          if encoding && out.encoding != encoding
+            out = _encode_serialized_output(out, encoding)
+          end
+        end
+        out
       end
 
-      ###
-      # Serialize this Node to HTML
-      #
-      #   doc.to_html
-      #
-      # See Node#write_to for a list of +options+.  For formatted output,
-      # use Node#to_xhtml instead.
+      def to_xml(options = nil)
+        if options.nil?
+          enc_name = @document.encoding
+          out = Pure::Serializer.serialize_to_string(self, enc_name, "  ", SaveOptions::DEFAULT_XML)
+          if enc_name && !enc_name.casecmp?("UTF-8") && !enc_name.casecmp?("UTF8")
+            enc = EncodingHandler.resolve_encoding(enc_name)
+            out = _encode_serialized_output(out, enc) if enc && out.encoding != enc
+          end
+          return out
+        end
+
+        opts = options.dup
+        opts[:save_with] ||= SaveOptions::DEFAULT_XML
+        serialize(opts)
+      end
+
       def to_html(options = {})
-        to_format(SaveOptions::DEFAULT_HTML, options)
+        to_format(SaveOptions::DEFAULT_HTML, options.dup)
       end
 
-      ###
-      # Serialize this Node to XML using +options+
-      #
-      #   doc.to_xml(indent: 5, encoding: 'UTF-8')
-      #
-      # See Node#write_to for a list of +options+
-      def to_xml(options = {})
-        options[:save_with] ||= SaveOptions::DEFAULT_XML
-        serialize(options)
-      end
-
-      ###
-      # Serialize this Node to XHTML using +options+
-      #
-      #   doc.to_xhtml(indent: 5, encoding: 'UTF-8')
-      #
-      # See Node#write_to for a list of +options+
       def to_xhtml(options = {})
-        to_format(SaveOptions::DEFAULT_XHTML, options)
+        to_format(SaveOptions::DEFAULT_XHTML, options.dup)
       end
 
-      ###
-      # :call-seq:
-      #   write_to(io, *options)
-      #
-      # Serialize this node or document to +io+.
-      #
-      # [Parameters]
-      # - +io+ (IO) An IO-like object to which the serialized content will be written.
-      # - +options+ (Hash) See below
-      #
-      # [Options]
-      # * +:encoding+ (String or Encoding) specify the encoding of the output (defaults to document encoding)
-      # * +:indent_text+ (String) the indentation text (defaults to <code>" "</code>)
-      # * +:indent+ (Integer) the number of +:indent_text+ to use (defaults to +2+)
-      # * +:save_with+ (Integer) a combination of SaveOptions constants
-      #
-      # To save with UTF-8 indented twice:
-      #
-      #   node.write_to(io, encoding: 'UTF-8', indent: 2)
-      #
-      # To save indented with two dashes:
-      #
-      #   node.write_to(io, indent_text: '-', indent: 2)
-      #
       def write_to(io, *options)
         options = options.first.is_a?(Hash) ? options.shift : {}
-        encoding = options[:encoding] || options[0] || document.encoding
-        if Nokogiri.jruby?
-          save_options = options[:save_with] || options[1]
-          indent_times = options[:indent] || 0
-        else
-          save_options = options[:save_with] || options[1] || SaveOptions::FORMAT
-          indent_times = options[:indent] || 2
-        end
+        encoding = options[:encoding] || options[0] || @document.encoding
+        save_options = options[:save_with] || options[1] || SaveOptions::FORMAT
+        indent_times = options[:indent] || 2
         indent_text = options[:indent_text] || " "
-
-        # Any string times 0 returns an empty string. Therefore, use the same
-        # string instead of generating a new empty string for every node with
-        # zero indentation.
         indentation = indent_times.zero? ? "" : (indent_text * indent_times)
 
         config = SaveOptions.new(save_options.to_i)
         yield config if block_given?
 
         encoding = encoding.is_a?(Encoding) ? encoding.name : encoding
-
         native_write_to(io, encoding, indentation, config.options)
       end
 
-      ###
-      # Write Node as HTML to +io+ with +options+
-      #
-      # See Node#write_to for a list of +options+
-      def write_html_to(io, options = {})
-        write_format_to(SaveOptions::DEFAULT_HTML, io, options)
-      end
-
-      ###
-      # Write Node as XHTML to +io+ with +options+
-      #
-      # See Node#write_to for a list of +options+
-      def write_xhtml_to(io, options = {})
-        write_format_to(SaveOptions::DEFAULT_XHTML, io, options)
-      end
-
-      ###
-      # Write Node as XML to +io+ with +options+
-      #
-      #   doc.write_xml_to io, :encoding => 'UTF-8'
-      #
-      # See Node#write_to for a list of options
       def write_xml_to(io, options = {})
-        options[:save_with] ||= SaveOptions::DEFAULT_XML
-        write_to(io, options)
+        opts = options.dup
+        opts[:save_with] ||= SaveOptions::DEFAULT_XML
+        write_to(io, opts)
+      end
+
+      def write_html_to(io, options = {})
+        write_format_to(SaveOptions::DEFAULT_HTML, io, options.dup)
+      end
+
+      def write_xhtml_to(io, options = {})
+        write_format_to(SaveOptions::DEFAULT_XHTML, io, options.dup)
       end
 
       def canonicalize(mode = XML::XML_C14N_1_0, inclusive_namespaces = nil, with_comments = false)
@@ -1675,72 +1206,277 @@ module Nokogiri
         end
       end
 
-      DECONSTRUCT_KEYS = [:name, :attributes, :children, :namespace, :content, :elements, :inner_html].freeze # :nodoc:
-      DECONSTRUCT_METHODS = { attributes: :attribute_nodes }.freeze # :nodoc:
+      # --- Pattern Matching ---
 
-      #
-      #  :call-seq: deconstruct_keys(array_of_names) → Hash
-      #
-      #  Returns a hash describing the Node, to use in pattern matching.
-      #
-      #  Valid keys and their values:
-      #  - +name+ → (String) The name of this node, or "text" if it is a Text node.
-      #  - +namespace+ → (Namespace, nil) The namespace of this node, or nil if there is no namespace.
-      #  - +attributes+ → (Array<Attr>) The attributes of this node.
-      #  - +children+ → (Array<Node>) The children of this node. 💡 Note this includes text nodes.
-      #  - +elements+ → (Array<Node>) The child elements of this node. 💡 Note this does not include text nodes.
-      #  - +content+ → (String) The contents of all the text nodes in this node's subtree. See #content.
-      #  - +inner_html+ → (String) The inner markup for the children of this node. See #inner_html.
-      #
-      #  *Example*
-      #
-      #    doc = Nokogiri::XML.parse(<<~XML)
-      #      <?xml version="1.0"?>
-      #      <parent xmlns="http://nokogiri.org/ns/default" xmlns:noko="http://nokogiri.org/ns/noko">
-      #        <child1 foo="abc" noko:bar="def">First</child1>
-      #        <noko:child2 foo="qwe" noko:bar="rty">Second</noko:child2>
-      #      </parent>
-      #    XML
-      #
-      #    doc.root.deconstruct_keys([:name, :namespace])
-      #    # => {:name=>"parent",
-      #    #     :namespace=>
-      #    #      #(Namespace:0x35c { href = "http://nokogiri.org/ns/default" })}
-      #
-      #    doc.root.deconstruct_keys([:inner_html, :content])
-      #    # => {:content=>"\n" + "  First\n" + "  Second\n",
-      #    #     :inner_html=>
-      #    #      "\n" +
-      #    #      "  <child1 foo=\"abc\" noko:bar=\"def\">First</child1>\n" +
-      #    #      "  <noko:child2 foo=\"qwe\" noko:bar=\"rty\">Second</noko:child2>\n"}
-      #
-      #    doc.root.elements.first.deconstruct_keys([:attributes])
-      #    # => {:attributes=>
-      #    #      [#(Attr:0x370 { name = "foo", value = "abc" }),
-      #    #       #(Attr:0x384 {
-      #    #         name = "bar",
-      #    #         namespace = #(Namespace:0x398 {
-      #    #           prefix = "noko",
-      #    #           href = "http://nokogiri.org/ns/noko"
-      #    #           }),
-      #    #         value = "def"
-      #    #         })]}
-      #
-      #  Since v1.14.0
-      #
       def deconstruct_keys(keys)
         requested_keys = DECONSTRUCT_KEYS & keys
-        {}.tap do |values|
-          requested_keys.each do |key|
-            method = DECONSTRUCT_METHODS[key] || key
-            values[key] = send(method)
-          end
+        values = {}
+        requested_keys.each do |key|
+          method = DECONSTRUCT_METHODS[key] || key
+          values[key] = send(method)
+        end
+        values
+      end
+
+      # --- DTD Subset Helpers (delegated to Document in libxml2) ---
+
+      def internal_subset
+        @document.internal_subset
+      end
+
+      def external_subset
+        @document.external_subset
+      end
+
+      def create_internal_subset(name, external_id, system_id)
+        @document.create_internal_subset(name, external_id, system_id)
+      end
+
+      def create_external_subset(name, external_id, system_id)
+        @document.create_external_subset(name, external_id, system_id)
+      end
+
+      # --- Internal Attribute / Namespace Helpers (called by parser & Attr) ---
+
+      def _add_attr_fast(name, value, ns)
+        attrs = @attrs
+        if attrs
+          attrs << name << value << ns << nil
+        else
+          @attrs = [name, value, ns, nil]
         end
       end
 
-      # :section:
+      def _materialize_attr_fast(attrs, idx)
+        obj = attrs[idx + 3]
+        return obj if obj
+
+        obj = Attr._from_element(self, attrs[idx], attrs[idx + 1], attrs[idx + 2])
+        attrs[idx + 3] = obj
+        obj
+      end
+
+      def _get_attr_with_ns_raw(name, href)
+        attrs = @attrs
+        return nil unless attrs
+
+        len = attrs.length
+        i = 0
+        while i < len
+          if attrs[i] == name
+            ns = attrs[i + 2]
+            if href.nil?
+              return attrs[i + 1] if ns.nil?
+            elsif ns && ns.href == href
+              return attrs[i + 1]
+            end
+          end
+          i += 4
+        end
+        nil
+      end
+
+      def _set_attr_with_ns_raw(name, value, ns)
+        attrs = @attrs
+        if attrs
+          len = attrs.length
+          i = 0
+          while i < len
+            if attrs[i] == name
+              existing_ns = attrs[i + 2]
+              match = ns.nil? ? existing_ns.nil? : (existing_ns && existing_ns.href == ns.href)
+              if match
+                @document._clear_attr_raw_value(self, name, ns) if @document
+                attrs[i + 1] = value
+                attrs[i + 2] = ns
+                if (aobj = attrs[i + 3])
+                  aobj._unlink_all_children
+                  aobj._content = value
+                  aobj._namespace = ns
+                end
+                return value
+              end
+            end
+            i += 4
+          end
+          attrs << name << value << ns << nil
+        else
+          @attrs = [name, value, ns, nil]
+        end
+        value
+      end
+
+      def _unlink_all_children
+        c = @first_child
+        while c
+          nxt = c._next_sibling
+          c._parent = nil
+          c._prev_sibling = nil
+          c._next_sibling = nil
+          c = nxt
+        end
+        @first_child = nil
+        @last_child = nil
+      end
+
+      def _sync_attr_from_obj(attr_obj)
+        attrs = @attrs
+        return unless attrs
+
+        len = attrs.length
+        i = 0
+        while i < len
+          if attrs[i + 3].equal?(attr_obj)
+            attrs[i] = attr_obj._name
+            attrs[i + 1] = attr_obj._content
+            attrs[i + 2] = attr_obj._namespace
+            return
+          end
+          i += 4
+        end
+      end
+
+      def _remove_attr_node(attr_obj)
+        attrs = @attrs
+        return unless attrs
+
+        len = attrs.length
+        i = 0
+        while i < len
+          if attrs[i + 3].equal?(attr_obj)
+            attrs.slice!(i, 4)
+            @attrs = nil if attrs.empty?
+            return
+          end
+          i += 4
+        end
+      end
+
+      def _lookup_namespace(prefix)
+        return @document._xml_namespace if prefix == "xml"
+
+        cur = self
+        while cur && cur._node_type == ELEMENT_NODE
+          defs = cur._ns_defs
+          if defs
+            i = 0
+            len = defs.length
+            while i < len
+              ns = defs[i]
+              return ns if ns.prefix == prefix
+              i += 1
+            end
+          end
+          cur = cur._parent
+        end
+        nil
+      end
+
+      def _adopt_into_document(target_doc, ns_map = nil)
+        return if @document.equal?(target_doc)
+
+        @document = target_doc
+        ns_map ||= {}
+
+        # Clone namespace definitions into target_doc
+        if @ns_defs
+          new_defs = []
+          @ns_defs.each do |ns|
+            copied = ns_map[ns.object_id] ||= Namespace.new(target_doc, ns.prefix, ns.href)
+            new_defs << copied
+          end
+          @ns_defs = new_defs
+        end
+
+        if @namespace
+          @namespace = ns_map[@namespace.object_id] ||= Namespace.new(target_doc, @namespace.prefix, @namespace.href)
+        end
+
+        if @attrs
+          i = 0
+          len = @attrs.length
+          while i < len
+            if (ans = @attrs[i + 2])
+              @attrs[i + 2] = ns_map[ans.object_id] ||= Namespace.new(target_doc, ans.prefix, ans.href)
+            end
+            if (aobj = @attrs[i + 3])
+              aobj._document = target_doc
+              aobj._namespace = @attrs[i + 2]
+            end
+            i += 4
+          end
+        end
+
+        c = @first_child
+        while c
+          c._adopt_into_document(target_doc, ns_map)
+          c = c._next_sibling
+        end
+      end
 
       protected
+
+      def initialize_copy_with_args(orig, level, new_parent_doc = nil, ns_map = nil)
+        unless orig.is_a?(Node)
+          raise TypeError, "expected Nokogiri::XML::Node, got #{orig.class}"
+        end
+
+        deep = level != 0
+        target_doc = new_parent_doc || orig._document
+        ns_map ||= {}
+
+        _init_node(
+          target_doc,
+          orig._node_type,
+          orig._name ? orig._name.dup : nil,
+          orig._content ? orig._content.dup : nil,
+          orig._line,
+        )
+
+        if (orig_defs = orig._ns_defs)
+          new_defs = []
+          orig_defs.each do |ns|
+            cns = Namespace.new(target_doc, ns.prefix, ns.href)
+            ns_map[ns.object_id] = cns
+            new_defs << cns
+          end
+          @ns_defs = new_defs
+        end
+
+        if (orig_ns = orig._namespace)
+          @namespace = ns_map[orig_ns.object_id] ||
+            (target_doc.equal?(orig._document) ? orig_ns : Namespace.new(target_doc, orig_ns.prefix, orig_ns.href))
+        end
+
+        if (src = orig._attrs)
+          len = src.length
+          dst = Array.new(len)
+          i = 0
+          while i < len
+            dst[i] = src[i]
+            dst[i + 1] = src[i + 1] ? src[i + 1].dup : nil
+            ans = src[i + 2]
+            dst[i + 2] = if ans
+              ns_map[ans.object_id] || (target_doc.equal?(orig._document) ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
+            end
+            dst[i + 3] = nil
+            i += 4
+          end
+          @attrs = dst
+        end
+
+        if deep
+          c = orig._first_child
+          while c
+            child_copy = Object.instance_method(:dup).bind_call(c).initialize_copy_with_args(c, level, target_doc, ns_map)
+            _append_child_fast(child_copy)
+            c = c._next_sibling
+          end
+        end
+
+        target_doc.decorate(self) if target_doc && target_doc._has_decorators?
+        self
+      end
 
       def coerce(data)
         case data
@@ -1762,9 +1498,544 @@ module Nokogiri
         EOERR
       end
 
-      IMPLIED_XPATH_CONTEXTS = [".//"].freeze # :nodoc:
-
       private
+
+      def _materialize_attr(attrs, idx)
+        obj = attrs[idx + 3]
+        return obj if obj
+
+        obj = Attr._from_element(self, attrs[idx], attrs[idx + 1], attrs[idx + 2])
+        attrs[idx + 3] = obj
+        obj
+      end
+
+      def _sync_attr_to_parent
+        @parent._sync_attr_from_obj(self) if @parent
+      end
+
+      def get(name)
+        attrs = @attrs
+        return nil unless attrs
+
+        colon = name.byteindex(":")
+        len = attrs.length
+        if colon
+          prefix = name.byteslice(0, colon)
+          local = name.byteslice(colon + 1, name.bytesize - colon - 1)
+          # First look for a namespaced attribute matching (prefix, local)
+          i = 0
+          while i < len
+            if attrs[i] == local
+              ns = attrs[i + 2]
+              return attrs[i + 1] || "" if ns && ns.prefix == prefix
+            end
+            i += 4
+          end
+          # Fallback: literal attribute name containing colon without namespace
+          i = 0
+          while i < len
+            return attrs[i + 1] || "" if attrs[i] == name && attrs[i + 2].nil?
+            i += 4
+          end
+          nil
+        else
+          i = 0
+          while i < len
+            return attrs[i + 1] || "" if attrs[i] == name && attrs[i + 2].nil?
+            i += 4
+          end
+          nil
+        end
+      end
+
+      def set(name, value)
+        colon = name.byteindex(":")
+        if colon
+          prefix = name.byteslice(0, colon)
+          local = name.byteslice(colon + 1, name.bytesize - colon - 1)
+          if prefix == "xmlns"
+            if Document::NCNAME_RE.match?(name)
+              add_namespace_definition(local, value)
+              return value
+            else
+              return _set_attr_with_ns_raw(name, value, nil)
+            end
+          end
+          ns = _lookup_namespace(prefix)
+          if ns
+            return _set_attr_with_ns_raw(local, value, ns)
+          end
+        elsif name == "xmlns"
+          add_namespace_definition(nil, value)
+          return value
+        end
+
+        _set_attr_with_ns_raw(name, value, nil)
+      end
+
+      def _extract_subtree_content
+        buf = String.new(capacity: 64, encoding: Encoding::UTF_8)
+        cur = @first_child
+        while cur
+          t = cur._node_type
+          if t == TEXT_NODE || t == CDATA_SECTION_NODE
+            s = cur._content
+            buf << s if s
+          elsif t == ENTITY_REF_NODE
+            s = cur._content
+            buf << s if s
+          end
+
+          if (child = cur._first_child)
+            cur = child
+          else
+            while true
+              break if cur.equal?(self)
+              if (sib = cur._next_sibling)
+                cur = sib
+                break
+              end
+              cur = cur._parent
+              return buf if cur.nil? || cur.equal?(self)
+            end
+          end
+        end
+        buf
+      end
+
+      def _decode_entities_basic(str)
+        return str unless str.byteindex("&")
+
+        Pure::XmlParser.decode_entities(str, @document)
+      end
+
+      def _check_cycle!(target_parent, child_node)
+        anc = target_parent
+        while anc
+          raise RuntimeError, "cycle detected" if anc.equal?(child_node)
+          anc = anc._parent
+        end
+      end
+
+      def _reconcile_namespaces_on_attach(node, remap = nil)
+        return unless node._node_type == ELEMENT_NODE
+
+        p = node._parent
+        return if p && p._node_type == DOCUMENT_FRAG_NODE
+
+        parent_is_elem = p && p._node_type == ELEMENT_NODE
+
+        # Step A: Deduplicate redundant ns_defs already bound identically on an ancestor
+        if parent_is_elem && (defs = node._ns_defs)
+          kept = nil
+          i = 0
+          len = defs.length
+          while i < len
+            d = defs[i]
+            anc = p._lookup_namespace(d.prefix)
+            if anc && anc.href == d.href
+              (remap ||= {})[d.object_id] = anc
+              if node._namespace.equal?(d)
+                node._namespace = anc
+              end
+            else
+              (kept ||= []) << d
+            end
+            i += 1
+          end
+          node._ns_defs = kept
+        end
+
+        # Remap node._namespace if an ancestor def was deduplicated
+        if remap && node._namespace && (mapped = remap[node._namespace.object_id])
+          node._namespace = mapped
+        end
+
+        # Step B: Ensure active node._namespace is declared in scope
+        if (ns = node._namespace)
+          in_scope = node._lookup_namespace(ns.prefix)
+          if in_scope && in_scope.href == ns.href
+            node._namespace = in_scope
+          else
+            node._namespace = node.add_namespace_definition(ns.prefix, ns.href)
+          end
+        else
+          # Step C: Unnamespaced element: resolve prefix:local or inherit default / parent namespace
+          colon = node._name.byteindex(":")
+          if colon
+            pref = node._name.byteslice(0, colon)
+            found = node._lookup_namespace(pref)
+            if found
+              node._name = node._name.byteslice(colon + 1, node._name.bytesize - colon - 1)
+              node._namespace = found
+            end
+          elsif parent_is_elem
+            has_explicit_default_def = node._ns_defs && node._ns_defs.any? { |d| d.prefix.nil? }
+            unless has_explicit_default_def
+              def_ns = p._lookup_namespace(nil)
+              if def_ns && !def_ns.href.empty?
+                node._namespace = def_ns
+              elsif @document.namespace_inheritance && p._namespace
+                node._namespace = p._namespace
+              end
+            end
+          end
+        end
+
+        # Step D: Reconcile attributes on node
+        if (attrs = node._attrs)
+          i = 0
+          len = attrs.length
+          while i < len
+            ans = attrs[i + 2]
+            if ans
+              if remap && (mapped = remap[ans.object_id])
+                ans = mapped
+                attrs[i + 2] = ans
+                attrs[i + 3]._namespace = ans if attrs[i + 3]
+              else
+                in_scope = node._lookup_namespace(ans.prefix)
+                if in_scope && in_scope.href == ans.href
+                  attrs[i + 2] = in_scope
+                  attrs[i + 3]._namespace = in_scope if attrs[i + 3]
+                else
+                  new_ns = node.add_namespace_definition(ans.prefix, ans.href)
+                  attrs[i + 2] = new_ns
+                  attrs[i + 3]._namespace = new_ns if attrs[i + 3]
+                end
+              end
+            elsif (acolon = attrs[i].byteindex(":"))
+              apref = attrs[i].byteslice(0, acolon)
+              found = node._lookup_namespace(apref)
+              if found
+                alocal = attrs[i].byteslice(acolon + 1, attrs[i].bytesize - acolon - 1)
+                attrs[i] = alocal
+                attrs[i + 2] = found
+                if (aobj = attrs[i + 3])
+                  aobj._name = alocal
+                  aobj._namespace = found
+                end
+              end
+            end
+            i += 4
+          end
+        end
+
+        # Step E: Recurse on element children
+        c = node._first_child
+        while c
+          _reconcile_namespaces_on_attach(c, remap) if c._node_type == ELEMENT_NODE
+          c = c._next_sibling
+        end
+      end
+
+      def add_child_node(node)
+        t = @node_type
+        if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == COMMENT_NODE || t == PI_NODE || t == ENTITY_REF_NODE
+          raise ArgumentError, "cannot add child to a #{self.class}"
+        end
+        _check_cycle!(self, node)
+
+        node.unlink if node._parent
+        node._adopt_into_document(@document) unless node._document.equal?(@document)
+
+        if node._node_type == TEXT_NODE && @last_child && @last_child._node_type == TEXT_NODE
+          merged = (@last_child._content || "") + (node._content || "")
+          @last_child._content = merged
+          node._content = merged
+          XML::Text._record_merge(node, @last_child) if node.is_a?(XML::Text)
+          return @last_child
+        end
+
+        _append_child_fast(node)
+        _reconcile_namespaces_on_attach(node) if node._node_type == ELEMENT_NODE
+        node
+      end
+
+      def add_child_node_and_reparent_attrs(node)
+        add_child_node(node)
+      end
+
+      def add_next_sibling_node(node)
+        raise("Cannot add sibling to a node with no parent") unless @parent
+        return node if node.equal?(self)
+        _check_cycle!(@parent, node)
+
+        node.unlink if node._parent
+        node._adopt_into_document(@document) unless node._document.equal?(@document)
+
+        p = @parent
+        nxt = @next_sibling
+        node._parent = p
+        node._prev_sibling = self
+        node._next_sibling = nxt
+        @next_sibling = node
+        if nxt
+          nxt._prev_sibling = node
+        else
+          p._last_child = node
+        end
+        _reconcile_namespaces_on_attach(node) if node._node_type == ELEMENT_NODE
+        node
+      end
+
+      def add_previous_sibling_node(node)
+        raise("Cannot add sibling to a node with no parent") unless @parent
+        return node if node.equal?(self)
+        _check_cycle!(@parent, node)
+
+        node.unlink if node._parent
+        node._adopt_into_document(@document) unless node._document.equal?(@document)
+
+        p = @parent
+        prv = @prev_sibling
+        node._parent = p
+        node._next_sibling = self
+        node._prev_sibling = prv
+        @prev_sibling = node
+        if prv
+          prv._next_sibling = node
+        else
+          p._first_child = node
+        end
+        _reconcile_namespaces_on_attach(node) if node._node_type == ELEMENT_NODE
+        node
+      end
+
+      def replace_node(node)
+        p = @parent
+        raise("Cannot replace a node with no parent") unless p
+        return self if node.equal?(self)
+        _check_cycle!(p, node)
+
+        node.unlink if node._parent
+        node._adopt_into_document(@document) unless node._document.equal?(@document)
+
+        prv = @prev_sibling
+        nxt = @next_sibling
+
+        # Unlink self
+        @parent = nil
+        @prev_sibling = nil
+        @next_sibling = nil
+
+        # Handle text merging with adjacent text siblings
+        if node._node_type == TEXT_NODE
+          if prv && prv._node_type == TEXT_NODE
+            prv._content = (prv._content || "") + (node._content || "")
+            if nxt && nxt._node_type == TEXT_NODE
+              prv._content = prv._content + (nxt._content || "")
+              nxt_after = nxt._next_sibling
+              prv._next_sibling = nxt_after
+              if nxt_after
+                nxt_after._prev_sibling = prv
+              else
+                p._last_child = prv
+              end
+              nxt._parent = nil
+              nxt._prev_sibling = nil
+              nxt._next_sibling = nil
+            else
+              prv._next_sibling = nxt
+              if nxt
+                nxt._prev_sibling = prv
+              else
+                p._last_child = prv
+              end
+            end
+            return prv
+          elsif nxt && nxt._node_type == TEXT_NODE
+            nxt._content = (node._content || "") + (nxt._content || "")
+            nxt._prev_sibling = prv
+            if prv
+              prv._next_sibling = nxt
+            else
+              p._first_child = nxt
+            end
+            return nxt
+          end
+        end
+
+        node._parent = p
+        node._prev_sibling = prv
+        node._next_sibling = nxt
+        if prv
+          prv._next_sibling = node
+        else
+          p._first_child = node
+        end
+        if nxt
+          nxt._prev_sibling = node
+        else
+          p._last_child = node
+        end
+        _reconcile_namespaces_on_attach(node) if node._node_type == ELEMENT_NODE
+        node
+      end
+
+      def add_sibling(next_or_previous, node_or_tags)
+        raise("Cannot add sibling to a node with no parent") unless @parent
+
+        impl = next_or_previous == :next ? :add_next_sibling_node : :add_previous_sibling_node
+        iter = next_or_previous == :next ? :reverse_each : :each
+
+        node_or_tags = @parent.coerce(node_or_tags)
+        if node_or_tags.is_a?(XML::NodeSet)
+          if text?
+            pivot = Nokogiri::XML::Node.new("dummy", @document)
+            send(impl, pivot)
+          else
+            pivot = self
+          end
+          node_or_tags.send(iter) { |n| pivot.send(impl, n) }
+          pivot.unlink if text?
+        else
+          send(impl, node_or_tags)
+        end
+        node_or_tags
+      end
+
+      def in_context(contents, options_int)
+        if @document.html?
+          Pure::Html4Parser.parse_in_context(self, contents, options_int)
+        else
+          Pure::XmlParser.parse_in_context(self, contents, options_int)
+        end
+      end
+
+      def _copy_node(level, new_parent_doc, method_name, ns_map = nil)
+        deep = level != 0
+        target_doc = new_parent_doc || @document
+        ns_map ||= {}
+
+        copy = self.class.allocate
+        copy._init_node(
+          target_doc,
+          @node_type,
+          @name ? @name.dup : nil,
+          @content ? @content.dup : nil,
+          @line,
+        )
+
+        # Copy namespace definitions
+        if @ns_defs
+          new_defs = []
+          @ns_defs.each do |ns|
+            cns = Namespace.new(target_doc, ns.prefix, ns.href)
+            ns_map[ns.object_id] = cns
+            new_defs << cns
+          end
+          copy._ns_defs = new_defs
+        end
+
+        if @namespace
+          copy._namespace = ns_map[@namespace.object_id] ||
+            (target_doc.equal?(@document) ? @namespace : Namespace.new(target_doc, @namespace.prefix, @namespace.href))
+        end
+
+        # Copy attributes
+        if @attrs
+          src = @attrs
+          len = src.length
+          dst = Array.new(len)
+          i = 0
+          while i < len
+            dst[i] = src[i]
+            dst[i + 1] = src[i + 1] ? src[i + 1].dup : nil
+            ans = src[i + 2]
+            dst[i + 2] = if ans
+              ns_map[ans.object_id] || (target_doc.equal?(@document) ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
+            end
+            dst[i + 3] = nil
+            i += 4
+          end
+          copy._attrs = dst
+        end
+
+        if deep
+          c = @first_child
+          while c
+            child_copy = c.__send__(:_copy_node, level, target_doc, method_name, ns_map)
+            copy._append_child_fast(child_copy)
+            c = c._next_sibling
+          end
+        end
+
+        target_doc.decorate(copy) if target_doc._has_decorators?
+        copy
+      end
+
+      def compare(other)
+        Pure::XPathEvaluator.doc_order_compare(self, other)
+      end
+
+      def _path_segment(node)
+        t = node._node_type
+        p = node._parent
+        case t
+        when ELEMENT_NODE
+          label = if node._namespace
+            node._namespace.prefix ? "#{node._namespace.prefix}:#{node._name}" : "*"
+          else
+            node._name
+          end
+          return label unless p
+
+          pos = 0
+          total = 0
+          c = p._first_child
+          while c
+            if c._node_type == ELEMENT_NODE
+              c_match = if node._namespace
+                if node._namespace.prefix
+                  c._name == node._name && c._namespace && c._namespace.href == node._namespace.href
+                else
+                  true # default ns elements use "*" which counts all element siblings
+                end
+              else
+                c._name == node._name && c._namespace.nil?
+              end
+              if c_match
+                total += 1
+                pos = total if c.equal?(node)
+              end
+            end
+            c = c._next_sibling
+          end
+          total > 1 ? "#{label}[#{pos}]" : label
+        when TEXT_NODE, CDATA_SECTION_NODE
+          return "text()" unless p
+          pos = 0
+          total = 0
+          c = p._first_child
+          while c
+            ct = c._node_type
+            if ct == TEXT_NODE || ct == CDATA_SECTION_NODE
+              total += 1
+              pos = total if c.equal?(node)
+            end
+            c = c._next_sibling
+          end
+          total > 1 ? "text()[#{pos}]" : "text()"
+        when COMMENT_NODE
+          return "comment()" unless p
+          pos = 0
+          total = 0
+          c = p._first_child
+          while c
+            if c._node_type == COMMENT_NODE
+              total += 1
+              pos = total if c.equal?(node)
+            end
+            c = c._next_sibling
+          end
+          total > 1 ? "comment()[#{pos}]" : "comment()"
+        when PI_NODE
+          "processing-instruction('#{node._name}')"
+        else
+          node._name.to_s
+        end
+      end
 
       def keywordify(keywords)
         case keywords
@@ -1778,26 +2049,22 @@ module Nokogiri
         end
       end
 
-      def add_sibling(next_or_previous, node_or_tags)
-        raise("Cannot add sibling to a node with no parent") unless parent
+      def _encode_serialized_output(out, encoding)
+        out.encode(encoding, fallback: ->(ch) { "&##{ch.ord};" })
+      rescue Encoding::ConverterNotFoundError, Encoding::InvalidByteSequenceError
+        out.force_encoding(encoding)
+      end
 
-        impl = next_or_previous == :next ? :add_next_sibling_node : :add_previous_sibling_node
-        iter = next_or_previous == :next ? :reverse_each : :each
-
-        node_or_tags = parent.coerce(node_or_tags)
-        if node_or_tags.is_a?(XML::NodeSet)
-          if text?
-            pivot = Nokogiri::XML::Node.new("dummy", document)
-            send(impl, pivot)
-          else
-            pivot = self
+      def native_write_to(io, encoding, indentation, save_options)
+        out = Pure::Serializer.serialize_to_string(self, encoding, indentation, save_options)
+        if encoding
+          enc = EncodingHandler.resolve_encoding(encoding)
+          if enc && out.encoding != enc
+            out = _encode_serialized_output(out, enc)
           end
-          node_or_tags.send(iter) { |n| pivot.send(impl, n) }
-          pivot.unlink if text?
-        else
-          send(impl, node_or_tags)
         end
-        node_or_tags
+        io << out
+        io
       end
 
       def to_format(save_option, options)
@@ -1812,14 +2079,6 @@ module Nokogiri
 
       def inspect_attributes
         [:name, :namespace, :attribute_nodes, :children]
-      end
-
-      def add_child_node_and_reparent_attrs(node)
-        add_child_node(node)
-        node.attribute_nodes.find_all { |a| a.name.include?(":") }.each do |attr_node|
-          attr_node.remove
-          node[attr_node.name] = attr_node.value
-        end
       end
     end
   end

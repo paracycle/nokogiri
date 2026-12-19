@@ -1,0 +1,2105 @@
+# frozen_string_literal: true
+
+module Nokogiri
+  module Pure
+    # ZJIT-optimized pure-Ruby HTML4 parser (libxml2-compatible).
+    #
+    # Mechanical sympathy design:
+    # - Direct byte scanning with guarded `getbyte`, SIMD `byteindex`, 2-arg `byteslice`
+    # - 256-entry frozen Fixnum character-class and ASCII-lowercase lookup tables
+    # - Lossless Fixnum-packed lowercased tag & attribute interning (0 String allocs for common tags/attrs)
+    # - Integer tag IDs + frozen Fixnum bitmask table for O(1) void/raw-text/head/auto-close checks
+    # - Zero Regexp in hot loops, zero namespace stack overhead (HTML4 ignores XML namespaces)
+    # - Direct flat attribute array construction without intermediate scratch copying
+    class Html4Parser
+      # Character class bitmasks for 256-entry lookup table
+      MASK_WS            = 1  # \t \n \f \r ' '
+      MASK_TAG_START     = 2  # A-Z a-z
+      MASK_TAG_CHAR      = 4  # A-Z a-z 0-9 - _ : .
+      MASK_ATTR_STOP     = 8  # WS, '=', '>', '/', '<'
+      MASK_UNQUOTED_STOP = 16 # WS, '>'
+
+      CHAR_CLASS = begin
+        tbl = Array.new(256, 0)
+        tbl[9]  |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \t
+        tbl[10] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \n
+        tbl[12] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \f
+        tbl[13] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \r
+        tbl[32] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # ' '
+
+        (65..90).each  { |b| tbl[b] |= MASK_TAG_START | MASK_TAG_CHAR } # A-Z
+        (97..122).each { |b| tbl[b] |= MASK_TAG_START | MASK_TAG_CHAR } # a-z
+        (48..57).each  { |b| tbl[b] |= MASK_TAG_CHAR } # 0-9
+        tbl[45] |= MASK_TAG_CHAR # -
+        tbl[46] |= MASK_TAG_CHAR # .
+        tbl[58] |= MASK_TAG_CHAR # :
+        tbl[95] |= MASK_TAG_CHAR # _
+
+        tbl[47] |= MASK_ATTR_STOP # /
+        tbl[61] |= MASK_ATTR_STOP # =
+        tbl[62] |= MASK_ATTR_STOP | MASK_UNQUOTED_STOP # >
+        tbl.freeze
+      end
+
+      LOWER_BYTE = Array.new(256) { |i| (i >= 65 && i <= 90) ? i + 32 : i }.freeze
+
+      # 256-entry table for single-pass text special-byte scan (\n, &)
+      TEXT_SPECIAL_BYTE = begin
+        tbl = Array.new(256, false)
+        tbl[10] = true # \n
+        tbl[38] = true # &
+        tbl.freeze
+      end
+
+      # 256-entry table for single-pass attribute value scan (\n, &)
+      ATTR_SPECIAL_BYTE = begin
+        tbl = Array.new(256, false)
+        tbl[10] = true # \n
+        tbl[38] = true # &
+        tbl.freeze
+      end
+
+      # Frozen pre-interned indentation strings ("\n" + spaces, "\r\n" + spaces, "\n\t"...)
+      INDENT_STRINGS      = Array.new(17) { |n| -("\n" + " " * n) }.freeze
+      CRLF_INDENT_STRINGS = Array.new(17) { |n| -("\r\n" + " " * n) }.freeze
+      TAB_INDENT_STRINGS  = Array.new(9)  { |n| -("\n" + "\t" * n) }.freeze
+
+      # Standard HTML 4.0 Transitional default DOCTYPE (matches libxml2 htmlNewDoc)
+      DEFAULT_DTD_EXTERNAL_ID = "-//W3C//DTD HTML 4.0 Transitional//EN"
+      DEFAULT_DTD_SYSTEM_ID   = "http://www.w3.org/TR/REC-html40/loose.dtd"
+
+      # Tag IDs (small Fixnums for O(1) array-indexed dispatch)
+      TAG_UNKNOWN    = 0
+      TAG_HTML       = 1
+      TAG_HEAD       = 2
+      TAG_BODY       = 3
+      TAG_FRAMESET   = 4
+      TAG_NOFRAMES   = 5
+      TAG_P          = 6
+      TAG_LI         = 7
+      TAG_DT         = 8
+      TAG_DD         = 9
+      TAG_OPTION     = 10
+      TAG_OPTGROUP   = 11
+      TAG_SELECT     = 12
+      TAG_TABLE      = 13
+      TAG_THEAD      = 14
+      TAG_TBODY      = 15
+      TAG_TFOOT      = 16
+      TAG_TR         = 17
+      TAG_TD         = 18
+      TAG_TH         = 19
+      TAG_COLGROUP   = 20
+      TAG_CAPTION    = 21
+      TAG_A          = 22
+      TAG_FORM       = 23
+      TAG_H1         = 24
+      TAG_H2         = 25
+      TAG_H3         = 26
+      TAG_H4         = 27
+      TAG_H5         = 28
+      TAG_H6         = 29
+      TAG_UL         = 30
+      TAG_OL         = 31
+      TAG_DL         = 32
+      TAG_DIR        = 33
+      TAG_MENU       = 34
+      TAG_TITLE      = 35
+      TAG_META       = 36
+      TAG_LINK       = 37
+      TAG_BASE       = 38
+      TAG_ISINDEX    = 39
+      TAG_STYLE      = 40
+      TAG_SCRIPT     = 41
+      TAG_BR         = 42
+      TAG_HR         = 43
+      TAG_IMG        = 44
+      TAG_INPUT      = 45
+      TAG_AREA       = 46
+      TAG_BASEFONT   = 47
+      TAG_COL        = 48
+      TAG_FRAME      = 49
+      TAG_PARAM      = 50
+      TAG_EMBED      = 51
+      TAG_SOURCE     = 52
+      TAG_TRACK      = 53
+      TAG_WBR        = 54
+      TAG_TEXTAREA   = 55
+      TAG_XMP        = 56
+      TAG_IFRAME     = 57
+      TAG_NOEMBED    = 58
+      TAG_PLAINTEXT  = 59
+      TAG_DIV        = 60
+      TAG_PRE        = 61
+      TAG_BLOCKQUOTE = 62
+      TAG_ADDRESS    = 63
+      TAG_CENTER     = 64
+      TAG_FIELDSET   = 65
+      TAG_NOSCRIPT   = 66
+      TAG_LISTING    = 67
+      TAG_ARTICLE    = 68
+      TAG_ASIDE      = 69
+      TAG_FOOTER     = 70
+      TAG_HEADER     = 71
+      TAG_HGROUP     = 72
+      TAG_MAIN       = 73
+      TAG_NAV        = 74
+      TAG_SECTION    = 75
+      TAG_SPAN       = 76
+      TAG_B          = 77
+      TAG_I          = 78
+      TAG_EM         = 79
+      TAG_STRONG     = 80
+      TAG_SMALL      = 81
+      TAG_CODE       = 82
+      TAG_ABBR       = 83
+      TAG_LABEL      = 84
+      TAG_BUTTON     = 85
+      TAG_FONT       = 86
+      TAG_U          = 87
+      TAG_S          = 88
+      TAG_SUB        = 89
+      TAG_SUP        = 90
+      TAG_TT         = 91
+      TAG_BIG        = 92
+      TAG_CITE       = 93
+      TAG_Q          = 94
+      TAG_OBJECT     = 95
+      TAG_MAP        = 96
+      TAG_INS        = 97
+      TAG_DEL        = 98
+      TAG_LEGEND     = 99
+      TAG_BDO        = 100
+      TAG_DFN        = 101
+      TAG_KBD        = 102
+      TAG_SAMP       = 103
+      TAG_VAR        = 104
+      TAG_ACRONYM    = 105
+      TAG_APPLET     = 106
+      TAG_STRIKE     = 107
+      TAG_COUNT      = 108
+
+      # Bitmasks in TAG_FLAGS[tag_id]
+      FLAG_VOID              = 1   # Empty/void element (no end tag, never pushed on stack)
+      FLAG_RAW_TEXT          = 2   # Raw text (script, style, xmp, plaintext, noembed) - no tags, no entities
+      FLAG_RCDATA            = 4   # RCDATA (title, textarea) - no tags, decode entities
+      FLAG_HEAD_ELEM         = 8   # Allowed inside <head> (title, meta, link, base, isindex, style, script)
+      FLAG_CLOSES_P          = 16  # Block element that auto-closes an open <p>
+      FLAG_AUTOCLOSE_SPECIAL = 32  # Has non-trivial auto-close or structural rules when opened
+      FLAG_OPEN_CLOSABLE     = 64  # Can be auto-closed when sitting on top of the element stack
+      FLAG_BLOCK_BOUNDARY    = 128 # Stops upward <p> search when auto-closing <p>
+
+      TAG_NAME_TO_ID = {
+        "html" => TAG_HTML, "head" => TAG_HEAD, "body" => TAG_BODY,
+        "frameset" => TAG_FRAMESET, "noframes" => TAG_NOFRAMES,
+        "p" => TAG_P, "li" => TAG_LI, "dt" => TAG_DT, "dd" => TAG_DD,
+        "option" => TAG_OPTION, "optgroup" => TAG_OPTGROUP, "select" => TAG_SELECT,
+        "table" => TAG_TABLE, "thead" => TAG_THEAD, "tbody" => TAG_TBODY,
+        "tfoot" => TAG_TFOOT, "tr" => TAG_TR, "td" => TAG_TD, "th" => TAG_TH,
+        "colgroup" => TAG_COLGROUP, "caption" => TAG_CAPTION,
+        "a" => TAG_A, "form" => TAG_FORM,
+        "h1" => TAG_H1, "h2" => TAG_H2, "h3" => TAG_H3,
+        "h4" => TAG_H4, "h5" => TAG_H5, "h6" => TAG_H6,
+        "ul" => TAG_UL, "ol" => TAG_OL, "dl" => TAG_DL, "dir" => TAG_DIR, "menu" => TAG_MENU,
+        "title" => TAG_TITLE, "meta" => TAG_META, "link" => TAG_LINK,
+        "base" => TAG_BASE, "isindex" => TAG_ISINDEX, "style" => TAG_STYLE, "script" => TAG_SCRIPT,
+        "br" => TAG_BR, "hr" => TAG_HR, "img" => TAG_IMG, "input" => TAG_INPUT,
+        "area" => TAG_AREA, "basefont" => TAG_BASEFONT, "col" => TAG_COL,
+        "frame" => TAG_FRAME, "param" => TAG_PARAM, "embed" => TAG_EMBED,
+        "source" => TAG_SOURCE, "track" => TAG_TRACK, "wbr" => TAG_WBR,
+        "textarea" => TAG_TEXTAREA, "xmp" => TAG_XMP, "iframe" => TAG_IFRAME,
+        "noembed" => TAG_NOEMBED, "plaintext" => TAG_PLAINTEXT,
+        "div" => TAG_DIV, "pre" => TAG_PRE, "blockquote" => TAG_BLOCKQUOTE,
+        "address" => TAG_ADDRESS, "center" => TAG_CENTER, "fieldset" => TAG_FIELDSET,
+        "noscript" => TAG_NOSCRIPT, "listing" => TAG_LISTING,
+        "article" => TAG_ARTICLE, "aside" => TAG_ASIDE, "footer" => TAG_FOOTER,
+        "header" => TAG_HEADER, "hgroup" => TAG_HGROUP, "main" => TAG_MAIN,
+        "nav" => TAG_NAV, "section" => TAG_SECTION,
+        "span" => TAG_SPAN, "b" => TAG_B, "i" => TAG_I, "em" => TAG_EM,
+        "strong" => TAG_STRONG, "small" => TAG_SMALL, "code" => TAG_CODE,
+        "abbr" => TAG_ABBR, "label" => TAG_LABEL, "button" => TAG_BUTTON,
+        "font" => TAG_FONT, "u" => TAG_U, "s" => TAG_S, "sub" => TAG_SUB,
+        "sup" => TAG_SUP, "tt" => TAG_TT, "big" => TAG_BIG, "cite" => TAG_CITE,
+        "q" => TAG_Q, "object" => TAG_OBJECT, "map" => TAG_MAP, "ins" => TAG_INS,
+        "del" => TAG_DEL, "legend" => TAG_LEGEND, "bdo" => TAG_BDO, "dfn" => TAG_DFN,
+        "kbd" => TAG_KBD, "samp" => TAG_SAMP, "var" => TAG_VAR, "acronym" => TAG_ACRONYM,
+        "applet" => TAG_APPLET, "strike" => TAG_STRIKE,
+      }.freeze
+
+      TAG_FLAGS = begin
+        f = Array.new(TAG_COUNT, 0)
+
+        # Void elements
+        [TAG_AREA, TAG_BASE, TAG_BASEFONT, TAG_BR, TAG_COL, TAG_FRAME, TAG_HR,
+         TAG_IMG, TAG_INPUT, TAG_ISINDEX, TAG_LINK, TAG_META, TAG_PARAM,
+         TAG_EMBED, TAG_SOURCE, TAG_TRACK, TAG_WBR].each { |id| f[id] |= FLAG_VOID }
+
+        # Raw text elements
+        [TAG_SCRIPT, TAG_STYLE, TAG_XMP, TAG_NOEMBED, TAG_PLAINTEXT].each { |id| f[id] |= FLAG_RAW_TEXT }
+
+        # RCDATA elements
+        [TAG_TITLE, TAG_TEXTAREA].each { |id| f[id] |= FLAG_RCDATA }
+
+        # Head elements
+        [TAG_TITLE, TAG_META, TAG_LINK, TAG_BASE, TAG_ISINDEX, TAG_STYLE, TAG_SCRIPT].each { |id| f[id] |= FLAG_HEAD_ELEM }
+
+        # Elements that auto-close <p>
+        [TAG_P, TAG_DIV, TAG_PRE, TAG_BLOCKQUOTE, TAG_ADDRESS, TAG_CENTER, TAG_FIELDSET,
+         TAG_NOSCRIPT, TAG_LISTING, TAG_TABLE, TAG_FORM, TAG_H1, TAG_H2, TAG_H3,
+         TAG_H4, TAG_H5, TAG_H6, TAG_UL, TAG_OL, TAG_DL, TAG_DIR, TAG_MENU,
+         TAG_HR, TAG_ISINDEX, TAG_NOFRAMES, TAG_XMP,
+         TAG_ARTICLE, TAG_ASIDE, TAG_FOOTER, TAG_HEADER, TAG_HGROUP,
+         TAG_MAIN, TAG_NAV, TAG_SECTION].each { |id| f[id] |= FLAG_CLOSES_P }
+
+        # Special auto-close / structural tags when opened
+        [TAG_HTML, TAG_HEAD, TAG_BODY, TAG_FRAMESET,
+         TAG_LI, TAG_DT, TAG_DD, TAG_OPTION, TAG_OPTGROUP,
+         TAG_THEAD, TAG_TBODY, TAG_TFOOT, TAG_TR, TAG_TD, TAG_TH,
+         TAG_COLGROUP, TAG_CAPTION, TAG_A].each { |id| f[id] |= FLAG_AUTOCLOSE_SPECIAL }
+
+        # Tags that can be auto-closed when sitting on top of the stack
+        [TAG_HEAD, TAG_P, TAG_LI, TAG_DT, TAG_DD, TAG_OPTION, TAG_OPTGROUP,
+         TAG_THEAD, TAG_TBODY, TAG_TFOOT, TAG_TR, TAG_TD, TAG_TH,
+         TAG_COLGROUP, TAG_CAPTION, TAG_A].each { |id| f[id] |= FLAG_OPEN_CLOSABLE }
+
+        # Block boundaries that stop upward search for <p>
+        [TAG_HTML, TAG_BODY, TAG_DIV, TAG_TABLE, TAG_THEAD, TAG_TBODY, TAG_TFOOT,
+         TAG_TR, TAG_TD, TAG_TH, TAG_LI, TAG_DT, TAG_DD, TAG_UL, TAG_OL, TAG_DL,
+         TAG_BLOCKQUOTE, TAG_FORM, TAG_FIELDSET, TAG_ADDRESS, TAG_CENTER,
+         TAG_OBJECT, TAG_BUTTON, TAG_CAPTION, TAG_IFRAME, TAG_NOFRAMES,
+         TAG_NOSCRIPT, TAG_APPLET, TAG_ARTICLE, TAG_ASIDE, TAG_FOOTER,
+         TAG_HEADER, TAG_MAIN, TAG_NAV, TAG_SECTION].each { |id| f[id] |= FLAG_BLOCK_BOUNDARY }
+
+        f.freeze
+      end
+
+      # Pre-packed Fixnum lookup tables for standard HTML4 tag names (<= 7 bytes and 8..14 bytes)
+      PACKED_TAG_NAME  = {}
+      PACKED_TAG_ID    = {}
+      PACKED_TAG_ENTRY = {} # Single-lookup [frozen_name, tag_id, flags] tuple!
+      PACKED_TAG_NAME2 = {}
+      PACKED_TAG_ID2   = {}
+      PACKED_TAG_ENTRY2 = {}
+
+      def self._pack_key(name)
+        k = 1
+        i = 0
+        len = name.bytesize
+        while i < len
+          k = (k << 8) | name.getbyte(i)
+          i += 1
+        end
+        k
+      end
+
+      TAG_NAME_TO_ID.each do |name, id|
+        frozen_name = -name
+        flags = TAG_FLAGS[id]
+        entry = [frozen_name, id, flags].freeze
+        nlen = name.bytesize
+        if nlen <= 7
+          k1 = _pack_key(name)
+          PACKED_TAG_NAME[k1]  = frozen_name
+          PACKED_TAG_ID[k1]    = id
+          PACKED_TAG_ENTRY[k1] = entry
+        else
+          k1 = _pack_key(name.byteslice(0, 7))
+          k2 = _pack_key(name.byteslice(7, nlen - 7))
+          (PACKED_TAG_NAME2[k1]  ||= {})[k2] = frozen_name
+          (PACKED_TAG_ID2[k1]    ||= {})[k2] = id
+          (PACKED_TAG_ENTRY2[k1] ||= {})[k2] = entry
+        end
+      end
+      PACKED_TAG_NAME.freeze
+      PACKED_TAG_ID.freeze
+      PACKED_TAG_ENTRY.freeze
+      PACKED_TAG_NAME2.each_value(&:freeze)
+      PACKED_TAG_NAME2.freeze
+      PACKED_TAG_ID2.each_value(&:freeze)
+      PACKED_TAG_ID2.freeze
+      PACKED_TAG_ENTRY2.each_value(&:freeze)
+      PACKED_TAG_ENTRY2.freeze
+
+      # Inline Fixnum constants for the hottest HTML tags (0 Hash lookups!)
+      KEY_SPAN = _pack_key("span")
+      KEY_BR   = _pack_key("br")
+      KEY_A    = _pack_key("a")
+      KEY_P    = _pack_key("p")
+      KEY_LI   = _pack_key("li")
+      KEY_DIV  = _pack_key("div")
+      KEY_TD   = _pack_key("td")
+      KEY_TR   = _pack_key("tr")
+      KEY_LINK = _pack_key("link")
+      KEY_H2   = _pack_key("h2")
+      KEY_IMG  = _pack_key("img")
+
+      # Inline Fixnum constants for the hottest HTML attributes (0 Hash lookups!)
+      KEY_CLASS = _pack_key("class")
+      KEY_HREF  = _pack_key("href")
+      KEY_STYLE = _pack_key("style")
+      KEY_TITLE = _pack_key("title")
+      KEY_ID    = _pack_key("id")
+      KEY_SRC   = _pack_key("src")
+      KEY_REL   = _pack_key("rel")
+      KEY_TYPE  = _pack_key("type")
+
+      # Frozen ASCII single-character strings for zero-alloc numeric entity decoding (e.g. &#40; -> "(")
+      ASCII_CHARS = Array.new(128) { |i| -i.chr(Encoding::UTF_8) }.freeze
+
+      # Pre-packed Fixnum lookup table for common HTML attribute names (<= 7 bytes)
+      COMMON_ATTRS = %w[
+        id class href src alt title style rel type name value target action method
+        width height border align valign colspan rowspan size max min for lang dir
+        charset content media role scope rows cols tabindex disabled checked
+        selected readonly multiple noshade nowrap compact ismap nohref noresize
+        defer declare onclick onload onunload onsubmit onfocus onblur onchange
+        xmlns summary profile cite frame rules abbr axis headers span label
+        enctype accept start prompt clear color face shape coords usemap
+        cellpadding cellspacing http-equiv accesskey maxlength frameborder
+        scrolling marginwidth marginheight longdesc codebase archive classid
+        standby valuetype codetype language event datetime
+      ].freeze
+
+      PACKED_ATTR_NAME  = {}
+      PACKED_ATTR_NAME2 = {}
+      COMMON_ATTRS.each do |name|
+        frozen_name = -name
+        nlen = name.bytesize
+        if nlen <= 7
+          k1 = 1
+          i = 0
+          while i < nlen
+            k1 = (k1 << 8) | name.getbyte(i)
+            i += 1
+          end
+          PACKED_ATTR_NAME[k1] = frozen_name
+        elsif nlen <= 14
+          k1 = 1
+          k2 = 1
+          i = 0
+          while i < nlen
+            if i < 7
+              k1 = (k1 << 8) | name.getbyte(i)
+            else
+              k2 = (k2 << 8) | name.getbyte(i)
+            end
+            i += 1
+          end
+          (PACKED_ATTR_NAME2[k1] ||= {})[k2] = frozen_name
+        end
+      end
+      PACKED_ATTR_NAME.freeze
+      PACKED_ATTR_NAME2.each_value(&:freeze)
+      PACKED_ATTR_NAME2.freeze
+
+      # Standard HTML4 boolean attributes (valueless attr gets value == attr_name in DOM)
+      BOOLEAN_ATTRS = {
+        "checked" => "checked",
+        "compact" => "compact",
+        "declare" => "declare",
+        "defer" => "defer",
+        "disabled" => "disabled",
+        "ismap" => "ismap",
+        "multiple" => "multiple",
+        "nohref" => "nohref",
+        "noresize" => "noresize",
+        "noshade" => "noshade",
+        "nowrap" => "nowrap",
+        "readonly" => "readonly",
+        "selected" => "selected",
+      }.freeze
+
+      # ParseOptions bitmasks
+      OPT_RECOVER   = XML::ParseOptions::RECOVER
+      OPT_NOERROR   = XML::ParseOptions::NOERROR
+      OPT_NOWARNING = XML::ParseOptions::NOWARNING
+      OPT_NOBLANKS  = XML::ParseOptions::NOBLANKS
+      OPT_NOCDATA   = XML::ParseOptions::NOCDATA
+      OPT_NOIMPLIED = 1 << 13 # libxml2 HTML_PARSE_NOIMPLIED
+
+      ENTITY_CHARS        = HTML4::EntityLookup::ENTITY_CHARS
+      ENTITY_CHARS_PACKED = HTML4::EntityLookup::ENTITY_CHARS_PACKED
+
+      class << self
+        def parse(input, url, encoding, options_int, doc_class = HTML4::Document)
+          doc = doc_class.allocate
+          doc._init_document("1.0", XML::Node::HTML_DOCUMENT_NODE)
+          doc._url = url if url
+          doc.send(:initialize)
+
+          parser = new(doc, input, url, encoding, options_int, false)
+          parser.parse_document
+          doc
+        end
+
+        def parse_in_context(context_node, contents, options_int)
+          doc = context_node.document
+          wrapper = XML::Element._fast_new(doc, "__context__", 0)
+
+          parser = new(doc, contents, doc.url, doc.encoding, options_int, true)
+          parser.parse_fragment_into(wrapper)
+
+          arr = []
+          c = wrapper._first_child
+          while c
+            nxt = c._next_sibling
+            c._parent = nil
+            c._prev_sibling = nil
+            c._next_sibling = nil
+            arr << c
+            c = nxt
+          end
+          wrapper._first_child = nil
+          wrapper._last_child = nil
+          XML::NodeSet._from_array(doc, arr)
+        end
+
+        # Fast HTML4 entity decoder over a slice [start_pos, end_pos) of `str` (0 throwaway byteslice!)
+        # Single-entity spans like "&#40;" or "&nbsp;" return a frozen String with 0 allocations!
+        def decode_html_entities(str)
+          amp = str.byteindex("&")
+          return str unless amp
+
+          decode_html_entities_slice(str, 0, str.bytesize, amp)
+        end
+
+        def decode_html_entities_slice(str, start_pos, end_pos, first_amp = nil)
+          amp = first_amp || str.byteindex("&", start_pos)
+          if amp.nil? || amp >= end_pos
+            return (start_pos == 0 && end_pos == str.bytesize) ? str : str.byteslice(start_pos, end_pos - start_pos)
+          end
+
+          packed_tbl  = ENTITY_CHARS_PACKED
+          named_tbl   = ENTITY_CHARS
+          ascii_chars = ASCII_CHARS
+
+          # Ultra-fast 0-alloc path for single-entity spans (e.g. "&#40;", "&#41;", "&nbsp;", "&quot;")
+          if amp == start_pos
+            ref_start = start_pos + 1
+            if ref_start < end_pos
+              b0 = str.getbyte(ref_start)
+              if b0 == 35 # '#'
+                i = ref_start + 1
+                if i < end_pos
+                  hb = str.getbyte(i)
+                  val = 0
+                  digits = 0
+                  if hb == 120 || hb == 88
+                    i += 1
+                    while i < end_pos
+                      cb = str.getbyte(i)
+                      if cb >= 48 && cb <= 57
+                        val = (val << 4) | (cb - 48)
+                        digits += 1
+                      elsif cb >= 65 && cb <= 70
+                        val = (val << 4) | (cb - 55)
+                        digits += 1
+                      elsif cb >= 97 && cb <= 102
+                        val = (val << 4) | (cb - 87)
+                        digits += 1
+                      elsif cb == 59
+                        i += 1
+                        break
+                      else
+                        break
+                      end
+                      val = 0x110000 if val > 0x10FFFF
+                      i += 1
+                    end
+                  else
+                    while i < end_pos
+                      cb = str.getbyte(i)
+                      if cb >= 48 && cb <= 57
+                        val = val * 10 + (cb - 48)
+                        digits += 1
+                      elsif cb == 59
+                        i += 1
+                        break
+                      else
+                        break
+                      end
+                      val = 0x110000 if val > 0x10FFFF
+                      i += 1
+                    end
+                  end
+                  if i == end_pos && digits > 0 && val > 0 && val <= 0x10FFFF && (val < 0xD800 || val > 0xDFFF)
+                    return ascii_chars[val] if val < 128
+                    out_single = "".dup
+                    out_single << val
+                    return out_single
+                  end
+                end
+              elsif str.getbyte(end_pos - 1) == 59 && (end_pos - ref_start) <= 10 # ';'
+                j = ref_start
+                semi_pos = end_pos - 1
+                key = 1
+                all_alnum = true
+                while j < semi_pos
+                  cb = str.getbyte(j)
+                  if (cb >= 65 && cb <= 90) || (cb >= 97 && cb <= 122) || (cb >= 48 && cb <= 57)
+                    key = (key << 8) | cb if (j - ref_start) < 7
+                    j += 1
+                  else
+                    all_alnum = false
+                    break
+                  end
+                end
+                if all_alnum
+                  nlen = semi_pos - ref_start
+                  ch = (nlen <= 7) ? packed_tbl[key] : named_tbl[str.byteslice(ref_start, nlen)]
+                  return ch if ch
+                end
+              end
+            end
+          end
+
+          out = "".dup
+          pos = start_pos
+
+          while amp && amp < end_pos
+            out << str.byteslice(pos, amp - pos) if amp > pos
+            ref_start = amp + 1
+            if ref_start < end_pos
+              b0 = str.getbyte(ref_start)
+              if b0 == 35 # '#' numeric char ref
+                i = ref_start + 1
+                if i < end_pos
+                  hb = str.getbyte(i)
+                  val = 0
+                  digits = 0
+                  if hb == 120 || hb == 88 # 'x' or 'X'
+                    i += 1
+                    while i < end_pos
+                      cb = str.getbyte(i)
+                      if cb >= 48 && cb <= 57
+                        val = (val << 4) | (cb - 48)
+                        digits += 1
+                      elsif cb >= 65 && cb <= 70
+                        val = (val << 4) | (cb - 55)
+                        digits += 1
+                      elsif cb >= 97 && cb <= 102
+                        val = (val << 4) | (cb - 87)
+                        digits += 1
+                      elsif cb == 59 # ';'
+                        i += 1
+                        break
+                      else
+                        break
+                      end
+                      val = 0x110000 if val > 0x10FFFF
+                      i += 1
+                    end
+                  else
+                    while i < end_pos
+                      cb = str.getbyte(i)
+                      if cb >= 48 && cb <= 57
+                        val = val * 10 + (cb - 48)
+                        digits += 1
+                      elsif cb == 59 # ';'
+                        i += 1
+                        break
+                      else
+                        break
+                      end
+                      val = 0x110000 if val > 0x10FFFF
+                      i += 1
+                    end
+                  end
+                  if digits > 0 && val > 0 && val <= 0x10FFFF && (val < 0xD800 || val > 0xDFFF)
+                    out << val
+                    pos = i
+                    amp = str.byteindex("&", pos)
+                    next
+                  end
+                end
+              elsif (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) # A-Z / a-z
+                j = ref_start
+                limit = ref_start + 10
+                limit = end_pos if limit > end_pos
+                key = 1
+                found_semi = false
+                while j < limit
+                  cb = str.getbyte(j)
+                  if cb == 59 # ';'
+                    found_semi = true
+                    break
+                  elsif (cb >= 65 && cb <= 90) || (cb >= 97 && cb <= 122) || (cb >= 48 && cb <= 57)
+                    key = (key << 8) | cb if (j - ref_start) < 7
+                    j += 1
+                  else
+                    break
+                  end
+                end
+                if found_semi
+                  nlen = j - ref_start
+                  ch = if nlen <= 7
+                    packed_tbl[key]
+                  else
+                    named_tbl[str.byteslice(ref_start, nlen)]
+                  end
+                  if ch
+                    out << ch
+                    pos = j + 1
+                    amp = str.byteindex("&", pos)
+                    next
+                  end
+                end
+              end
+            end
+
+            out << "&"
+            pos = amp + 1
+            amp = str.byteindex("&", pos)
+          end
+
+          out << str.byteslice(pos, end_pos - pos) if pos < end_pos
+          out
+        end
+      end
+
+      # Shape-stable initialization of ALL instance variables in one fixed order!
+      def initialize(doc, raw_input, url, explicit_encoding, options_int, is_fragment)
+        @doc               = doc
+        @raw_input         = raw_input
+        @url               = url
+        @explicit_encoding = explicit_encoding
+        @options           = options_int
+        @recover           = (options_int & OPT_RECOVER) != 0
+        @noblanks          = (options_int & OPT_NOBLANKS) != 0
+        @nocdata           = (options_int & OPT_NOCDATA) != 0
+        @noimplied         = is_fragment || (options_int & OPT_NOIMPLIED) != 0
+        @is_fragment       = is_fragment
+
+        @str               = ""
+        @len               = 0
+        @pos               = 0
+        @line              = 1
+        @line_start        = 0
+        @next_nl           = 0
+        @next_amp          = 0
+        @next_cr           = 0
+
+        @elem_stack        = []
+        @tag_id_stack      = []
+        @depth             = 0
+        @top_tag_id        = TAG_UNKNOWN
+        @in_body           = is_fragment
+        @has_doctype       = false
+        @can_merge_text    = 0
+
+        # Per-parse pools for non-standard tag/attr names only (rare)
+        @extra_tags        = nil
+        @extra_attrs       = nil
+        @error_start_count = doc.errors.length
+      end
+
+      def parse_document
+        prepare_input(@raw_input, @explicit_encoding)
+
+        unless @noimplied
+          # Default HTML 4.0 Transitional DTD unless document supplies its own DOCTYPE
+          parse_loop(@doc)
+          unless @has_doctype
+            dtd = XML::DTD._fast_new(@doc, "html", DEFAULT_DTD_EXTERNAL_ID, DEFAULT_DTD_SYSTEM_ID)
+            @doc._internal_subset = dtd
+            prepend_doctype_to_doc(dtd)
+          end
+        else
+          parse_loop(@doc)
+        end
+
+        check_strict_errors! unless @recover
+        @doc
+      end
+
+      def parse_fragment_into(wrapper)
+        prepare_input(@raw_input, @explicit_encoding)
+        return if @len == 0
+
+        @elem_stack[0]   = wrapper
+        @tag_id_stack[0] = TAG_UNKNOWN
+        @depth           = 1
+        @top_tag_id      = TAG_UNKNOWN
+        @in_body         = true
+
+        parse_loop(wrapper)
+        check_strict_errors! unless @recover
+      end
+
+      private
+
+      def prepend_doctype_to_doc(dtd)
+        first = @doc._first_child
+        if first
+          dtd._parent = @doc
+          dtd._next_sibling = first
+          first._prev_sibling = dtd
+          @doc._first_child = dtd
+        else
+          @doc._append_child_fast(dtd)
+        end
+      end
+
+      def check_strict_errors!
+        errs = @doc.errors
+        return if errs.length <= @error_start_count
+
+        first_err = errs[@error_start_count]
+        msg = "Parser without recover option encountered error or warning: #{first_err}"
+        raise XML::SyntaxError.new(msg)
+      end
+
+      def record_error(message)
+        err = XML::SyntaxError.new(
+          message,
+          domain: 5, # XML_FROM_HTML
+          level: 2,
+          file: @url,
+          line: @line,
+          column: @pos - @line_start + 1,
+        )
+        @doc.errors << err
+        err
+      end
+
+      def prepare_input(input, explicit_enc)
+        return if input.nil? || input.bytesize == 0
+
+        in_len = input.bytesize
+        b0 = input.getbyte(0)
+
+        # Ultra-fast zero-copy path for UTF-8 / US-ASCII strings without BOM
+        if b0 != 0xEF && b0 != 0xFF && b0 != 0xFE && b0 != 0
+          enc = input.encoding
+          if (enc == Encoding::UTF_8 || enc == Encoding::US_ASCII) &&
+              (explicit_enc.nil? || explicit_enc == "UTF-8" || explicit_enc == "utf-8" || explicit_enc == "US-ASCII")
+            @doc._encoding = explicit_enc || enc.name unless @is_fragment
+            if input.valid_encoding?
+              @str = input
+              @len = in_len
+              @pos = 0
+              return
+            else
+              record_error("Invalid byte sequence in UTF-8")
+              @str = input.scrub
+              @len = @str.bytesize
+              @pos = 0
+              return
+            end
+          end
+        end
+
+        # General encoding / BOM / transcoding path
+        bom_skip = 0
+        bom_enc = nil
+        if b0 == 0xEF && in_len >= 3 && input.getbyte(1) == 0xBB && input.getbyte(2) == 0xBF
+          bom_enc = Encoding::UTF_8
+          bom_skip = 3
+        elsif b0 == 0xFF && in_len >= 2 && input.getbyte(1) == 0xFE
+          if in_len >= 4 && input.getbyte(2) == 0 && input.getbyte(3) == 0
+            bom_enc = Encoding::UTF_32LE
+            bom_skip = 4
+          else
+            bom_enc = Encoding::UTF_16LE
+            bom_skip = 2
+          end
+        elsif b0 == 0xFE && in_len >= 2 && input.getbyte(1) == 0xFF
+          bom_enc = Encoding::UTF_16BE
+          bom_skip = 2
+        elsif b0 == 0 && in_len >= 4 && input.getbyte(1) == 0 && input.getbyte(2) == 0xFE && input.getbyte(3) == 0xFF
+          bom_enc = Encoding::UTF_32BE
+          bom_skip = 4
+        end
+
+        work = bom_skip > 0 ? input.byteslice(bom_skip, in_len - bom_skip) : input
+        source_enc = nil
+
+        if explicit_enc && !explicit_enc.empty?
+          @doc._encoding = explicit_enc.to_s unless @is_fragment
+          source_enc = Nokogiri::EncodingHandler.resolve_encoding(explicit_enc)
+        end
+
+        if source_enc.nil? && bom_enc
+          source_enc = bom_enc
+          @doc._encoding ||= bom_enc.name unless @is_fragment
+        end
+
+        if source_enc.nil?
+          wenc = work.encoding
+          if wenc != Encoding::ASCII_8BIT && wenc != Encoding::UTF_8 && wenc != Encoding::US_ASCII
+            source_enc = wenc
+            @doc._encoding ||= wenc.name unless @is_fragment
+          end
+        end
+
+        if source_enc && source_enc != Encoding::UTF_8
+          @str = transcode_to_utf8(work, source_enc)
+          @len = @str.bytesize
+          @pos = 0
+        else
+          s = work.encoding == Encoding::UTF_8 ? work : work.dup.force_encoding(Encoding::UTF_8)
+          unless s.valid_encoding?
+            record_error("Invalid byte sequence in UTF-8")
+            s = s.scrub
+          end
+          @str = s
+          @len = s.bytesize
+          @pos = 0
+        end
+      end
+
+      def transcode_to_utf8(bytes, source_enc)
+        s = (bytes.encoding == source_enc) ? bytes : bytes.dup.force_encoding(source_enc)
+        if s.valid_encoding?
+          s.encode(Encoding::UTF_8)
+        else
+          record_error("Invalid byte sequence in #{source_enc.name}")
+          s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+        end
+      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError, Encoding::ConverterNotFoundError => e
+        record_error("Encoding conversion error: #{e.message}")
+        s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      end
+
+      def advance_line_to(target_pos)
+        str = @str
+        len = @len
+        nl = @next_nl
+        while nl < target_pos
+          @line += 1
+          @line_start = nl + 1
+          nl = str.byteindex("\n", nl + 1) || len
+        end
+        @next_nl = nl
+      end
+
+      # Main ZJIT-optimized scanning loop (SIMD @next_nl and @next_amp cursors -> zero byte-by-byte text/attr scans!)
+      def parse_loop(root_parent)
+        str   = @str
+        len   = @len
+        parent = root_parent
+        table = CHAR_CLASS
+        indents = INDENT_STRINGS
+
+        @next_nl  = str.byteindex("\n") || len
+        @next_amp = str.byteindex("&") || len
+        @next_cr  = str.byteindex("\r") || len
+
+        while @pos < len
+          pos = @pos
+          b = str.getbyte(pos)
+
+          if b == 60 # '<'
+            advance_line_to(pos) if @next_nl < pos
+            if pos + 1 >= len
+              # Trailing lone '<' treated as text
+              parent = ensure_body_for_text(parent) unless @in_body
+              merge_or_append_text(parent, "<", @line)
+              @pos = len
+              break
+            end
+
+            b1 = str.getbyte(pos + 1)
+            if (table[b1] & MASK_TAG_START) != 0
+              @pos = pos + 1
+              @can_merge_text = 0
+              parent = parse_start_tag(parent)
+            elsif b1 == 47 # '</'
+              @pos = pos + 2
+              @can_merge_text = 0
+              parent = parse_end_tag(parent)
+            elsif b1 == 33 # '<!'
+              parent = parse_bang(parent, pos)
+            elsif b1 == 63 # '<?'
+              @can_merge_text = 0
+              parse_pi(parent, pos)
+            else
+              # Ill-formed '<' followed by non-tag char (e.g. "this < that"): literal text!
+              parent = ensure_body_for_text(parent) unless @in_body
+              merge_or_append_text(parent, "<", @line)
+              @can_merge_text = 1
+              @pos = pos + 1
+            end
+          else
+            # Leap to next '<' via SIMD memchr (`byteindex`)
+            lt = str.byteindex("<", pos)
+            text_end = lt || len
+            text_len = text_end - pos
+            advance_line_to(pos) if @next_nl < pos
+            start_line = @line
+
+            # Fast path for indentation whitespace "\n"+spaces, "\r\n"+spaces, "\n"+tabs (0 String allocs!)
+            if b == 10 && text_len <= 17 # '\n'
+              if text_len == 1
+                @pos = text_end
+                if @depth > 0
+                  unless @noblanks
+                    if @can_merge_text != 0
+                      merge_or_append_text(parent, indents[0], start_line)
+                    else
+                      parent._link_text_child(@doc, indents[0], start_line)
+                    end
+                  end
+                end
+                next
+              end
+              b_next = str.getbyte(pos + 1)
+              if b_next == 32 # ' '
+                j = pos + 2
+                only_spaces = true
+                while j < text_end
+                  if str.getbyte(j) != 32
+                    only_spaces = false
+                    break
+                  end
+                  j += 1
+                end
+                if only_spaces
+                  @pos = text_end
+                  if @depth > 0
+                    unless @noblanks
+                      if @can_merge_text != 0
+                        merge_or_append_text(parent, indents[text_len - 1], start_line)
+                      else
+                        parent._link_text_child(@doc, indents[text_len - 1], start_line)
+                      end
+                    end
+                  end
+                  next
+                end
+              elsif b_next == 9 && text_len <= 9 # '\t'
+                j = pos + 2
+                only_tabs = true
+                while j < text_end
+                  if str.getbyte(j) != 9
+                    only_tabs = false
+                    break
+                  end
+                  j += 1
+                end
+                if only_tabs
+                  @pos = text_end
+                  if @depth > 0
+                    unless @noblanks
+                      if @can_merge_text != 0
+                        merge_or_append_text(parent, TAB_INDENT_STRINGS[text_len - 1], start_line)
+                      else
+                        parent._link_text_child(@doc, TAB_INDENT_STRINGS[text_len - 1], start_line)
+                      end
+                    end
+                  end
+                  next
+                end
+              end
+            elsif b == 13 && text_len >= 2 && text_len <= 18 && str.getbyte(pos + 1) == 10 # '\r\n'
+              j = pos + 2
+              only_spaces = true
+              while j < text_end
+                if str.getbyte(j) != 32
+                  only_spaces = false
+                  break
+                end
+                j += 1
+              end
+              if only_spaces
+                @pos = text_end
+                if @depth > 0
+                  unless @noblanks
+                    if @can_merge_text != 0
+                      merge_or_append_text(parent, indents[text_len - 2], start_line)
+                    else
+                      parent._link_text_child(@doc, indents[text_len - 2], start_line)
+                    end
+                  end
+                end
+                next
+              end
+            end
+
+            if @depth == 0
+              # Outside any element: skip pure whitespace; non-whitespace opens implicit <html><body>
+              i = pos
+              all_ws = true
+              while i < text_end
+                if (table[str.getbyte(i)] & MASK_WS) == 0
+                  all_ws = false
+                  break
+                end
+                i += 1
+              end
+              if all_ws
+                @pos = text_end
+                next
+              end
+              parent = ensure_body_for_text(parent)
+              @next_amp = str.byteindex("&", pos) || len if @next_amp < pos
+              raw = if @next_amp < text_end
+                Html4Parser.decode_html_entities_slice(str, pos, text_end, @next_amp)
+              else
+                str.byteslice(pos, text_len)
+              end
+              @next_cr = str.byteindex("\r", pos) || len if @next_cr < pos
+              if @next_cr < text_end
+                raw = normalize_cr(raw)
+              end
+              @pos = text_end
+              if @can_merge_text != 0
+                merge_or_append_text(parent, raw, start_line)
+              else
+                parent._link_text_child(@doc, raw, start_line)
+              end
+            else
+              if @noblanks
+                i = pos
+                all_ws = true
+                while i < text_end
+                  if (table[str.getbyte(i)] & MASK_WS) == 0
+                    all_ws = false
+                    break
+                  end
+                  i += 1
+                end
+                if all_ws
+                  @pos = text_end
+                  next
+                end
+              end
+
+              # If non-whitespace text appears directly inside <head> or <html>, implicitly open <body>
+              unless @in_body
+                if @top_tag_id == TAG_HEAD || @top_tag_id == TAG_HTML
+                  i = pos
+                  all_ws = true
+                  while i < text_end
+                    if (table[str.getbyte(i)] & MASK_WS) == 0
+                      all_ws = false
+                      break
+                    end
+                    i += 1
+                  end
+                  parent = ensure_body_for_text(parent) unless all_ws
+                end
+              end
+
+              @pos = text_end
+              @next_amp = str.byteindex("&", pos) || len if @next_amp < pos
+              raw = if @next_amp < text_end
+                Html4Parser.decode_html_entities_slice(str, pos, text_end, @next_amp)
+              else
+                str.byteslice(pos, text_len)
+              end
+              @next_cr = str.byteindex("\r", pos) || len if @next_cr < pos
+              if @next_cr < text_end
+                raw = normalize_cr(raw)
+              end
+              if @can_merge_text != 0
+                merge_or_append_text(parent, raw, start_line)
+              else
+                parent._link_text_child(@doc, raw, start_line)
+              end
+            end
+          end
+        end
+      end
+
+      def append_text_node(parent, text, line)
+        if @can_merge_text != 0
+          merge_or_append_text(parent, text, line)
+        else
+          parent._link_text_child(@doc, text, line)
+        end
+      end
+
+      def merge_or_append_text(parent, text, line)
+        last = parent._last_child
+        if XML::Text === last
+          last._content = last._content + text
+        else
+          parent._link_text_child(@doc, text, line)
+        end
+      end
+
+      def push_implicit(parent, name, tag_id, line)
+        elem = XML::Element._fast_new(@doc, name, line)
+        parent._append_child_fast(elem)
+        @elem_stack[@depth]   = elem
+        @tag_id_stack[@depth] = tag_id
+        @depth += 1
+        @top_tag_id = tag_id
+        @in_body = true if tag_id == TAG_BODY
+        elem
+      end
+
+      def pop_one
+        @depth -= 1
+        if @depth > 0
+          @top_tag_id = @tag_id_stack[@depth - 1]
+          @elem_stack[@depth - 1]
+        else
+          @top_tag_id = TAG_UNKNOWN
+          @in_body = false
+          @doc
+        end
+      end
+
+      def ensure_body_for_text(parent)
+        return parent if @noimplied || @in_body
+
+        if @depth == 0
+          parent = push_implicit(@doc, "html", TAG_HTML, @line)
+          push_implicit(parent, "body", TAG_BODY, @line)
+        elsif @top_tag_id == TAG_HEAD
+          parent = pop_one
+          push_implicit(parent, "body", TAG_BODY, @line)
+        elsif @top_tag_id == TAG_HTML
+          push_implicit(parent, "body", TAG_BODY, @line)
+        else
+          parent
+        end
+      end
+
+      def ensure_implicit_structure(parent, tag_id, flags, line)
+        return parent if @noimplied
+
+        if @depth == 0
+          if tag_id == TAG_HTML
+            return @doc
+          elsif tag_id == TAG_HEAD
+            return push_implicit(@doc, "html", TAG_HTML, line)
+          elsif tag_id == TAG_BODY || tag_id == TAG_FRAMESET
+            return push_implicit(@doc, "html", TAG_HTML, line)
+          elsif (flags & FLAG_HEAD_ELEM) != 0
+            h = push_implicit(@doc, "html", TAG_HTML, line)
+            return push_implicit(h, "head", TAG_HEAD, line)
+          else
+            h = push_implicit(@doc, "html", TAG_HTML, line)
+            return push_implicit(h, "body", TAG_BODY, line)
+          end
+        end
+
+        if @top_tag_id == TAG_HTML
+          if tag_id == TAG_HEAD || tag_id == TAG_BODY || tag_id == TAG_FRAMESET
+            return parent
+          elsif (flags & FLAG_HEAD_ELEM) != 0
+            return push_implicit(parent, "head", TAG_HEAD, line)
+          else
+            return push_implicit(parent, "body", TAG_BODY, line)
+          end
+        end
+
+        if @top_tag_id == TAG_HEAD
+          if (flags & FLAG_HEAD_ELEM) != 0 || tag_id == TAG_NOSCRIPT || tag_id == TAG_OBJECT
+            return parent
+          elsif tag_id == TAG_BODY || tag_id == TAG_FRAMESET
+            return pop_one
+          else
+            parent = pop_one
+            return push_implicit(parent, "body", TAG_BODY, line)
+          end
+        end
+
+        parent
+      end
+
+      # Auto-close open elements per libxml2 HTML4 rules.
+      # Returns new parent, or `nil` if the duplicate tag (e.g. second <html>/<body>/<head>) should be skipped.
+      def handle_autoclose(parent, tag_id, flags)
+        tflags = TAG_FLAGS
+        ids    = @tag_id_stack
+        min_d  = @is_fragment ? 1 : 0
+
+        # Structural duplicate guards
+        if tag_id == TAG_HTML
+          return nil if @depth > min_d && ids[min_d] == TAG_HTML
+          return parent
+        elsif tag_id == TAG_BODY
+          # If <body> is already open on stack, ignore duplicate <body>
+          i = @depth - 1
+          while i >= min_d
+            return nil if ids[i] == TAG_BODY
+            i -= 1
+          end
+          parent = pop_one if @top_tag_id == TAG_HEAD
+          return parent
+        elsif tag_id == TAG_HEAD
+          # Ignore duplicate <head> if <head> or <body> is already open
+          i = @depth - 1
+          while i >= min_d
+            tid = ids[i]
+            return nil if tid == TAG_HEAD || tid == TAG_BODY
+            i -= 1
+          end
+          return parent
+        end
+
+        # Block element closing an open <p>
+        if (flags & FLAG_CLOSES_P) != 0
+          if @top_tag_id == TAG_P
+            parent = pop_one
+          else
+            # Search up to nearest block boundary for an open <p>
+            i = @depth - 1
+            while i >= min_d
+              tid = ids[i]
+              if tid == TAG_P
+                while @depth > i
+                  parent = pop_one
+                end
+                break
+              end
+              break if (tflags[tid] & FLAG_BLOCK_BOUNDARY) != 0
+              i -= 1
+            end
+          end
+        end
+
+        # Element-specific auto-close rules
+        if tag_id == TAG_LI
+          i = @depth - 1
+          while i >= min_d
+            tid = ids[i]
+            if tid == TAG_LI
+              while @depth > i
+                parent = pop_one
+              end
+              break
+            end
+            break if tid == TAG_UL || tid == TAG_OL || tid == TAG_DIR || tid == TAG_MENU || tid == TAG_TABLE || tid == TAG_BODY
+            i -= 1
+          end
+        elsif tag_id == TAG_DT || tag_id == TAG_DD
+          i = @depth - 1
+          while i >= min_d
+            tid = ids[i]
+            if tid == TAG_DT || tid == TAG_DD
+              while @depth > i
+                parent = pop_one
+              end
+              break
+            end
+            break if tid == TAG_DL || tid == TAG_TABLE || tid == TAG_BODY
+            i -= 1
+          end
+        elsif tag_id == TAG_OPTION
+          parent = pop_one if @top_tag_id == TAG_OPTION
+        elsif tag_id == TAG_OPTGROUP
+          parent = pop_one if @top_tag_id == TAG_OPTION
+          parent = pop_one if @top_tag_id == TAG_OPTGROUP
+        elsif tag_id == TAG_TD || tag_id == TAG_TH
+          i = @depth - 1
+          while i >= min_d
+            tid = ids[i]
+            if tid == TAG_TD || tid == TAG_TH
+              while @depth > i
+                parent = pop_one
+              end
+              break
+            end
+            break if tid == TAG_TR || tid == TAG_TABLE || tid == TAG_THEAD || tid == TAG_TBODY || tid == TAG_TFOOT || tid == TAG_BODY
+            i -= 1
+          end
+        elsif tag_id == TAG_TR
+          i = @depth - 1
+          while i >= min_d
+            tid = ids[i]
+            if tid == TAG_TR || tid == TAG_TD || tid == TAG_TH || tid == TAG_COLGROUP || tid == TAG_CAPTION
+              while @depth > i
+                parent = pop_one
+              end
+              i = @depth - 1
+              next
+            end
+            break if tid == TAG_TABLE || tid == TAG_THEAD || tid == TAG_TBODY || tid == TAG_TFOOT || tid == TAG_BODY
+            i -= 1
+          end
+        elsif tag_id == TAG_THEAD || tag_id == TAG_TBODY || tag_id == TAG_TFOOT
+          i = @depth - 1
+          while i >= min_d
+            tid = ids[i]
+            if tid == TAG_THEAD || tid == TAG_TBODY || tid == TAG_TFOOT || tid == TAG_TR || tid == TAG_TD || tid == TAG_TH || tid == TAG_COLGROUP || tid == TAG_CAPTION
+              while @depth > i
+                parent = pop_one
+              end
+              i = @depth - 1
+              next
+            end
+            break if tid == TAG_TABLE || tid == TAG_BODY
+            i -= 1
+          end
+        elsif tag_id == TAG_COLGROUP || tag_id == TAG_CAPTION
+          parent = pop_one if @top_tag_id == TAG_COLGROUP || @top_tag_id == TAG_CAPTION
+        elsif tag_id == TAG_A
+          i = @depth - 1
+          while i >= min_d
+            tid = ids[i]
+            if tid == TAG_A
+              while @depth > i
+                parent = pop_one
+              end
+              break
+            end
+            break if tid == TAG_TABLE || tid == TAG_BODY || tid == TAG_TD || tid == TAG_TH
+            i -= 1
+          end
+        end
+
+        parent
+      end
+
+      def parse_start_tag(parent)
+        str   = @str
+        len   = @len
+        table = CHAR_CLASS
+        lower = LOWER_BYTE
+        start_line = @line
+
+        # Scan and ASCII-lowercase tag name with Fixnum packing (0 String allocs for all standard HTML tags!)
+        pos = @pos
+        start = pos
+        key1 = 1
+        key2 = 1
+        while pos < len
+          b = str.getbyte(pos)
+          break if (table[b] & MASK_TAG_CHAR) == 0
+          lb = lower[b]
+          off = pos - start
+          if off < 7
+            key1 = (key1 << 8) | lb
+          elsif off < 14
+            key2 = (key2 << 8) | lb
+          end
+          pos += 1
+        end
+        @pos = pos
+        nlen = pos - start
+
+        # Ultra-fast inline Fixnum dispatch for top HTML tags (0 Hash lookups!), single-Hash fallback
+        if nlen <= 7
+          if key1 == KEY_SPAN
+            tag_name = "span"; tag_id = TAG_SPAN; flags = 0
+          elsif key1 == KEY_BR
+            tag_name = "br"; tag_id = TAG_BR; flags = FLAG_VOID
+          elsif key1 == KEY_A
+            tag_name = "a"; tag_id = TAG_A; flags = FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE
+          elsif key1 == KEY_P
+            tag_name = "p"; tag_id = TAG_P; flags = FLAG_CLOSES_P | FLAG_OPEN_CLOSABLE
+          elsif key1 == KEY_LI
+            tag_name = "li"; tag_id = TAG_LI; flags = FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
+          elsif key1 == KEY_DIV
+            tag_name = "div"; tag_id = TAG_DIV; flags = FLAG_CLOSES_P | FLAG_BLOCK_BOUNDARY
+          elsif key1 == KEY_TD
+            tag_name = "td"; tag_id = TAG_TD; flags = FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
+          elsif key1 == KEY_TR
+            tag_name = "tr"; tag_id = TAG_TR; flags = FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
+          elsif key1 == KEY_LINK
+            tag_name = "link"; tag_id = TAG_LINK; flags = FLAG_VOID | FLAG_HEAD_ELEM
+          elsif key1 == KEY_H2
+            tag_name = "h2"; tag_id = TAG_H2; flags = FLAG_CLOSES_P
+          elsif key1 == KEY_IMG
+            tag_name = "img"; tag_id = TAG_IMG; flags = FLAG_VOID
+          elsif (entry = PACKED_TAG_ENTRY[key1])
+            tag_name = entry[0]; tag_id = entry[1]; flags = entry[2]
+          else
+            tag_name = intern_extra_tag(start, nlen); tag_id = TAG_UNKNOWN; flags = 0
+          end
+        elsif nlen <= 14
+          sub = PACKED_TAG_ENTRY2[key1]
+          if sub && (entry = sub[key2])
+            tag_name = entry[0]; tag_id = entry[1]; flags = entry[2]
+          else
+            tag_name = intern_extra_tag(start, nlen); tag_id = TAG_UNKNOWN; flags = 0
+          end
+        else
+          tag_name = intern_extra_tag(start, nlen); tag_id = TAG_UNKNOWN; flags = 0
+        end
+
+        # Fast-scan attributes directly into flat stride-4 array (nil if no attributes!)
+        attrs_arr = nil
+        self_closing = false
+
+        while @pos < len
+          pos = @pos
+          b = str.getbyte(pos)
+          while (table[b] & MASK_WS) != 0
+            pos += 1
+            break if pos >= len
+            b = str.getbyte(pos)
+          end
+          @pos = pos
+          break if pos >= len
+
+          if b == 62 # '>'
+            @pos = pos + 1
+            break
+          elsif b == 47 # '/'
+            if pos + 1 < len && str.getbyte(pos + 1) == 62 # '/>'
+              @pos = pos + 2
+              self_closing = true
+              break
+            else
+              @pos = pos + 1
+              next
+            end
+          end
+
+          # Scan attribute name (lowercased + packed Fixnum lookup)
+          astart = pos
+          akey1 = 1
+          akey2 = 1
+          while pos < len
+            ab = str.getbyte(pos)
+            break if (table[ab] & MASK_ATTR_STOP) != 0
+            alb = lower[ab]
+            aoff = pos - astart
+            if aoff < 7
+              akey1 = (akey1 << 8) | alb
+            elsif aoff < 14
+              akey2 = (akey2 << 8) | alb
+            end
+            pos += 1
+          end
+          @pos = pos
+          alen = pos - astart
+          if alen == 0
+            # Unexpected '=' or stray char
+            @pos = pos + 1
+            next
+          end
+
+          if alen <= 7
+            attr_name = if akey1 == KEY_CLASS
+              "class"
+            elsif akey1 == KEY_HREF
+              "href"
+            elsif akey1 == KEY_STYLE
+              "style"
+            elsif akey1 == KEY_TITLE
+              "title"
+            elsif akey1 == KEY_ID
+              "id"
+            elsif akey1 == KEY_SRC
+              "src"
+            elsif akey1 == KEY_REL
+              "rel"
+            elsif akey1 == KEY_TYPE
+              "type"
+            else
+              PACKED_ATTR_NAME[akey1] || intern_extra_attr(astart, alen)
+            end
+          elsif alen <= 14
+            asub = PACKED_ATTR_NAME2[akey1]
+            attr_name = (asub && asub[akey2]) || intern_extra_attr(astart, alen)
+          else
+            attr_name = intern_extra_attr(astart, alen)
+          end
+
+          # Skip whitespace after attribute name
+          while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
+            pos += 1
+          end
+          @pos = pos
+
+          # Check for '='
+          if pos < len && str.getbyte(pos) == 61 # '='
+            pos += 1
+            while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
+              pos += 1
+            end
+            @pos = pos
+
+            if pos >= len
+              attr_val = ""
+            else
+              q = str.getbyte(pos)
+              if q == 34 || q == 39 # '"' or "'"
+                vstart = pos + 1
+                qend = str.byteindex(q == 34 ? '"' : "'", vstart)
+                if qend
+                  vend = qend
+                  @pos = qend + 1
+                else
+                  record_error("AttValue: #{q == 34 ? '"' : "'"} expected")
+                  vend = len
+                  @pos = len
+                end
+              elsif q == 62 # '>' immediately after '='
+                vstart = pos
+                vend = pos
+              else
+                # Unquoted attribute value
+                vstart = pos
+                while pos < len && (table[str.getbyte(pos)] & MASK_UNQUOTED_STOP) == 0
+                  pos += 1
+                end
+                vend = pos
+                @pos = pos
+              end
+
+              if vend > vstart
+                @next_amp = str.byteindex("&", vstart) || len if @next_amp < vstart
+                attr_val = if @next_amp < vend
+                  Html4Parser.decode_html_entities_slice(str, vstart, vend, @next_amp)
+                else
+                  str.byteslice(vstart, vend - vstart)
+                end
+                @next_cr = str.byteindex("\r", vstart) || len if @next_cr < vstart
+                if @next_cr < vend
+                  attr_val = normalize_cr(attr_val)
+                end
+              else
+                attr_val = ""
+              end
+            end
+          else
+            # Boolean / valueless attribute
+            attr_val = BOOLEAN_ATTRS[attr_name]
+          end
+
+          # Append to flat stride-4 attribute array (ignoring duplicate attr names, keeping first)
+          if attrs_arr
+            dup_found = false
+            di = 0
+            dlen = attrs_arr.length
+            while di < dlen
+              if attrs_arr[di] == attr_name
+                dup_found = true
+                break
+              end
+              di += 4
+            end
+            attrs_arr << attr_name << attr_val << nil << nil unless dup_found
+          else
+            attrs_arr = [attr_name, attr_val, nil, nil]
+          end
+        end
+
+        # Implicit structure & auto-close (O(1) fast path when inside body!)
+        tflags = TAG_FLAGS
+
+        if @in_body
+          if (flags & FLAG_AUTOCLOSE_SPECIAL) != 0 || (tflags[@top_tag_id] & FLAG_OPEN_CLOSABLE) != 0
+            new_parent = handle_autoclose(parent, tag_id, flags)
+            return parent if new_parent.nil? # Duplicate <html>/<body>/<head> ignored
+            parent = new_parent
+          end
+        else
+          parent = ensure_implicit_structure(parent, tag_id, flags, start_line)
+          if @depth > 0 && ((flags & FLAG_AUTOCLOSE_SPECIAL) != 0 || (tflags[@top_tag_id] & FLAG_OPEN_CLOSABLE) != 0)
+            new_parent = handle_autoclose(parent, tag_id, flags)
+            return parent if new_parent.nil?
+            parent = new_parent
+          end
+        end
+
+        if @depth == 0
+          elem = XML::Element._fast_new(@doc, tag_name, start_line)
+          elem._attrs = attrs_arr if attrs_arr
+          @doc._append_child_fast(elem)
+        else
+          elem = parent._link_elem_child(@doc, tag_name, attrs_arr, start_line)
+        end
+
+        # Void elements never push onto stack
+        if (flags & FLAG_VOID) != 0
+          return parent
+        end
+
+        # Raw text (<script>, <style>, ...) or RCDATA (<title>, <textarea>)
+        if (flags & (FLAG_RAW_TEXT | FLAG_RCDATA)) != 0
+          return parent if self_closing
+          parse_raw_text_element(elem, tag_name, (flags & FLAG_RCDATA) != 0)
+          return parent
+        end
+
+        # In HTML4, self-closing syntax <div/> on non-void elements: libxml2 treats `<div/>` as empty in XML-style HTML
+        if self_closing
+          return parent
+        end
+
+        @elem_stack[@depth]   = elem
+        @tag_id_stack[@depth] = tag_id
+        @depth += 1
+        @top_tag_id = tag_id
+        @in_body = true if tag_id == TAG_BODY
+        elem
+      end
+
+      def parse_raw_text_element(elem, tag_name, decode_entities)
+        str = @str
+        len = @len
+        lower = LOWER_BYTE
+        table = CHAR_CLASS
+        tlen = tag_name.bytesize
+        content_start = @pos
+        start_line = @line
+        search = content_start
+
+        close_pos = nil
+        after_end = len
+
+        while search < len
+          cand = str.byteindex("</", search)
+          break unless cand
+
+          name_pos = cand + 2
+          if name_pos + tlen <= len
+            match = true
+            k = 0
+            while k < tlen
+              if lower[str.getbyte(name_pos + k)] != tag_name.getbyte(k)
+                match = false
+                break
+              end
+              k += 1
+            end
+            if match
+              after_name = name_pos + tlen
+              if after_name >= len
+                close_pos = cand
+                after_end = len
+                break
+              end
+              ab = str.getbyte(after_name)
+              if ab == 62 # '>'
+                close_pos = cand
+                after_end = after_name + 1
+                break
+              elsif (table[ab] & MASK_WS) != 0 || ab == 47
+                gt = str.byteindex(">", after_name)
+                close_pos = cand
+                after_end = gt ? gt + 1 : len
+                break
+              end
+            end
+          end
+          search = cand + 2
+        end
+
+        content_end = close_pos || len
+        if content_end > content_start
+          raw = if decode_entities
+            @next_amp = str.byteindex("&", content_start) || len if @next_amp < content_start
+            if @next_amp < content_end
+              Html4Parser.decode_html_entities_slice(str, content_start, content_end, @next_amp)
+            else
+              str.byteslice(content_start, content_end - content_start)
+            end
+          else
+            str.byteslice(content_start, content_end - content_start)
+          end
+          elem._link_text_child(@doc, raw, start_line)
+        end
+
+        @pos = close_pos ? after_end : len
+      end
+
+      # Zero-allocation case-insensitive closing tag verification
+      def parse_end_tag(parent)
+        str   = @str
+        len   = @len
+        table = CHAR_CLASS
+        lower = LOWER_BYTE
+
+        pos = @pos
+        name_start = pos
+        while pos < len && (table[str.getbyte(pos)] & MASK_TAG_CHAR) != 0
+          pos += 1
+        end
+        name_len = pos - name_start
+        @pos = pos
+
+        # Skip whitespace before '>'
+        while @pos < len && (table[str.getbyte(@pos)] & MASK_WS) != 0
+          @pos += 1
+        end
+
+        if @pos < len && str.getbyte(@pos) == 62 # '>'
+          @pos += 1
+        else
+          record_error("expected '>'")
+          # Do not consume '<' so subsequent tags still parse
+          if @pos < len && str.getbyte(@pos) != 60
+            gt = str.byteindex(">", @pos)
+            lt = str.byteindex("<", @pos)
+            if gt && (lt.nil? || gt < lt)
+              @pos = gt + 1
+            elsif lt
+              @pos = lt
+            else
+              @pos = len
+            end
+          end
+        end
+
+        return parent if name_len == 0
+
+        min_depth = @is_fragment ? 1 : 0
+        if @depth <= min_depth
+          closing_name = lowercase_slice(name_start, name_len)
+          record_error("Unexpected end tag : #{closing_name}")
+          return parent
+        end
+
+        # Fast-path zero-alloc check against top of @elem_stack (inlined pop_one -> 0 calls!)
+        top_idx = @depth - 1
+        expected = @elem_stack[top_idx]._name
+        if expected.bytesize == name_len
+          match = true
+          k = 0
+          while k < name_len
+            if lower[str.getbyte(name_start + k)] != expected.getbyte(k)
+              match = false
+              break
+            end
+            k += 1
+          end
+          if match
+            @depth = top_idx
+            if top_idx > 0
+              @top_tag_id = @tag_id_stack[top_idx - 1]
+              return @elem_stack[top_idx - 1]
+            else
+              @top_tag_id = TAG_UNKNOWN
+              @in_body = false
+              return @doc
+            end
+          end
+        end
+
+        # Mismatched closing tag: search stack for a matching open element
+        closing_name = lowercase_slice(name_start, name_len)
+        idx = top_idx - 1
+        while idx >= min_depth
+          if @elem_stack[idx]._name == closing_name
+            # Unwind down to and including idx
+            while @depth > idx
+              parent = pop_one
+            end
+            return parent
+          end
+          idx -= 1
+        end
+
+        # No matching open element found: record error and keep stack intact
+        record_error("Unexpected end tag : #{closing_name}")
+        parent
+      end
+
+      def parse_bang(parent, pos)
+        str = @str
+        len = @len
+        start_line = @line
+
+        # Comment: '<!--'
+        if pos + 3 < len && str.getbyte(pos + 2) == 45 && str.getbyte(pos + 3) == 45
+          start = pos + 4
+          if start < len && str.getbyte(start) == 62 # '<!-->' abrupt closing of empty comment
+            content = ""
+            @pos = start + 1
+          elsif start + 1 < len && str.getbyte(start) == 45 && str.getbyte(start + 1) == 62 # '<!--->' abrupt closing of empty comment
+            content = ""
+            @pos = start + 2
+          else
+            d = str.byteindex("--", start)
+            close = nil
+            close_len = 0
+            while d
+              if d + 2 < len && str.getbyte(d + 2) == 62 # '-->'
+                close = d
+                close_len = 3
+                break
+              elsif d + 3 < len && str.getbyte(d + 2) == 33 && str.getbyte(d + 3) == 62 # '--!>'
+                close = d
+                close_len = 4
+                break
+              end
+              d = str.byteindex("--", d + 1)
+            end
+            if close
+              content = str.byteslice(start, close - start)
+              @pos = close + close_len
+            else
+              content = str.byteslice(start, len - start)
+              @pos = len
+            end
+          end
+          @can_merge_text = 0
+          cmt = XML::Comment._fast_new(@doc, content, start_line)
+          if @depth == 0
+            @doc._append_child_fast(cmt)
+          else
+            parent._append_child_fast(cmt)
+          end
+          return parent
+        end
+
+        # DOCTYPE (case-insensitive '<!doctype')
+        if pos + 9 <= len
+          b2 = LOWER_BYTE[str.getbyte(pos + 2)]
+          if b2 == 100 # 'd'
+            if LOWER_BYTE[str.getbyte(pos + 3)] == 111 && # 'o'
+                LOWER_BYTE[str.getbyte(pos + 4)] == 99 && # 'c'
+                LOWER_BYTE[str.getbyte(pos + 5)] == 116 && # 't'
+                LOWER_BYTE[str.getbyte(pos + 6)] == 121 && # 'y'
+                LOWER_BYTE[str.getbyte(pos + 7)] == 112 && # 'p'
+                LOWER_BYTE[str.getbyte(pos + 8)] == 101    # 'e'
+              @pos = pos + 9
+              parse_doctype
+              return parent
+            end
+          elsif b2 == 91 && pos + 8 < len && str.byteslice(pos + 2, 7) == "[CDATA["
+            start = pos + 9
+            close = str.byteindex("]]>", start)
+            if close
+              content = str.byteslice(start, close - start)
+              @pos = close + 3
+            else
+              content = str.byteslice(start, len - start)
+              @pos = len
+            end
+            if @nocdata
+              merge_or_append_text(parent, content, start_line)
+              @can_merge_text = 1
+            else
+              @can_merge_text = 0
+              parent._append_child_fast(XML::CDATA._fast_new(@doc, content, start_line))
+            end
+            return parent
+          end
+        end
+
+        # Bogus comment / conditional HTML comment (e.g. <! comment >, <![if foo]>, <![endif]>):
+        # Per WHATWG HTML / libxml2 >= 2.14, emit as a Comment node up to '>' (or EOF).
+        gt = str.byteindex(">", pos + 2)
+        content = gt ? str.byteslice(pos + 2, gt - (pos + 2)) : str.byteslice(pos + 2, len - (pos + 2))
+        @pos = gt ? gt + 1 : len
+        @can_merge_text = 0
+        cmt = XML::Comment._fast_new(@doc, content, start_line)
+        if @depth == 0
+          @doc._append_child_fast(cmt)
+        else
+          parent._append_child_fast(cmt)
+        end
+        parent
+      end
+
+      def parse_doctype
+        str = @str
+        len = @len
+        table = CHAR_CLASS
+
+        skip_ws
+        name_start = @pos
+        while @pos < len && (table[str.getbyte(@pos)] & MASK_TAG_CHAR) != 0
+          @pos += 1
+        end
+        name = @pos > name_start ? lowercase_slice(name_start, @pos - name_start) : "html"
+
+        skip_ws
+        external_id = nil
+        system_id   = nil
+
+        if @pos + 6 <= len
+          kw = str.byteslice(@pos, 6)
+          if kw.casecmp?("PUBLIC")
+            @pos += 6
+            skip_ws
+            external_id = scan_quoted_string
+            skip_ws
+            system_id = scan_quoted_string
+          elsif kw.casecmp?("SYSTEM")
+            @pos += 6
+            skip_ws
+            system_id = scan_quoted_string
+          end
+        end
+
+        gt = str.byteindex(">", @pos)
+        @pos = gt ? gt + 1 : len
+
+        unless @has_doctype || @is_fragment
+          dtd = XML::DTD._fast_new(@doc, name, external_id, system_id)
+          @doc._internal_subset = dtd
+          @doc._append_child_fast(dtd)
+          @has_doctype = true
+        end
+      end
+
+      def parse_pi(parent, pos)
+        str = @str
+        len = @len
+        start_line = @line
+        # Per WHATWG HTML / libxml2 >= 2.14, '<?...' in HTML4 is a bogus comment up to '>' (or EOF)
+        gt = str.byteindex(">", pos + 1)
+        content = gt ? str.byteslice(pos + 1, gt - (pos + 1)) : str.byteslice(pos + 1, len - (pos + 1))
+        @pos = gt ? gt + 1 : len
+        @can_merge_text = 0
+        cmt = XML::Comment._fast_new(@doc, content, start_line)
+        if @depth == 0
+          @doc._append_child_fast(cmt)
+        else
+          parent._append_child_fast(cmt)
+        end
+      end
+
+      def normalize_cr(s)
+        len = s.bytesize
+        cr = s.byteindex("\r", 0)
+        return s unless cr
+
+        all_crlf = true
+        p = cr
+        while p
+          if p + 1 >= len || s.getbyte(p + 1) != 10
+            all_crlf = false
+            break
+          end
+          p = s.byteindex("\r", p + 2)
+        end
+        if all_crlf
+          s.delete!("\r")
+          return s
+        end
+
+        s.gsub!("\r\n", "\n")
+        s.tr!("\r", "\n")
+        s
+      end
+
+      def scan_quoted_string
+        return nil if @pos >= @len
+
+        q = @str.getbyte(@pos)
+        return nil unless q == 34 || q == 39
+
+        @pos += 1
+        start = @pos
+        qend = @str.byteindex(q == 34 ? '"' : "'", start)
+        unless qend
+          val = @str.byteslice(start, @len - start)
+          @pos = @len
+          return val
+        end
+        val = @str.byteslice(start, qend - start)
+        @pos = qend + 1
+        val
+      end
+
+      def skip_ws
+        str = @str
+        len = @len
+        pos = @pos
+        table = CHAR_CLASS
+        while pos < len
+          b = str.getbyte(pos)
+          break if (table[b] & MASK_WS) == 0
+          if b == 10
+            @line += 1
+            @line_start = pos + 1
+          end
+          pos += 1
+        end
+        @pos = pos
+      end
+
+      def lowercase_slice(start, nlen)
+        s = @str.byteslice(start, nlen)
+        # Fast check if any uppercase ASCII byte exists before calling downcase!
+        i = 0
+        while i < nlen
+          b = s.getbyte(i)
+          if b >= 65 && b <= 90
+            s.downcase!(:ascii)
+            break
+          end
+          i += 1
+        end
+        s
+      end
+
+      def intern_extra_tag(start, nlen)
+        raw = lowercase_slice(start, nlen)
+        pool = (@extra_tags ||= {})
+        pool[raw] ||= -raw
+      end
+
+      def intern_extra_attr(start, nlen)
+        raw = lowercase_slice(start, nlen)
+        pool = (@extra_attrs ||= {})
+        pool[raw] ||= -raw
+      end
+    end
+  end
+
+  module XML
+    class Element
+      # Single-shot shape-stable initializer matching XML::Node#_init_node ivar order exactly.
+      def _init_elem_child(doc, name, attrs, line, parent, prev)
+        @document     = doc
+        @node_type    = Node::ELEMENT_NODE
+        @name         = name
+        @parent       = parent
+        @first_child  = nil
+        @last_child   = nil
+        @prev_sibling = prev
+        @next_sibling = nil
+        @content      = nil
+        @attrs        = attrs
+        @namespace    = nil
+        @ns_defs      = nil
+        @line         = line
+        self
+      end
+
+      # Monomorphic Element child creation + linking (inlines GC bump-pointer allocate!)
+      def _link_elem_child(doc, name, attrs, line)
+        last = @last_child
+        elem = XML::Element.allocate
+        elem._init_elem_child(doc, name, attrs, line, self, last)
+        if last
+          last._next_sibling = elem
+          @last_child = elem
+        else
+          @first_child = elem
+          @last_child = elem
+        end
+        elem
+      end
+
+      # Monomorphic Text child creation + linking (inlines GC bump-pointer allocate!)
+      def _link_text_child(doc, content, line)
+        last = @last_child
+        txt = XML::Text.allocate
+        txt._init_text_child(doc, content, line, self, last)
+        if last
+          last._next_sibling = txt
+          @last_child = txt
+        else
+          @first_child = txt
+          @last_child = txt
+        end
+        txt
+      end
+    end
+
+    class Text
+      # Single-shot shape-stable initializer matching XML::Node#_init_node ivar order exactly.
+      def _init_text_child(doc, content, line, parent, prev)
+        @document     = doc
+        @node_type    = Node::TEXT_NODE
+        @name         = "text"
+        @parent       = parent
+        @first_child  = nil
+        @last_child   = nil
+        @prev_sibling = prev
+        @next_sibling = nil
+        @content      = content
+        @attrs        = nil
+        @namespace    = nil
+        @ns_defs      = nil
+        @line         = line
+        self
+      end
+    end
+  end
+end

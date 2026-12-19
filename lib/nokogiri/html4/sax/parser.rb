@@ -2,46 +2,71 @@
 
 module Nokogiri
   module HTML4
-    ###
-    # Nokogiri provides a SAX parser to process HTML4 which will provide HTML recovery
-    # ("autocorrection") features.
-    #
-    # See Nokogiri::HTML4::SAX::Parser for a basic example of using a SAX parser with HTML.
-    #
-    # For more information on SAX parsers, see Nokogiri::XML::SAX
-    #
     module SAX
-      ###
-      # This parser is a SAX style parser that reads its input as it deems necessary. The parser
-      # takes a Nokogiri::XML::SAX::Document, an optional encoding, then given an HTML input, sends
-      # messages to the Nokogiri::XML::SAX::Document.
-      #
-      # ⚠️️️ This is an HTML4 parser and so may not support some HTML5 features and behaviors.
-      #
-      # Here is a basic usage example:
-      #
-      #   class MyHandler < Nokogiri::XML::SAX::Document
-      #     def start_element name, attributes = []
-      #       puts "found a #{name}"
-      #     end
-      #   end
-      #
-      #   parser = Nokogiri::HTML4::SAX::Parser.new(MyHandler.new)
-      #
-      #   # Hand an IO object to the parser, which will read the HTML from the IO.
-      #   File.open(path_to_html) do |f|
-      #     parser.parse(f)
-      #   end
-      #
-      # For more information on \SAX parsers, see Nokogiri::XML::SAX or the parent class
-      # Nokogiri::XML::SAX::Parser.
-      #
-      # Also see Nokogiri::XML::SAX::Document for the available events.
-      #
       class Parser < Nokogiri::XML::SAX::Parser
-        # this class inherits its behavior from Nokogiri::XML::SAX::Parser, but note that superclass
-        # uses Nokogiri::ClassResolver to use HTML4::SAX::ParserContext as the context class for
-        # this class, which is where the real behavioral differences are implemented.
+        ENCODINGS = { # :nodoc:
+          "NONE" => 0,
+          "UTF-8" => 1,
+          "UTF16LE" => 2,
+          "UTF16BE" => 3,
+          "UCS4LE" => 4,
+          "UCS4BE" => 5,
+          "EBCDIC" => 6,
+          "UCS4-2143" => 7,
+          "UCS4-3412" => 8,
+          "UCS2" => 9,
+          "ISO-8859-1" => 10,
+          "ISO-8859-2" => 11,
+          "ISO-8859-3" => 12,
+          "ISO-8859-4" => 13,
+          "ISO-8859-5" => 14,
+          "ISO-8859-6" => 15,
+          "ISO-8859-7" => 16,
+          "ISO-8859-8" => 17,
+          "ISO-8859-9" => 18,
+          "ISO-2022-JP" => 19,
+          "SHIFT-JIS" => 20,
+          "EUC-JP" => 21,
+          "ASCII" => 22,
+        }.freeze
+        REVERSE_ENCODINGS = ENCODINGS.invert.freeze # :nodoc:
+        deprecate_constant :ENCODINGS
+
+        def initialize(doc = Nokogiri::XML::SAX::Document.new, encoding = nil)
+          @encoding = encoding
+          @document = doc
+          @warned   = false
+        end
+
+        def parse(input, &block)
+          if input.respond_to?(:read) && input.respond_to?(:close)
+            parse_io(input, &block)
+          else
+            parse_memory(input, &block)
+          end
+        end
+
+        def parse_io(io, encoding = @encoding)
+          ctx = related_class("ParserContext").io(io, encoding)
+          yield ctx if block_given?
+          ctx.parse_with(self)
+        end
+
+        def parse_memory(input, encoding = @encoding)
+          ctx = related_class("ParserContext").memory(input, encoding)
+          yield ctx if block_given?
+          ctx.parse_with(self)
+        end
+
+        def parse_file(filename, encoding = @encoding)
+          raise ArgumentError, "no filename provided" unless filename
+          raise Errno::ENOENT unless File.exist?(filename)
+          raise Errno::EISDIR if File.directory?(filename)
+
+          ctx = related_class("ParserContext").file(filename, encoding)
+          yield ctx if block_given?
+          ctx.parse_with(self)
+        end
       end
     end
   end

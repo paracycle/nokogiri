@@ -2,14 +2,6 @@
 
 module Nokogiri
   module HTML4
-    # Libxml2's parser has poor support for encoding detection.  First, it does not recognize the
-    # HTML5 style meta charset declaration.  Secondly, even if it successfully detects an encoding
-    # hint, it does not re-decode or re-parse the preceding part which may be garbled.
-    #
-    # EncodingReader aims to perform advanced encoding detection beyond what Libxml2 does, and to
-    # emulate rewinding of a stream and make Libxml2 redo parsing from the start when an encoding
-    # hint is found.
-
     # :nodoc: all
     class EncodingReader
       class EncodingFound < StandardError
@@ -36,9 +28,9 @@ module Nokogiri
           (charset = attr["charset"]) &&
             (@encoding = charset)
           (http_equiv = attr["http-equiv"]) &&
-            http_equiv.match(/\AContent-Type\z/i) &&
+            http_equiv.match?(/\AContent-Type\z/i) &&
             (content = attr["content"]) &&
-            (m = content.match(/;\s*charset\s*=\s*([\w-]+)/)) &&
+            (m = content.match(/;\s*charset\s*=\s*([\w-]+)/i)) &&
             (@encoding = m[1])
         end
       end
@@ -57,26 +49,23 @@ module Nokogiri
       end
 
       def self.detect_encoding(chunk)
-        (m = chunk.match(/\A(<\?xml[ \t\r\n][^>]*>)/)) &&
-          (return Nokogiri.XML(m[1]).encoding)
+        return nil if chunk.nil? || chunk.empty?
 
-        if Nokogiri.jruby?
-          (m = chunk.match(/(<meta\s)(.*)(charset\s*=\s*([\w-]+))(.*)/i)) &&
-            (return m[4])
-          catch(:encoding_found) do
-            Nokogiri::HTML4::SAX::Parser.new(JumpSAXHandler.new(:encoding_found)).parse(chunk)
-            nil
-          end
-        else
-          handler = SAXHandler.new
-          parser = Nokogiri::HTML4::SAX::PushParser.new(handler)
-          begin
-            parser << chunk
-          rescue
-            Nokogiri::SyntaxError
-          end
-          handler.encoding
+        bin = chunk.b
+        if (m = bin.match(/\A<\?xml[ \t\r\n][^>]*encoding\s*=\s*["']([^"']+)["']/i))
+          return m[1]
         end
+
+        handler = SAXHandler.new
+        parser = Nokogiri::HTML4::SAX::PushParser.new(handler, nil, nil)
+        begin
+          # Scan only the head portion (up to 4KB) when detecting encoding
+          sample = bin.bytesize > 4096 ? bin.byteslice(0, 4096) : bin
+          parser << sample
+        rescue Nokogiri::SyntaxError
+          # Ignore syntax errors during encoding sniffing
+        end
+        handler.encoding
       end
 
       def initialize(io)
@@ -85,22 +74,13 @@ module Nokogiri
         @encoding_found = nil
       end
 
-      # This method is used by the C extension so that
-      # Nokogiri::HTML4::Document#read_io() does not leak memory when
-      # EncodingFound is raised.
       attr_reader :encoding_found
 
       def read(len)
-        # no support for a call without len
-
         unless @firstchunk
           (@firstchunk = @io.read(len)) || return
 
-          # This implementation expects that the first call from
-          # htmlReadIO() is made with a length long enough (~1KB) to
-          # achieve advanced encoding detection.
           if (encoding = EncodingReader.detect_encoding(@firstchunk))
-            # The first chunk is stored for the next read in retry.
             raise @encoding_found = EncodingFound.new(encoding)
           end
         end

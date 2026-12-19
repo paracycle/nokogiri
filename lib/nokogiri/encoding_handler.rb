@@ -1,55 +1,76 @@
-# encoding: utf-8
 # frozen_string_literal: true
 
 module Nokogiri
   class EncodingHandler
-    # Popular encoding aliases not known by all iconv implementations that Nokogiri should support.
     USEFUL_ALIASES = {
-      # alias_name => true_name
-      "ISO-2022-JP" => "ISO-2022-JP", # only for JRuby tests, this is a no-op in CRuby
-      "NOKOGIRI-SENTINEL" => "ISO-2022-JP", # indicating the Nokogiri has installed aliases
-      "Windows-31J" => "CP932", # Windows-31J is the IANA registered name of CP932.
+      "ISO-2022-JP" => "ISO-2022-JP",
+      "NOKOGIRI-SENTINEL" => "ISO-2022-JP",
+      "Windows-31J" => "CP932",
     }.freeze
 
+    @aliases = {}.freeze
+
     class << self
+      def [](name)
+        return nil if name.nil?
+
+        key = name.to_s
+        up = key.upcase
+        aliases = @aliases
+        if aliases.key?(up)
+          return new(aliases[up])
+        end
+
+        enc = begin
+          Encoding.find(key)
+        rescue ArgumentError
+          nil
+        end
+        enc ? new(enc.name) : nil
+      end
+
+      def alias(name, alias_name)
+        updated = @aliases.dup
+        updated[alias_name.to_s.upcase.freeze] = name.to_s.dup.freeze
+        @aliases = updated.freeze
+        nil
+      end
+
+      def delete(name)
+        updated = @aliases.dup
+        updated.delete(name.to_s.upcase)
+        @aliases = updated.freeze
+        nil
+      end
+
+      def clear_aliases!
+        @aliases = {}.freeze
+        nil
+      end
+
       def install_default_aliases
         USEFUL_ALIASES.each do |alias_name, name|
-          EncodingHandler.alias(name, alias_name) if EncodingHandler[alias_name].nil?
+          EncodingHandler.alias(name, alias_name) if EncodingHandler[alias_name].nil? || alias_name == "NOKOGIRI-SENTINEL"
         end
+        nil
+      end
+
+      # Resolve an encoding name (accounting for registered aliases) to a Ruby Encoding object
+      def resolve_encoding(name)
+        return nil if name.nil? || name.empty?
+
+        key = name.to_s
+        target = @aliases[key.upcase] || key
+        Encoding.find(target)
+      rescue ArgumentError
+        nil
       end
     end
 
-    # :stopdoc:
-    if Nokogiri.jruby?
-      class << self
-        def [](name)
-          storage.key?(name) ? new(storage[name]) : nil
-        end
+    attr_reader :name
 
-        def alias(name, alias_name)
-          storage[alias_name] = name
-        end
-
-        def delete(name)
-          storage.delete(name)
-        end
-
-        def clear_aliases!
-          storage.clear
-        end
-
-        private
-
-        def storage
-          @storage ||= {}
-        end
-      end
-
-      def initialize(name)
-        @name = name
-      end
-
-      attr_reader :name
+    def initialize(name)
+      @name = name
     end
   end
 end

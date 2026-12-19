@@ -1,64 +1,134 @@
-# coding: utf-8
 # frozen_string_literal: true
 
 module Nokogiri
   module XML
-    class Attr < Node
+    class Attr < Nokogiri::XML::Node
+      class << self
+        def new(doc_or_node, name, *rest, &block)
+          unless doc_or_node.is_a?(Document)
+            raise ArgumentError, "Expected a Nokogiri::XML::Document, got #{doc_or_node.class}"
+          end
+          node = allocate
+          node._init_node(doc_or_node, Node::ATTRIBUTE_NODE, name.to_s, "", 0)
+          node.send(:initialize, doc_or_node, name, *rest)
+          doc_or_node.decorate(node) if doc_or_node._has_decorators?
+          yield node if block_given?
+          node
+        end
+
+        def _from_element(element, name, value, ns)
+          node = allocate
+          node._init_node(element._document, Node::ATTRIBUTE_NODE, name, value, element._line)
+          node._parent = element
+          node._namespace = ns
+          element._document.decorate(node) if element._document._has_decorators?
+          node
+        end
+      end
+
+      def initialize(_document, _name, *_rest)
+      end
+
+      def content
+        @content || ""
+      end
+
+      def value=(val)
+        raise RuntimeError, "uninitialized Attr" unless @document
+
+        _unlink_all_children
+        @document._clear_attr_raw_value(@parent, @name, @namespace) if @parent
+        @content = val.nil? ? nil : val.to_s
+        _sync_attr_to_parent
+        val
+      end
+
       alias_method :value, :content
       alias_method :to_s, :content
       alias_method :content=, :value=
 
+      def children
+        _ensure_attr_children
+        super
+      end
+
+      def child
+        _ensure_attr_children
+        @first_child
+      end
+      alias_method :first_child, :child
+
+      def last_child
+        _ensure_attr_children
+        @last_child
+      end
+
       undef_method :line= if method_defined?(:line=)
 
-      #
-      #  :call-seq: deconstruct_keys(array_of_names) → Hash
-      #
-      #  Returns a hash describing the Attr, to use in pattern matching.
-      #
-      #  Valid keys and their values:
-      #  - +name+ → (String) The name of the attribute.
-      #  - +value+ → (String) The value of the attribute.
-      #  - +namespace+ → (Namespace, nil) The Namespace of the attribute, or +nil+ if there is no namespace.
-      #
-      #  *Example*
-      #
-      #    doc = Nokogiri::XML.parse(<<~XML)
-      #      <?xml version="1.0"?>
-      #      <root xmlns="http://nokogiri.org/ns/default" xmlns:noko="http://nokogiri.org/ns/noko">
-      #        <child1 foo="abc" noko:bar="def"/>
-      #      </root>
-      #    XML
-      #
-      #    attributes = doc.root.elements.first.attribute_nodes
-      #    # => [#(Attr:0x35c { name = "foo", value = "abc" }),
-      #    #     #(Attr:0x370 {
-      #    #       name = "bar",
-      #    #       namespace = #(Namespace:0x384 {
-      #    #         prefix = "noko",
-      #    #         href = "http://nokogiri.org/ns/noko"
-      #    #         }),
-      #    #       value = "def"
-      #    #       })]
-      #
-      #    attributes.first.deconstruct_keys([:name, :value, :namespace])
-      #    # => {:name=>"foo", :value=>"abc", :namespace=>nil}
-      #
-      #    attributes.last.deconstruct_keys([:name, :value, :namespace])
-      #    # => {:name=>"bar",
-      #    #     :value=>"def",
-      #    #     :namespace=>
-      #    #      #(Namespace:0x384 {
-      #    #        prefix = "noko",
-      #    #        href = "http://nokogiri.org/ns/noko"
-      #    #        })}
-      #
-      #  Since v1.14.0
-      #
-      def deconstruct_keys(keys)
+      def deconstruct_keys(_keys)
         { name: name, value: value, namespace: namespace }
       end
 
       private
+
+      def _ensure_attr_children
+        return if @first_child || @content.nil?
+
+        raw = (@parent && @document) ? @document._get_attr_raw_value(@parent, @name, @namespace) : nil
+        if raw
+          _populate_children_from_raw(raw)
+        elsif !@content.empty?
+          _append_child_fast(Text._fast_new(@document, @content, @line))
+        end
+      end
+
+      def _populate_children_from_raw(raw)
+        entities = @document._entities
+        len = raw.bytesize
+        pos = 0
+        buf = +""
+        amp = raw.byteindex("&")
+        while amp
+          buf << raw.byteslice(pos, amp - pos) if amp > pos
+          semi = raw.byteindex(";", amp + 1)
+          if semi && semi - amp <= 64
+            ref_start = amp + 1
+            ref_len = semi - ref_start
+            if ref_len > 0 && raw.getbyte(ref_start) == 35 # '#'
+              cp = Pure::XmlParser._parse_char_ref(raw, ref_start + 1, semi)
+              if cp && Pure::XmlParser._valid_xml_char?(cp)
+                buf << cp.chr(Encoding::UTF_8)
+                pos = semi + 1
+                amp = raw.byteindex("&", pos)
+                next
+              end
+            elsif ref_len > 0
+              ename = raw.byteslice(ref_start, ref_len)
+              if (pre = Pure::XmlParser::PREDEFINED_ENTITIES[ename])
+                buf << pre
+                pos = semi + 1
+                amp = raw.byteindex("&", pos)
+                next
+              elsif entities && (decl = entities[ename])
+                unless buf.empty?
+                  _append_child_fast(Text._fast_new(@document, buf, @line))
+                  buf = +""
+                end
+                resolved = decl.content ? Pure::XmlParser._decode_entities_into(decl.content, @document, true, nil) : nil
+                _append_child_fast(EntityReference._fast_new(@document, ename, resolved, @line))
+                pos = semi + 1
+                amp = raw.byteindex("&", pos)
+                next
+              end
+            end
+          end
+          buf << "&"
+          pos = amp + 1
+          amp = raw.byteindex("&", pos)
+        end
+        buf << raw.byteslice(pos, len - pos) if pos < len
+        _append_child_fast(Text._fast_new(@document, buf, @line)) unless buf.empty?
+      end
 
       def inspect_attributes
         [:name, :namespace, :value]

@@ -2,38 +2,39 @@
 
 module Nokogiri
   module XML
-    ###
-    # Represents the allowed content in an Element Declaration inside a DTD:
-    #
-    #   <?xml version="1.0"?><?TEST-STYLE PIDATA?>
-    #   <!DOCTYPE staff SYSTEM "staff.dtd" [
-    #      <!ELEMENT div1 (head, (p | list | note)*, div2*)>
-    #   ]>
-    #   </root>
-    #
-    # ElementContent represents the binary tree inside the <!ELEMENT> tag shown above that lists the
-    # possible content for the div1 tag.
     class ElementContent
       include Nokogiri::XML::PP::Node
 
-      # Possible definitions of type
       PCDATA  = 1
       ELEMENT = 2
       SEQ     = 3
       OR      = 4
 
-      # Possible content occurrences
-      ONCE    = 1
-      OPT     = 2
-      MULT    = 3
-      PLUS    = 4
+      ONCE = 1
+      OPT  = 2
+      MULT = 3
+      PLUS = 4
 
       attr_reader :document
+      attr_reader :name
+      attr_reader :type
+      attr_reader :occur
+      attr_reader :prefix
+      attr_reader :c1
+      attr_reader :c2
 
-      ###
-      # Get the children of this ElementContent node
+      def initialize(document, type:, occur: ONCE, name: nil, prefix: nil, c1: nil, c2: nil)
+        @document = document
+        @type     = type
+        @occur    = occur
+        @name     = name
+        @prefix   = prefix
+        @c1       = c1
+        @c2       = c2
+      end
+
       def children
-        [c1, c2].compact
+        [@c1, @c2].compact
       end
 
       private

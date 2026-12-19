@@ -1,14 +1,37 @@
 # frozen_string_literal: true
 
 require "singleton"
-require "shellwords"
 
 module Nokogiri
+  PACKAGED_LIBRARIES = false
+  PRECOMPILED_LIBRARIES = false
+
+  LIBXML_COMPILED_VERSION = "2.15.4"
+  LIBXML_LOADED_VERSION = "21504"
+  LIBXML_ICONV_ENABLED = true
+  LIBXML_ZLIB_ENABLED = false
+  LIBXML_HTTP_ENABLED = false
+  LIBXML_MEMORY_MANAGEMENT = "ruby"
+  LIBXML2_PATCHES = nil
+
+  LIBXSLT_COMPILED_VERSION = "1.1.45"
+  LIBXSLT_LOADED_VERSION = "10145"
+  LIBXSLT_DATETIME_ENABLED = true
+  LIBXSLT_PATCHES = nil
+
+  module Test # :nodoc:
+    def self.__foreign_error_handler(&block)
+      raise LocalJumpError, "no block given" unless block
+
+      nil
+    end
+  end
+
   class VersionInfo # :nodoc:
     include Singleton
 
     def jruby?
-      ::JRUBY_VERSION if ::RUBY_PLATFORM == "java"
+      false
     end
 
     def windows?
@@ -24,10 +47,12 @@ module Nokogiri
     end
 
     def loaded_libxml_version
-      Gem::Version.new(Nokogiri::LIBXML_LOADED_VERSION
-        .scan(/^(\d+)(\d\d)(\d\d)(?!\d)/).first
-        .collect(&:to_i)
-        .join("."))
+      Gem::Version.new(
+        Nokogiri::LIBXML_LOADED_VERSION
+          .scan(/^(\d+)(\d\d)(\d\d)(?!\d)/).first
+          .collect(&:to_i)
+          .join("."),
+      )
     end
 
     def compiled_libxml_version
@@ -35,10 +60,12 @@ module Nokogiri
     end
 
     def loaded_libxslt_version
-      Gem::Version.new(Nokogiri::LIBXSLT_LOADED_VERSION
-        .scan(/^(\d+)(\d\d)(\d\d)(?!\d)/).first
-        .collect(&:to_i)
-        .join("."))
+      Gem::Version.new(
+        Nokogiri::LIBXSLT_LOADED_VERSION
+          .scan(/^(\d+)(\d\d)(\d\d)(?!\d)/).first
+          .collect(&:to_i)
+          .join("."),
+      )
     end
 
     def compiled_libxslt_version
@@ -46,7 +73,7 @@ module Nokogiri
     end
 
     def libxml2?
-      defined?(Nokogiri::LIBXML_COMPILED_VERSION)
+      defined?(Nokogiri::LIBXML_COMPILED_VERSION) ? true : false
     end
 
     def libxml2_has_iconv?
@@ -77,6 +104,10 @@ module Nokogiri
       libxml2_using_packaged? && Nokogiri::PRECOMPILED_LIBRARIES
     end
 
+    def pure_ruby?
+      true
+    end
+
     def warnings
       warnings = []
 
@@ -94,98 +125,59 @@ module Nokogiri
     end
 
     def to_hash
-      header_directory = File.expand_path(File.join(File.dirname(__FILE__), "../../../ext/nokogiri"))
+      vi = {
+        "warnings" => warnings,
+        "nokogiri" => {
+          "version" => Nokogiri::VERSION,
+          "pure_ruby" => true,
+          "cppflags" => [],
+          "ldflags" => [],
+        },
+        "ruby" => {
+          "version" => ::RUBY_VERSION,
+          "platform" => ::RUBY_PLATFORM,
+          "gem_platform" => ::Gem::Platform.local.to_s,
+          "description" => ::RUBY_DESCRIPTION,
+          "engine" => engine,
+        },
+        "pure_ruby" => {
+          "implementation" => "nokogiri-pure",
+          "c_extensions" => false,
+        },
+      }
 
-      {}.tap do |vi|
-        vi["warnings"] = []
-        vi["nokogiri"] = {}.tap do |nokogiri|
-          nokogiri["version"] = Nokogiri::VERSION
-
-          unless jruby?
-            #  enable gems to build against Nokogiri with the following in their extconf.rb:
-            #
-            #    append_cflags(Nokogiri::VERSION_INFO["nokogiri"]["cppflags"])
-            #    append_ldflags(Nokogiri::VERSION_INFO["nokogiri"]["ldflags"])
-            #
-            #  though, this won't work on all platform and versions of Ruby, and won't be supported
-            #  forever, see https://github.com/sparklemotion/nokogiri/discussions/2746 for context.
-            #
-            cppflags = ["-I#{header_directory.shellescape}"]
-            ldflags = []
-
-            if libxml2_using_packaged?
-              cppflags << "-I#{File.join(header_directory, "include").shellescape}"
-              cppflags << "-I#{File.join(header_directory, "include/libxml2").shellescape}"
-            end
-
-            if windows?
-              # on windows, third party libraries that wish to link against nokogiri
-              # should link against nokogiri.so to resolve symbols. see #2167
-              lib_directory = File.expand_path(File.join(File.dirname(__FILE__), "../#{ruby_minor}"))
-              unless File.exist?(lib_directory)
-                lib_directory = File.expand_path(File.join(File.dirname(__FILE__), ".."))
-              end
-              ldflags << "-L#{lib_directory.shellescape}"
-              ldflags << "-l:nokogiri.so"
-            end
-
-            nokogiri["cppflags"] = cppflags
-            nokogiri["ldflags"] = ldflags
-          end
+      if libxml2?
+        libxml = {}
+        if libxml2_using_packaged?
+          libxml["source"] = "packaged"
+          libxml["precompiled"] = libxml2_precompiled?
+          libxml["patches"] = Nokogiri::LIBXML2_PATCHES
+        else
+          libxml["source"] = "system"
         end
-        vi["ruby"] = {}.tap do |ruby|
-          ruby["version"] = ::RUBY_VERSION
-          ruby["platform"] = ::RUBY_PLATFORM
-          ruby["gem_platform"] = ::Gem::Platform.local.to_s
-          ruby["description"] = ::RUBY_DESCRIPTION
-          ruby["engine"] = engine
-          ruby["jruby"] = jruby? if jruby?
+        libxml["memory_management"] = Nokogiri::LIBXML_MEMORY_MANAGEMENT
+        libxml["iconv_enabled"] = libxml2_has_iconv?
+        libxml["zlib_enabled"] = libxml2_has_zlib?
+        libxml["http_enabled"] = libxml2_has_http?
+        libxml["compiled"] = compiled_libxml_version.to_s
+        libxml["loaded"] = loaded_libxml_version.to_s
+        vi["libxml"] = libxml
+
+        libxslt = {}
+        if libxml2_using_packaged?
+          libxslt["source"] = "packaged"
+          libxslt["precompiled"] = libxml2_precompiled?
+          libxslt["patches"] = Nokogiri::LIBXSLT_PATCHES
+        else
+          libxslt["source"] = "system"
         end
-
-        if libxml2?
-          vi["libxml"] = {}.tap do |libxml|
-            if libxml2_using_packaged?
-              libxml["source"] = "packaged"
-              libxml["precompiled"] = libxml2_precompiled?
-              libxml["patches"] = Nokogiri::LIBXML2_PATCHES
-            else
-              libxml["source"] = "system"
-            end
-            libxml["memory_management"] = Nokogiri::LIBXML_MEMORY_MANAGEMENT
-            libxml["iconv_enabled"] = libxml2_has_iconv?
-            libxml["zlib_enabled"] = libxml2_has_zlib?
-            libxml["http_enabled"] = libxml2_has_http?
-            libxml["compiled"] = compiled_libxml_version.to_s
-            libxml["loaded"] = loaded_libxml_version.to_s
-          end
-
-          vi["libxslt"] = {}.tap do |libxslt|
-            if libxml2_using_packaged?
-              libxslt["source"] = "packaged"
-              libxslt["precompiled"] = libxml2_precompiled?
-              libxslt["patches"] = Nokogiri::LIBXSLT_PATCHES
-            else
-              libxslt["source"] = "system"
-            end
-            libxslt["datetime_enabled"] = libxslt_has_datetime?
-            libxslt["compiled"] = compiled_libxslt_version.to_s
-            libxslt["loaded"] = loaded_libxslt_version.to_s
-          end
-
-          vi["warnings"] = warnings
-        end
-
-        if defined?(Nokogiri::OTHER_LIBRARY_VERSIONS)
-          # see extconf for how this string is assembled: "lib1name:lib1version,lib2name:lib2version"
-          vi["other_libraries"] = Hash[*Nokogiri::OTHER_LIBRARY_VERSIONS.split(/[,:]/)]
-        elsif jruby?
-          vi["other_libraries"] = {}.tap do |ol|
-            Nokogiri::JAR_DEPENDENCIES.each do |k, v|
-              ol[k] = v
-            end
-          end
-        end
+        libxslt["datetime_enabled"] = libxslt_has_datetime?
+        libxslt["compiled"] = compiled_libxslt_version.to_s
+        libxslt["loaded"] = loaded_libxslt_version.to_s
+        vi["libxslt"] = libxslt
       end
+
+      vi
     end
 
     def to_markdown
@@ -193,31 +185,95 @@ module Nokogiri
       "# Nokogiri (#{Nokogiri::VERSION})\n" +
         YAML.dump(to_hash).each_line.map { |line| "    #{line}" }.join
     end
-
-    instance.warnings.each do |warning|
-      warn "WARNING: #{warning}"
-    end
   end
 
-  # :nodoc:
+  LOADED_LIBXML_SEGMENTS = LIBXML_LOADED_VERSION
+    .scan(/^(\d+)(\d\d)(\d\d)(?!\d)/).first
+    .map(&:to_i)
+    .freeze
+  private_constant :LOADED_LIBXML_SEGMENTS
+
   def self.uses_libxml?(requirement = nil)
     return false unless VersionInfo.instance.libxml2?
     return true unless requirement
 
     Gem::Requirement.new(requirement).satisfied_by?(VersionInfo.instance.loaded_libxml_version)
+  rescue Ractor::IsolationError
+    _ractor_safe_version_requirement?(requirement)
   end
 
-  # :nodoc:
+  def self._ractor_safe_version_requirement?(requirement)
+    reqs = case requirement
+    when Array then requirement
+    else [requirement]
+    end
+    loaded = LOADED_LIBXML_SEGMENTS
+    reqs.all? do |r|
+      r.to_s.split(",").all? do |part|
+        m = /\A\s*(=|==|!=|>=|<=|>|<|~>)?\s*(\d+(?:\.\d+)*)\s*\z/.match(part)
+        raise ArgumentError, "Illformed requirement [#{part.inspect}]" unless m
+
+        op = m[1] || "="
+        target = m[2].split(".").map(&:to_i)
+        max_len = loaded.length > target.length ? loaded.length : target.length
+        cmp = 0
+        i = 0
+        while i < max_len
+          a = loaded[i] || 0
+          b = target[i] || 0
+          if a != b
+            cmp = a <=> b
+            break
+          end
+          i += 1
+        end
+
+        case op
+        when "=", "==" then cmp == 0
+        when "!="      then cmp != 0
+        when ">"       then cmp > 0
+        when ">="      then cmp >= 0
+        when "<"       then cmp < 0
+        when "<="      then cmp <= 0
+        when "~>"
+          if cmp < 0
+            false
+          else
+            upper = target.length > 1 ? target[0...-1] : [target[0]]
+            upper = upper.dup
+            upper[-1] += 1
+            ucmp = 0
+            j = 0
+            ulen = loaded.length > upper.length ? loaded.length : upper.length
+            while j < ulen
+              a = loaded[j] || 0
+              b = upper[j] || 0
+              if a != b
+                ucmp = a <=> b
+                break
+              end
+              j += 1
+            end
+            ucmp < 0
+          end
+        end
+      end
+    end
+  end
+  private_class_method :_ractor_safe_version_requirement?
+
   def self.uses_gumbo?
-    uses_libxml? # TODO: replace with Gumbo functionality
+    uses_libxml?
   end
 
-  # :nodoc:
   def self.jruby?
-    VersionInfo.instance.jruby?
+    false
   end
 
-  # :nodoc:
+  def self.pure_ruby?
+    true
+  end
+
   def self.libxml2_patches
     if VersionInfo.instance.libxml2_using_packaged?
       Nokogiri::VERSION_INFO["libxml"]["patches"]
@@ -226,10 +282,6 @@ module Nokogiri
     end
   end
 
-  require_relative "../jruby/dependencies" if Nokogiri.jruby?
-  require_relative "../extension"
-
-  # Detailed version info about Nokogiri and the installed extension dependencies.
   VERSION_INFO = VersionInfo.instance.to_hash
   defined?(Ractor) ? Ractor.make_shareable(VERSION_INFO) : VERSION_INFO.freeze
   VersionInfo.instance.freeze

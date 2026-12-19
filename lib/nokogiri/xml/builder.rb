@@ -2,308 +2,20 @@
 
 module Nokogiri
   module XML
-    ###
-    # Nokogiri builder can be used for building XML and HTML documents.
-    #
-    # == Synopsis:
-    #
-    #   builder = Nokogiri::XML::Builder.new do |xml|
-    #     xml.root {
-    #       xml.products {
-    #         xml.widget {
-    #           xml.id_ "10"
-    #           xml.name "Awesome widget"
-    #         }
-    #       }
-    #     }
-    #   end
-    #   puts builder.to_xml
-    #
-    # Will output:
-    #
-    #   <?xml version="1.0"?>
-    #   <root>
-    #     <products>
-    #       <widget>
-    #         <id>10</id>
-    #         <name>Awesome widget</name>
-    #       </widget>
-    #     </products>
-    #   </root>
-    #
-    #
-    # === Builder scope
-    #
-    # The builder allows two forms.  When the builder is supplied with a block
-    # that has a parameter, the outside scope is maintained.  This means you
-    # can access variables that are outside your builder.  If you don't need
-    # outside scope, you can use the builder without the "xml" prefix like
-    # this:
-    #
-    #   builder = Nokogiri::XML::Builder.new do
-    #     root {
-    #       products {
-    #         widget {
-    #           id_ "10"
-    #           name "Awesome widget"
-    #         }
-    #       }
-    #     }
-    #   end
-    #
-    # == Special Tags
-    #
-    # The builder works by taking advantage of method_missing.  Unfortunately
-    # some methods are defined in ruby that are difficult or dangerous to
-    # remove.  You may want to create tags with the name "type", "class", and
-    # "id" for example.  In that case, you can use an underscore to
-    # disambiguate your tag name from the method call.
-    #
-    # Here is an example of using the underscore to disambiguate tag names from
-    # ruby methods:
-    #
-    #   @objects = [Object.new, Object.new, Object.new]
-    #
-    #   builder = Nokogiri::XML::Builder.new do |xml|
-    #     xml.root {
-    #       xml.objects {
-    #         @objects.each do |o|
-    #           xml.object {
-    #             xml.type_   o.type
-    #             xml.class_  o.class.name
-    #             xml.id_     o.id
-    #           }
-    #         end
-    #       }
-    #     }
-    #   end
-    #   puts builder.to_xml
-    #
-    # The underscore may be used with any tag name, and the last underscore
-    # will just be removed.  This code will output the following XML:
-    #
-    #   <?xml version="1.0"?>
-    #   <root>
-    #     <objects>
-    #       <object>
-    #         <type>Object</type>
-    #         <class>Object</class>
-    #         <id>48390</id>
-    #       </object>
-    #       <object>
-    #         <type>Object</type>
-    #         <class>Object</class>
-    #         <id>48380</id>
-    #       </object>
-    #       <object>
-    #         <type>Object</type>
-    #         <class>Object</class>
-    #         <id>48370</id>
-    #       </object>
-    #     </objects>
-    #   </root>
-    #
-    # == Tag Attributes
-    #
-    # Tag attributes may be supplied as method arguments.  Here is our
-    # previous example, but using attributes rather than tags:
-    #
-    #   @objects = [Object.new, Object.new, Object.new]
-    #
-    #   builder = Nokogiri::XML::Builder.new do |xml|
-    #     xml.root {
-    #       xml.objects {
-    #         @objects.each do |o|
-    #           xml.object(:type => o.type, :class => o.class, :id => o.id)
-    #         end
-    #       }
-    #     }
-    #   end
-    #   puts builder.to_xml
-    #
-    # === Tag Attribute Short Cuts
-    #
-    # A couple attribute short cuts are available when building tags.  The
-    # short cuts are available by special method calls when building a tag.
-    #
-    # This example builds an "object" tag with the class attribute "classy"
-    # and the id of "thing":
-    #
-    #   builder = Nokogiri::XML::Builder.new do |xml|
-    #     xml.root {
-    #       xml.objects {
-    #         xml.object.classy.thing!
-    #       }
-    #     }
-    #   end
-    #   puts builder.to_xml
-    #
-    # Which will output:
-    #
-    #   <?xml version="1.0"?>
-    #   <root>
-    #     <objects>
-    #       <object class="classy" id="thing"/>
-    #     </objects>
-    #   </root>
-    #
-    # All other options are still supported with this syntax, including
-    # blocks and extra tag attributes.
-    #
-    # == Namespaces
-    #
-    # Namespaces are added similarly to attributes.  Nokogiri::XML::Builder
-    # assumes that when an attribute starts with "xmlns", it is meant to be
-    # a namespace:
-    #
-    #   builder = Nokogiri::XML::Builder.new { |xml|
-    #     xml.root('xmlns' => 'default', 'xmlns:foo' => 'bar') do
-    #       xml.tenderlove
-    #     end
-    #   }
-    #   puts builder.to_xml
-    #
-    # Will output XML like this:
-    #
-    #   <?xml version="1.0"?>
-    #   <root xmlns:foo="bar" xmlns="default">
-    #     <tenderlove/>
-    #   </root>
-    #
-    # === Referencing declared namespaces
-    #
-    # Tags that reference non-default namespaces (i.e. a tag "foo:bar") can be
-    # built by using the Nokogiri::XML::Builder#[] method.
-    #
-    # For example:
-    #
-    #   builder = Nokogiri::XML::Builder.new do |xml|
-    #     xml.root('xmlns:foo' => 'bar') {
-    #       xml.objects {
-    #         xml['foo'].object.classy.thing!
-    #       }
-    #     }
-    #   end
-    #   puts builder.to_xml
-    #
-    # Will output this XML:
-    #
-    #   <?xml version="1.0"?>
-    #   <root xmlns:foo="bar">
-    #     <objects>
-    #       <foo:object class="classy" id="thing"/>
-    #     </objects>
-    #   </root>
-    #
-    # Note the "foo:object" tag.
-    #
-    # === Namespace inheritance
-    #
-    # In the Builder context, children will inherit their parent's namespace. This is the same
-    # behavior as if the underlying XML::Document set +namespace_inheritance+ to +true+:
-    #
-    #   result = Nokogiri::XML::Builder.new do |xml|
-    #     xml["soapenv"].Envelope("xmlns:soapenv" => "http://schemas.xmlsoap.org/soap/envelope/") do
-    #       xml.Header
-    #     end
-    #   end
-    #   result.doc.to_xml
-    #   # => <?xml version="1.0" encoding="utf-8"?>
-    #   #    <soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">
-    #   #      <soapenv:Header/>
-    #   #    </soapenv:Envelope>
-    #
-    # Users may turn this behavior off by passing a keyword argument +namespace_inheritance:false+
-    # to the initializer:
-    #
-    #   result = Nokogiri::XML::Builder.new(namespace_inheritance: false) do |xml|
-    #     xml["soapenv"].Envelope("xmlns:soapenv" => "http://schemas.xmlsoap.org/soap/envelope/") do
-    #       xml.Header
-    #       xml["soapenv"].Body # users may explicitly opt into the namespace
-    #     end
-    #   end
-    #   result.doc.to_xml
-    #   # => <?xml version="1.0" encoding="utf-8"?>
-    #   #    <soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">
-    #   #      <Header/>
-    #   #      <soapenv:Body/>
-    #   #    </soapenv:Envelope>
-    #
-    # For more information on namespace inheritance, please see XML::Document#namespace_inheritance
-    #
-    #
-    # == Document Types
-    #
-    # To create a document type (DTD), use the Builder#doc method to get
-    # the current context document.  Then call Node#create_internal_subset to
-    # create the DTD node.
-    #
-    # For example, this Ruby:
-    #
-    #   builder = Nokogiri::XML::Builder.new do |xml|
-    #     xml.doc.create_internal_subset(
-    #       'html',
-    #       "-//W3C//DTD HTML 4.01 Transitional//EN",
-    #       "http://www.w3.org/TR/html4/loose.dtd"
-    #     )
-    #     xml.root do
-    #       xml.foo
-    #     end
-    #   end
-    #
-    #   puts builder.to_xml
-    #
-    # Will output this xml:
-    #
-    #   <?xml version="1.0"?>
-    #   <!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
-    #   <root>
-    #     <foo/>
-    #   </root>
-    #
     class Builder
       include Nokogiri::ClassResolver
 
       DEFAULT_DOCUMENT_OPTIONS = { namespace_inheritance: true }.freeze
 
-      # The current Document object being built
       attr_accessor :doc
-
-      # The parent of the current node being built
       attr_accessor :parent
-
-      # A context object for use when the block has no arguments
       attr_accessor :context
+      attr_accessor :arity
 
-      attr_accessor :arity # :nodoc:
-
-      ###
-      # Create a builder with an existing root object.  This is for use when
-      # you have an existing document that you would like to augment with
-      # builder methods.  The builder context created will start with the
-      # given +root+ node.
-      #
-      # For example:
-      #
-      #   doc = Nokogiri::XML(File.read('somedoc.xml'))
-      #   Nokogiri::XML::Builder.with(doc.at_css('some_tag')) do |xml|
-      #     # ... Use normal builder methods here ...
-      #     xml.awesome # add the "awesome" tag below "some_tag"
-      #   end
-      #
       def self.with(root, &block)
         new({}, root, &block)
       end
 
-      ###
-      # Create a new Builder object.  +options+ are sent to the top level
-      # Document that is being built.
-      #
-      # Building a document with a particular encoding for example:
-      #
-      #   Nokogiri::XML::Builder.new(:encoding => 'UTF-8') do |xml|
-      #     ...
-      #   end
       def initialize(options = {}, root = nil, &block)
         if root
           @doc = root.document
@@ -312,13 +24,18 @@ module Nokogiri
           @parent = @doc = related_class("Document").new
         end
 
-        @context = nil
-        @arity = nil
-        @ns_prefix = nil
+        @context        = nil
+        @arity          = nil
+        @ns_prefix      = nil
+        @tag_name_cache = Thread.current[:nokogiri_builder_tag_cache] || (Thread.current[:nokogiri_builder_tag_cache] = {})
 
-        options = DEFAULT_DOCUMENT_OPTIONS.merge(options)
-        options.each do |k, v|
-          @doc.send(:"#{k}=", v)
+        if options.empty?
+          @doc.namespace_inheritance = true
+        else
+          @doc.namespace_inheritance = true unless options.key?(:namespace_inheritance)
+          options.each do |k, v|
+            @doc.send(:"#{k}=", v)
+          end
         end
 
         return unless block
@@ -334,84 +51,117 @@ module Nokogiri
         @parent = @doc
       end
 
-      ###
-      # Create a Text Node with content of +string+
       def text(string)
         insert(@doc.create_text_node(string))
       end
 
-      ###
-      # Create a CDATA Node with content of +string+
       def cdata(string)
-        insert(doc.create_cdata(string))
+        insert(@doc.create_cdata(string))
       end
 
-      ###
-      # Create a Comment Node with content of +string+
       def comment(string)
-        insert(doc.create_comment(string))
+        insert(@doc.create_comment(string))
       end
 
-      ###
-      # Build a tag that is associated with namespace +ns+.  Raises an
-      # ArgumentError if +ns+ has not been defined higher in the tree.
       def [](ns_prefix)
         @ns_prefix = ns_prefix.to_s
         self
       end
 
-      ###
-      # Convert this Builder object to XML
       def to_xml(*args)
-        if Nokogiri.jruby?
-          options = args.first.is_a?(Hash) ? args.shift : {}
-          unless options[:save_with]
-            options[:save_with] = Node::SaveOptions::AS_BUILDER
-          end
-          args.insert(0, options)
-        end
         @doc.to_xml(*args)
       end
 
-      ###
-      # Append the given raw XML +string+ to the document
       def <<(string)
         @doc.fragment(string).children.each { |x| insert(x) }
       end
 
-      def method_missing(method, *args, &block) # :nodoc:
-        if @context&.respond_to?(method)
+      def method_missing(method, *args, &block)
+        if @context && @context.respond_to?(method)
           @context.send(method, *args, &block)
         else
-          node = @doc.create_element(method.to_s.sub(/[_!]$/, ""), *args)
-          bind_ns(node)
+          cache = @tag_name_cache
+          tag = cache[method]
+          unless tag
+            s = method.name
+            last_b = s.getbyte(s.bytesize - 1)
+            tag = (last_b == 95 || last_b == 33) ? -s.byteslice(0, s.bytesize - 1) : s
+            cache[method] = tag if cache.size < 4096
+          end
+          node = _create_element_fast(tag, args)
+          bind_ns(node) if @ns_prefix
           insert(node, &block)
         end
       end
 
       private
 
-      def bind_ns(node)
-        return if @ns_prefix.nil?
+      def _create_element_fast(tag, args)
+        elm = Element._fast_new(@doc, tag, 0)
+        @doc.decorate(elm) if @doc._has_decorators?
 
-        ancestors = [node, parent, parent.ancestors].flatten
-        ancestors.each do |ancestor|
-          break if ancestor.nil? || ancestor == @doc
+        i = 0
+        alen = args.length
+        while i < alen
+          arg = args[i]
+          if arg.is_a?(Hash)
+            arg.each do |k, v|
+              key = k.is_a?(Symbol) ? k.name : k.to_s
+              if key.getbyte(0) == 120 && (key == "xmlns" || key.start_with?("xmlns:"))
+                ns_name = key.bytesize == 5 ? nil : key.byteslice(6, key.bytesize - 6)
+                elm.add_namespace_definition(ns_name, v)
+              else
+                elm[key] = v.to_s
+              end
+            end
+          else
+            s = arg.to_s
+            elm._append_child_fast(Text._fast_new(@doc, s, 0)) unless s.empty?
+          end
+          i += 1
+        end
 
-          if (ns = ancestor.namespace_definitions.find { |x| x.prefix == @ns_prefix })
-            @ns_prefix = nil
-            node.namespace = ns
-            break
+        if (defs = elm._ns_defs)
+          j = 0
+          dlen = defs.length
+          while j < dlen
+            d = defs[j]
+            if d.prefix.nil? || d.prefix.empty?
+              elm._namespace = d
+              break
+            end
+            j += 1
           end
         end
 
-        return if @ns_prefix.nil?
-
-        raise ArgumentError, "Namespace prefix #{@ns_prefix.inspect} has not been defined"
+        elm
       end
 
-      ###
-      # Insert +node+ as a child of the current Node
+      def bind_ns(node)
+        prefix = @ns_prefix
+        return if prefix.nil?
+
+        cur = node
+        while cur && !cur.equal?(@doc)
+          if (defs = cur._ns_defs)
+            i = 0
+            dlen = defs.length
+            while i < dlen
+              if defs[i].prefix == prefix
+                @ns_prefix = nil
+                node.namespace = defs[i]
+                return
+              end
+              i += 1
+            end
+          end
+          cur = cur.equal?(node) ? @parent : cur._parent
+        end
+
+        @ns_prefix = nil
+        raise ArgumentError, "Namespace prefix #{prefix.inspect} has not been defined"
+      end
+
       def insert(node, &block)
         node = @parent.add_child(node)
         if block
@@ -447,21 +197,23 @@ module Nokogiri
 
         def method_missing(method, *args, &block)
           opts = args.last.is_a?(Hash) ? args.pop : {}
-          case method.to_s
-          when /^(.*)!$/
-            @node["id"] = Regexp.last_match(1)
+          mstr = method.to_s
+          last_b = mstr.getbyte(mstr.bytesize - 1)
+          if last_b == 33 # '!'
+            @node["id"] = mstr.byteslice(0, mstr.bytesize - 1)
             @node.content = args.first if args.first
-          when /^(.*)=/
-            @node[Regexp.last_match(1)] = args.first
+          elsif last_b == 61 # '='
+            @node[mstr.byteslice(0, mstr.bytesize - 1)] = args.first
           else
-            @node["class"] =
-              ((@node["class"] || "").split(/\s/) + [method.to_s]).join(" ")
+            existing = @node["class"]
+            @node["class"] = existing ? "#{existing} #{mstr}" : mstr
             @node.content = args.first if args.first
           end
 
-          # Assign any extra options
           opts.each do |k, v|
-            @node[k.to_s] = ((@node[k.to_s] || "").split(/\s/) + [v]).join(" ")
+            ks = k.to_s
+            existing = @node[ks]
+            @node[ks] = existing ? "#{existing} #{v}" : v.to_s
           end
 
           if block

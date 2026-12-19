@@ -7,28 +7,40 @@ module Nokogiri
       @mutex = Mutex.new
 
       class << self
-        # Retrieve the cached XPath expressions for the key
         def [](key)
-          @mutex.synchronize { @cache[key] }
+          if !defined?(Ractor) || Ractor.main?
+            @mutex.synchronize { @cache[key] }
+          else
+            (Thread.current[:nokogiri_css_selector_cache] ||= {})[key]
+          end
         end
 
-        # Insert the XPath expressions `value` at the cache key
         def []=(key, value)
-          @mutex.synchronize { @cache[key] = value }
+          if !defined?(Ractor) || Ractor.main?
+            @mutex.synchronize { @cache[key] = value }
+          else
+            (Thread.current[:nokogiri_css_selector_cache] ||= {})[key] = value
+          end
         end
 
-        # Clear the cache
         def clear_cache(create_new_object = false)
-          @mutex.synchronize do
-            if create_new_object # used in tests to avoid 'method redefined' warnings when injecting spies
-              @cache = {}
+          if !defined?(Ractor) || Ractor.main?
+            @mutex.synchronize do
+              if create_new_object
+                @cache = {}
+              else
+                @cache.clear
+              end
+            end
+          else
+            if create_new_object
+              Thread.current[:nokogiri_css_selector_cache] = {}
             else
-              @cache.clear
+              Thread.current[:nokogiri_css_selector_cache]&.clear
             end
           end
         end
 
-        # Construct a unique key cache key
         def key(selector:, visitor:)
           [selector, visitor.config]
         end

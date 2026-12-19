@@ -3,58 +3,48 @@
 module Nokogiri
   module XML
     module SAX
-      ###
-      # PushParser can parse a document that is fed to it manually.  It
-      # must be given a SAX::Document object which will be called with
-      # SAX events as the document is being parsed.
-      #
-      # Calling PushParser#<< writes XML to the parser, calling any SAX
-      # callbacks it can.
-      #
-      # PushParser#finish tells the parser that the document is finished
-      # and calls the end_document SAX method.
-      #
-      # Example:
-      #
-      #   parser = PushParser.new(Class.new(XML::SAX::Document) {
-      #     def start_document
-      #       puts "start document called"
-      #     end
-      #   }.new)
-      #   parser << "<div>hello<"
-      #   parser << "/div>"
-      #   parser.finish
       class PushParser
-        # The Nokogiri::XML::SAX::Document on which the PushParser will be
-        # operating
         attr_accessor :document
+        attr_accessor :options
 
-        ###
-        # Create a new PushParser with +doc+ as the SAX Document, providing
-        # an optional +file_name+ and +encoding+
         def initialize(doc = XML::SAX::Document.new, file_name = nil, encoding = "UTF-8")
-          @document = doc
-          @encoding = encoding
-          @sax_parser = XML::SAX::Parser.new(doc)
+          @document         = doc
+          @file_name        = file_name
+          @encoding         = encoding
+          @options          = 0
+          @replace_entities = false
+          @sax_parser       = XML::SAX::Parser.new(doc)
 
-          ## Create our push parser context
-          initialize_native(@sax_parser, file_name)
+          enc = if encoding.is_a?(Encoding)
+            encoding
+          elsif encoding.is_a?(String)
+            EncodingHandler.resolve_encoding(encoding) || Encoding.find(encoding)
+          end
+
+          @engine = Pure::XmlSaxParser.new(
+            doc,
+            enc,
+            @replace_entities,
+            false,
+            true,
+          )
         end
 
-        ###
-        # Write a +chunk+ of XML to the PushParser.  Any callback methods
-        # that can be called will be called immediately.
+        def replace_entities
+          @replace_entities
+        end
+
+        def replace_entities=(value)
+          @replace_entities = value ? true : false
+        end
+
         def write(chunk, last_chunk = false)
-          native_write(chunk, last_chunk)
+          @engine.set_push_options(@options, @replace_entities, @document)
+          @engine.push_write(chunk, last_chunk)
+          self
         end
         alias_method :<<, :write
 
-        ###
-        # Finish the parsing.  This method is only necessary for
-        # Nokogiri::XML::SAX::Document#end_document to be called.
-        #
-        # ⚠️️️ Note that empty documents are treated as an error when using the libxml2-based
-        # implementation (CRuby), but are fine when using the Xerces-based implementation (JRuby).
         def finish
           write("", true)
         end

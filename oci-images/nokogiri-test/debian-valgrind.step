@@ -1,3 +1,0 @@
-# -*- dockerfile -*-
-
-RUN apt-get install -y valgrind

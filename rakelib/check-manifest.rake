@@ -2,8 +2,6 @@
 
 # rubocop:disable Style/WordArray
 
-# replacement for Hoe's task of the same name
-
 desc "Perform a sanity check on the gemspec file list"
 task :check_manifest, [:verbose] do |_, args|
   verbose = args[:verbose]
@@ -14,24 +12,19 @@ task :check_manifest, [:verbose] do |_, args|
     .bundle
     .DS_Store
     .git
-    .github
     .ruby-lsp
-    .vagrant
     .vscode
-    adr
+    bench
     coverage
     gems
     html
     issues
+    metrics
     misc
-    oci-images
-    patches
     pkg
-    ports
     rakelib
     scripts
     sorbet
-    suppressions
     test
     tmp
     vendor
@@ -48,20 +41,12 @@ task :check_manifest, [:verbose] do |_, args|
     CODE_OF_CONDUCT.md
     CONTRIBUTING.md
     Gemfile?*
-    ROADMAP.md
     Rakefile
     SECURITY.md
-    Vagrantfile
     [a-z]*.{log,out}
     [0-9]*
-    appveyor.yml
-    **/compile_commands.json
-    gumbo-parser/fuzzer/*
-    gumbo-parser/googletest/*
-    gumbo-parser/test/*
-    gumbo-parser/gperf-filter.sed
-    lib/nokogiri/**/nokogiri.{jar,so}
-    lib/nokogiri/nokogiri.{jar,so}
+    doc/examples/*
+    doc/xml/*
     nokogiri.gemspec
   ]
 

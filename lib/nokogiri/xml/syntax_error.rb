@@ -2,9 +2,6 @@
 
 module Nokogiri
   module XML
-    ###
-    # This class provides information about XML SyntaxErrors.  These
-    # exceptions are typically stored on Nokogiri::XML::Document#errors.
     class SyntaxError < ::Nokogiri::SyntaxError
       class << self
         def aggregate(errors)
@@ -24,14 +21,6 @@ module Nokogiri
       attr_reader :level
       attr_reader :file
       attr_reader :line
-
-      # The XPath path of the node that caused the error when validating a `Nokogiri::XML::Document`.
-      #
-      # This attribute will only be non-nil when the error is emitted by `Schema#validate` on
-      # Document objects. It will return `nil` for DOM parsing errors and for errors emitted during
-      # Schema validation of files.
-      #
-      # ⚠️️️ `#path` is not supported on JRuby, where it will always return `nil`.
       attr_reader :path
       attr_reader :str1
       attr_reader :str2
@@ -39,26 +28,46 @@ module Nokogiri
       attr_reader :int1
       attr_reader :column
 
-      ###
-      # return true if this is a non error
+      def initialize(
+        message = nil,
+        domain: nil,
+        code: nil,
+        level: nil,
+        file: nil,
+        line: nil,
+        column: nil,
+        path: nil,
+        str1: nil,
+        str2: nil,
+        str3: nil,
+        int1: nil
+      )
+        super(message)
+        @domain = domain
+        @code = code
+        @level = level
+        @file = file
+        @line = line
+        @column = column
+        @path = path
+        @str1 = str1
+        @str2 = str2
+        @str3 = str3
+        @int1 = int1
+      end
+
       def none?
         level == 0
       end
 
-      ###
-      # return true if this is a warning
       def warning?
         level == 1
       end
 
-      ###
-      # return true if this is an error
       def error?
         level == 2
       end
 
-      ###
-      # return true if this error is fatal
       def fatal?
         level == 3
       end

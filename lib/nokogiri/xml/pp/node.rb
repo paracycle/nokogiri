@@ -2,13 +2,11 @@
 
 module Nokogiri
   module XML
-    # :nodoc: all
     module PP
       module Node
         COLLECTIONS = [:attribute_nodes, :children].freeze
 
         def inspect
-          # handle the case where an exception is thrown during object construction
           if respond_to?(:data_ptr?) && !data_ptr?
             return "#<#{self.class}:#{format("0x%x", object_id)} (no data)>"
           end
@@ -20,7 +18,7 @@ module Nokogiri
             true
           end
           attributes = if inspect_attributes.length == 1
-            send(attributes.first).inspect
+            attributes.empty? ? "" : send(attributes.first).inspect
           else
             attributes.map do |attribute|
               "#{attribute}=#{send(attribute).inspect}"
@@ -46,7 +44,7 @@ module Nokogiri
               end
             end
 
-            if inspect_attributes.length == 1
+            if inspect_attributes.length == 1 && !attrs.empty?
               pp.pp(attrs.first.last)
             else
               pp.seplist(attrs) do |v|

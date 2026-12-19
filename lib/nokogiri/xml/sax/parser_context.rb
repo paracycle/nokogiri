@@ -3,125 +3,141 @@
 module Nokogiri
   module XML
     module SAX
-      ###
-      # Context object to invoke the XML SAX parser on the SAX::Document handler.
-      #
-      # 💡 This class is usually not instantiated by the user. Use Nokogiri::XML::SAX::Parser
-      # instead.
       class ParserContext
         class << self
-          ###
-          # :call-seq:
-          #   new(input)
-          #   new(input, encoding)
-          #
-          # Create a parser context for an IO or a String. This is a shorthand method for
-          # ParserContext.io and ParserContext.memory.
-          #
-          # [Parameters]
-          # - +input+ (IO, String) A String or a readable IO object
-          # - +encoding+ (optional) (Encoding) The +Encoding+ to use, or the name of an
-          #   encoding to use (default +nil+, encoding will be autodetected)
-          #
-          # If +input+ quacks like a readable IO object, this method forwards to ParserContext.io,
-          # otherwise it forwards to ParserContext.memory.
-          #
-          # [Returns] Nokogiri::XML::SAX::ParserContext
-          #
           def new(input, encoding = nil)
-            if [:read, :close].all? { |x| input.respond_to?(x) }
+            if input.respond_to?(:read) && input.respond_to?(:close)
               io(input, encoding)
             else
               memory(input, encoding)
             end
           end
 
-          ###
-          # :call-seq:
-          #   io(input)
-          #   io(input, encoding)
-          #
-          # Create a parser context for an +input+ IO which will assume +encoding+
-          #
-          # [Parameters]
-          # - +io+ (IO) The readable IO object from which to read input
-          # - +encoding+ (optional) (Encoding) The +Encoding+ to use, or the name of an
-          #   encoding to use (default +nil+, encoding will be autodetected)
-          #
-          # [Returns] Nokogiri::XML::SAX::ParserContext
-          #
-          # 💡 Calling this method directly is discouraged. Use Nokogiri::XML::SAX::Parser parse
-          # methods which are more convenient for most use cases.
-          #
           def io(input, encoding = nil)
-            native_io(input, resolve_encoding(encoding))
+            enc = resolve_encoding(encoding)
+            unless input.respond_to?(:read)
+              raise TypeError, "argument expected to respond to :read"
+            end
+
+            ctx = allocate
+            ctx._init_context(:io, input, enc)
+            ctx
           end
 
-          ###
-          # :call-seq:
-          #   memory(input)
-          #   memory(input, encoding)
-          #
-          # Create a parser context for the +input+ String.
-          #
-          # [Parameters]
-          # - +input+ (String) The input string to be parsed.
-          # - +encoding+ (optional) (Encoding, String) The +Encoding+ to use, or the name of an encoding to
-          #   use (default +nil+, encoding will be autodetected)
-          #
-          # [Returns] Nokogiri::XML::SAX::ParserContext
-          #
-          # 💡 Calling this method directly is discouraged. Use Nokogiri::XML::SAX::Parser parse methods
-          # which are more convenient for most use cases.
-          #
           def memory(input, encoding = nil)
-            native_memory(input, resolve_encoding(encoding))
+            enc = resolve_encoding(encoding)
+            unless input.is_a?(String)
+              type_name = input.nil? ? "nil" : input.class.name
+              raise TypeError, "wrong argument type #{type_name} (expected String)"
+            end
+            if input.empty?
+              raise RuntimeError, "input string cannot be empty"
+            end
+
+            ctx = allocate
+            ctx._init_context(:memory, input, enc)
+            ctx
           end
 
-          ###
-          # :call-seq:
-          #   file(path)
-          #   file(path, encoding)
-          #
-          # Create a parser context for the file at +path+.
-          #
-          # [Parameters]
-          # - +path+ (String) The path to the input file
-          # - +encoding+ (optional) (Encoding, String) The +Encoding+ to use, or the name of an encoding to
-          #   use (default +nil+, encoding will be autodetected)
-          #
-          # [Returns] Nokogiri::XML::SAX::ParserContext
-          #
-          # 💡 Calling this method directly is discouraged. Use Nokogiri::XML::SAX::Parser.parse_file which
-          # is more convenient for most use cases.
           def file(input, encoding = nil)
-            native_file(input, resolve_encoding(encoding))
+            enc = resolve_encoding(encoding)
+            unless input.is_a?(String)
+              type_name = input.nil? ? "nil" : input.class.name
+              raise TypeError, "wrong argument type #{type_name} (expected String)"
+            end
+
+            ctx = allocate
+            ctx._init_context(:file, input, enc)
+            ctx
           end
 
-          private def resolve_encoding(encoding)
+          private
+
+          def resolve_encoding(encoding)
             case encoding
             when Encoding
               encoding
-
             when nil
-              nil # totally fine, parser will guess encoding
-
+              nil
             when Integer
-              warn("Passing an integer to Nokogiri::XML::SAX::ParserContext.io is deprecated. Use an Encoding object instead. This will become an error in a future release.", uplevel: 2, category: :deprecated)
+              warn(
+                "Passing an integer to Nokogiri::XML::SAX::ParserContext.io is deprecated. Use an Encoding object instead. This will become an error in a future release.",
+                uplevel: 2,
+                category: :deprecated,
+              )
+              return nil if encoding == 0
 
-              return nil if encoding == Parser::ENCODINGS["NONE"]
+              name = Parser::REVERSE_ENCODINGS[encoding]
+              raise ArgumentError, "Invalid libxml2 encoding id #{encoding}" if name.nil?
 
-              encoding = Parser::REVERSE_ENCODINGS[encoding]
-              raise ArgumentError, "Invalid libxml2 encoding id #{encoding}" if encoding.nil?
-              Encoding.find(encoding)
-
+              EncodingHandler.resolve_encoding(name) || Encoding.find(name)
             when String
-              Encoding.find(encoding)
-
+              EncodingHandler.resolve_encoding(encoding) || Encoding.find(encoding)
             else
               raise ArgumentError, "Cannot resolve #{encoding.inspect} to an Encoding"
             end
           end
+        end
+
+        def _init_context(source_type, source, encoding)
+          @source_type      = source_type
+          @source           = source
+          @encoding         = encoding
+          @replace_entities = false
+          @recovery         = false
+          @engine           = nil
+        end
+
+        def replace_entities
+          @replace_entities
+        end
+
+        def replace_entities=(value)
+          @replace_entities = value ? true : false
+        end
+
+        def recovery
+          @recovery
+        end
+
+        def recovery=(value)
+          @recovery = value ? true : false
+        end
+
+        def line
+          @engine ? @engine.line : 0
+        end
+
+        def column
+          @engine ? @engine.column : 0
+        end
+
+        def parse_with(sax_parser)
+          unless sax_parser.is_a?(Nokogiri::XML::SAX::Parser)
+            raise ArgumentError, "argument must be a Nokogiri::XML::SAX::Parser"
+          end
+
+          doc = sax_parser.document
+          engine = Pure::XmlSaxParser.new(
+            doc,
+            @encoding,
+            @replace_entities,
+            @recovery,
+            false,
+          )
+          @engine = engine
+
+          case @source_type
+          when :memory
+            engine.parse_memory(@source)
+          when :file
+            data = File.binread(@source)
+            engine.parse_memory(data, @source)
+          when :io
+            engine.parse_io(@source)
+          end
+
+          nil
         end
       end
     end

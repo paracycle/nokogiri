@@ -1,4 +1,3 @@
-# coding: utf-8
 # frozen_string_literal: true
 
 require "pathname"
@@ -6,193 +5,49 @@ require "pathname"
 module Nokogiri
   module HTML4
     class Document < Nokogiri::XML::Document
-      ###
-      # Get the meta tag encoding for this document.  If there is no meta tag,
-      # then nil is returned.
-      def meta_encoding
-        if (meta = at_xpath("//meta[@charset]"))
-          meta[:charset]
-        elsif (meta = meta_content_type)
-          meta["content"][/charset\s*=\s*([\w-]+)/i, 1]
-        end
-      end
-
-      ###
-      # Set the meta tag encoding for this document.
-      #
-      # If an meta encoding tag is already present, its content is
-      # replaced with the given text.
-      #
-      # Otherwise, this method tries to create one at an appropriate
-      # place supplying head and/or html elements as necessary, which
-      # is inside a head element if any, and before any text node or
-      # content element (typically <body>) if any.
-      #
-      # The result when trying to set an encoding that is different
-      # from the document encoding is undefined.
-      #
-      # Beware in CRuby, that libxml2 automatically inserts a meta tag
-      # into a head element.
-      def meta_encoding=(encoding)
-        if (meta = meta_content_type)
-          meta["content"] = format("text/html; charset=%s", encoding)
-          encoding
-        elsif (meta = at_xpath("//meta[@charset]"))
-          meta["charset"] = encoding
-        else
-          meta = XML::Node.new("meta", self)
-          if (dtd = internal_subset) && dtd.html5_dtd?
-            meta["charset"] = encoding
-          else
-            meta["http-equiv"] = "Content-Type"
-            meta["content"] = format("text/html; charset=%s", encoding)
-          end
-
-          if (head = at_xpath("//head"))
-            head.prepend_child(meta)
-          else
-            set_metadata_element(meta)
-          end
-          encoding
-        end
-      end
-
-      def meta_content_type
-        xpath("//meta[@http-equiv and boolean(@content)]").find do |node|
-          node["http-equiv"] =~ /\AContent-Type\z/i
-        end
-      end
-      private :meta_content_type
-
-      ###
-      # Get the title string of this document.  Return nil if there is
-      # no title tag.
-      def title
-        (title = at_xpath("//title")) && title.inner_text
-      end
-
-      ###
-      # Set the title string of this document.
-      #
-      # If a title element is already present, its content is replaced
-      # with the given text.
-      #
-      # Otherwise, this method tries to create one at an appropriate
-      # place supplying head and/or html elements as necessary, which
-      # is inside a head element if any, right after a meta
-      # encoding/charset tag if any, and before any text node or
-      # content element (typically <body>) if any.
-      def title=(text)
-        tnode = XML::Text.new(text, self)
-        if (title = at_xpath("//title"))
-          title.children = tnode
-          return text
-        end
-
-        title = XML::Node.new("title", self) << tnode
-        if (head = at_xpath("//head"))
-          head << title
-        elsif (meta = at_xpath("//meta[@charset]") || meta_content_type)
-          # better put after charset declaration
-          meta.add_next_sibling(title)
-        else
-          set_metadata_element(title)
-        end
-      end
-
-      def set_metadata_element(element) # rubocop:disable Naming/AccessorMethodName
-        if (head = at_xpath("//head"))
-          head << element
-        elsif (html = at_xpath("//html"))
-          head = html.prepend_child(XML::Node.new("head", self))
-          head.prepend_child(element)
-        elsif (first = children.find do |node|
-                 case node
-                 when XML::Element, XML::Text
-                   true
-                 end
-               end)
-          # We reach here only if the underlying document model
-          # allows <html>/<head> elements to be omitted and does not
-          # automatically supply them.
-          first.add_previous_sibling(element)
-        else
-          html = add_child(XML::Node.new("html", self))
-          head = html.add_child(XML::Node.new("head", self))
-          head.prepend_child(element)
-        end
-      end
-      private :set_metadata_element
-
-      ####
-      # Serialize Node using +options+. Save options can also be set using a block.
-      #
-      # See also Nokogiri::XML::Node::SaveOptions and Node@Serialization+and+Generating+Output.
-      #
-      # These two statements are equivalent:
-      #
-      #  node.serialize(:encoding => 'UTF-8', :save_with => FORMAT | AS_XML)
-      #
-      # or
-      #
-      #   node.serialize(:encoding => 'UTF-8') do |config|
-      #     config.format.as_xml
-      #   end
-      #
-      def serialize(options = {})
-        options[:save_with] ||= XML::Node::SaveOptions::DEFAULT_HTML
-        super
-      end
-
-      ####
-      # Create a Nokogiri::XML::DocumentFragment from +tags+
-      def fragment(tags = nil)
-        DocumentFragment.new(self, tags, root)
-      end
-
-      # :call-seq:
-      #   xpath_doctype() → Nokogiri::CSS::XPathVisitor::DoctypeConfig
-      #
-      # [Returns] The document type which determines CSS-to-XPath translation.
-      #
-      # See XPathVisitor for more information.
-      def xpath_doctype
-        Nokogiri::CSS::XPathVisitor::DoctypeConfig::HTML4
-      end
-
       class << self
-        # :call-seq:
-        #   parse(input) { |options| ... } => Nokogiri::HTML4::Document
-        #   parse(input, url:, encoding:, options:) => Nokogiri::HTML4::Document
-        #
-        # Parse \HTML4 input from a String or IO object, and return a new HTML4::Document.
-        #
-        # [Required Parameters]
-        # - +input+ (String | IO) The content to be parsed.
-        #
-        # [Optional Keyword Arguments]
-        # - +url:+ (String) The base URI for this document.
-        #
-        # - +encoding:+ (String) The name of the encoding that should be used when processing the
-        #   document. When not provided, the encoding will be determined based on the document
-        #   content.
-        #
-        # - +options:+ (Nokogiri::XML::ParseOptions) Configuration object that determines some
-        #   behaviors during parsing. See ParseOptions for more information. The default value is
-        #   +ParseOptions::DEFAULT_HTML+.
-        #
-        # [Yields]
-        #   If a block is given, a Nokogiri::XML::ParseOptions object is yielded to the block which
-        #   can be configured before parsing. See Nokogiri::XML::ParseOptions for more information.
-        #
-        # [Returns] Nokogiri::HTML4::Document
+        def new(*args, &block)
+          uri = args[0]
+          external_id = args[1]
+
+          doc = allocate
+          doc._init_document("1.0", XML::Node::HTML_DOCUMENT_NODE)
+
+          if uri.nil? && external_id.nil?
+            dtd = XML::DTD._fast_new(
+              doc,
+              "html",
+              Pure::Html4Parser::DEFAULT_DTD_EXTERNAL_ID,
+              Pure::Html4Parser::DEFAULT_DTD_SYSTEM_ID,
+            )
+            doc._internal_subset = dtd
+            doc._append_child_fast(dtd)
+          else
+            dtd = XML::DTD._fast_new(
+              doc,
+              "html",
+              external_id ? external_id.to_s : nil,
+              uri ? uri.to_s : nil,
+            )
+            doc._internal_subset = dtd
+            doc._append_child_fast(dtd)
+          end
+
+          doc.send(:initialize, *args)
+          yield doc if block_given?
+          doc
+        end
+
         def parse(
           input,
           url_ = nil, encoding_ = nil, options_ = XML::ParseOptions::DEFAULT_HTML,
           url: url_, encoding: encoding_, options: options_
         )
-          options = Nokogiri::XML::ParseOptions.new(options) if Integer === options
-          yield options if block_given?
+          if block_given?
+            options = Nokogiri::XML::ParseOptions.new(options) if Integer === options
+            yield options
+          end
+          opts_int = Integer === options ? options : options.to_i
 
           url ||= input.respond_to?(:path) ? input.path : nil
 
@@ -204,7 +59,6 @@ module Nokogiri
 
           if input.respond_to?(:read)
             if input.is_a?(Pathname)
-              # resolve the Pathname to the file and open it as an IO object, see #2110
               input = input.expand_path.open
               url ||= input.path
             end
@@ -212,22 +66,249 @@ module Nokogiri
             unless encoding
               input = EncodingReader.new(input)
               begin
-                return read_io(input, url, encoding, options.to_i)
+                return read_io(input, url, encoding, opts_int)
               rescue EncodingReader::EncodingFound => e
                 encoding = e.found_encoding
               end
             end
-            return read_io(input, url, encoding, options.to_i)
+            return read_io(input, url, encoding, opts_int)
           end
 
-          # read_memory pukes on empty docs
           if input.nil? || input.empty?
             return encoding ? new.tap { |i| i.encoding = encoding } : new
           end
 
           encoding ||= EncodingReader.detect_encoding(input)
 
-          read_memory(input, url, encoding, options.to_i)
+          read_memory(input, url, encoding, opts_int)
+        end
+
+        def read_memory(string, url, encoding, options)
+          unless string.is_a?(String)
+            raise TypeError, "no implicit conversion of #{string.class} into String" unless string.respond_to?(:to_str)
+            string = string.to_str
+          end
+          Pure::Html4Parser.parse(string, url, encoding, options.to_i, self)
+        end
+
+        def read_io(io, url, encoding, options)
+          raise TypeError, "io must respond to #read" unless io.respond_to?(:read)
+
+          chunks = []
+          arity = io.method(:read).arity
+          if arity == 0
+            data = io.read
+            chunks << data if data && !data.empty?
+          else
+            while true
+              chunk = io.read(4096)
+              break if chunk.nil? || chunk.empty?
+              chunks << chunk
+            end
+          end
+          content = chunks.empty? ? "" : chunks.join
+          Pure::Html4Parser.parse(content, url, encoding, options.to_i, self)
+        end
+      end
+
+      def _init_document(version = "1.0", _node_type = HTML_DOCUMENT_NODE)
+        super(version, HTML_DOCUMENT_NODE)
+      end
+
+      def xpath_doctype
+        Nokogiri::CSS::XPathVisitor::DoctypeConfig::HTML4
+      end
+
+      def type
+        @node_type
+      end
+
+      def meta_encoding
+        if (meta = _find_meta_charset)
+          meta["charset"]
+        elsif (meta = meta_content_type)
+          meta["content"][/charset\s*=\s*([\w-]+)/i, 1]
+        end
+      end
+
+      def meta_encoding=(encoding)
+        if (meta = meta_content_type)
+          meta["content"] = format("text/html; charset=%s", encoding)
+          encoding
+        elsif (meta = _find_meta_charset)
+          meta["charset"] = encoding
+        else
+          meta = XML::Node.new("meta", self)
+          if (dtd = internal_subset) && dtd.html5_dtd?
+            meta["charset"] = encoding
+          else
+            meta["http-equiv"] = "Content-Type"
+            meta["content"] = format("text/html; charset=%s", encoding)
+          end
+
+          if (head = _find_first_element("head"))
+            head.prepend_child(meta)
+          else
+            set_metadata_element(meta)
+          end
+          encoding
+        end
+      end
+
+      def title
+        (t = _find_first_element("title")) && t.inner_text
+      end
+
+      def title=(text)
+        tnode = XML::Text.new(text, self)
+        if (t = _find_first_element("title"))
+          t.children = tnode
+          return text
+        end
+
+        t = XML::Node.new("title", self) << tnode
+        if (head = _find_first_element("head"))
+          head << t
+        elsif (meta = _find_meta_charset || meta_content_type)
+          meta.add_next_sibling(t)
+        else
+          set_metadata_element(t)
+        end
+      end
+
+      def serialize(*args, &block)
+        if args.empty? && !block
+          return super(save_with: XML::Node::SaveOptions::DEFAULT_HTML)
+        end
+
+        if args.first.is_a?(Hash)
+          opts = args.first.dup
+          opts[:save_with] ||= XML::Node::SaveOptions::DEFAULT_HTML
+          super(opts, &block)
+        else
+          enc = args[0]
+          save_with = args[1] || XML::Node::SaveOptions::DEFAULT_HTML
+          super(enc, save_with, &block)
+        end
+      end
+
+      def to_xml(options = nil)
+        if options.nil?
+          super(nil)
+        else
+          opts = options.dup
+          opts[:save_with] ||= XML::Node::SaveOptions::DEFAULT_XML
+          XML::Node.instance_method(:serialize).bind_call(self, opts)
+        end
+      end
+
+      def write_to(io, *options, &block)
+        if options.first.is_a?(Hash)
+          opts = options.first.dup
+          opts[:save_with] ||= XML::Node::SaveOptions::DEFAULT_HTML
+          super(io, opts, &block)
+        elsif options.empty?
+          super(io, save_with: XML::Node::SaveOptions::DEFAULT_HTML, &block)
+        else
+          enc = options[0]
+          save_with = options[1] || XML::Node::SaveOptions::DEFAULT_HTML
+          super(io, encoding: enc, save_with: save_with, &block)
+        end
+      end
+
+      def fragment(tags = nil)
+        DocumentFragment.new(self, tags, root)
+      end
+
+      private
+
+      def meta_content_type
+        cur = @first_child
+        while cur
+          if cur._node_type == ELEMENT_NODE && cur._name == "meta"
+            he = cur["http-equiv"]
+            if he && /\AContent-Type\z/i.match?(he) && !cur["content"].nil?
+              return cur
+            end
+          end
+
+          if (child = cur._first_child)
+            cur = child
+          else
+            while true
+              break if cur.equal?(self)
+              if (sib = cur._next_sibling)
+                cur = sib
+                break
+              end
+              cur = cur._parent
+              return nil if cur.nil? || cur.equal?(self)
+            end
+          end
+        end
+        nil
+      end
+
+      def _find_meta_charset
+        cur = @first_child
+        while cur
+          if cur._node_type == ELEMENT_NODE && cur._name == "meta" && cur.key?("charset")
+            return cur
+          end
+
+          if (child = cur._first_child)
+            cur = child
+          else
+            while true
+              break if cur.equal?(self)
+              if (sib = cur._next_sibling)
+                cur = sib
+                break
+              end
+              cur = cur._parent
+              return nil if cur.nil? || cur.equal?(self)
+            end
+          end
+        end
+        nil
+      end
+
+      def _find_first_element(tag_name)
+        cur = @first_child
+        while cur
+          if cur._node_type == ELEMENT_NODE && cur._name == tag_name
+            return cur
+          end
+
+          if (child = cur._first_child)
+            cur = child
+          else
+            while true
+              break if cur.equal?(self)
+              if (sib = cur._next_sibling)
+                cur = sib
+                break
+              end
+              cur = cur._parent
+              return nil if cur.nil? || cur.equal?(self)
+            end
+          end
+        end
+        nil
+      end
+
+      def set_metadata_element(element)
+        if (head = _find_first_element("head"))
+          head << element
+        elsif (html = _find_first_element("html"))
+          head = html.prepend_child(XML::Node.new("head", self))
+          head.prepend_child(element)
+        elsif (first = children.find { |node| node.is_a?(XML::Element) || node.is_a?(XML::Text) })
+          first.add_previous_sibling(element)
+        else
+          html = add_child(XML::Node.new("html", self))
+          head = html.add_child(XML::Node.new("head", self))
+          head.prepend_child(element)
         end
       end
     end

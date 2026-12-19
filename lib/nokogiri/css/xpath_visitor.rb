@@ -1,76 +1,32 @@
-# coding: utf-8
 # frozen_string_literal: true
 
 module Nokogiri
   module CSS
-    # When translating CSS selectors to XPath queries with Nokogiri::CSS.xpath_for, the XPathVisitor
-    # class allows for changing some of the behaviors related to builtin xpath functions and quirks
-    # of HTML5.
     class XPathVisitor
       WILDCARD_NAMESPACES = Nokogiri.libxml2_patches.include?("0009-allow-wildcard-namespaces.patch") # :nodoc:
 
-      # The ASCII characters allowed in an XML NCName. Every XPath delimiter and operator is ASCII,
-      # so non-ASCII characters are left for the XPath parser to accept or reject.
       XPATH_NAME = /\A(?:[A-Za-z_]|[^\x00-\x7F])(?:[A-Za-z0-9_.-]|[^\x00-\x7F])*\z/
       private_constant :XPATH_NAME
 
-      # Enum to direct XPathVisitor when to use Nokogiri builtin XPath functions.
       module BuiltinsConfig
-        # Never use Nokogiri builtin functions, always generate vanilla XPath 1.0 queries. This is
-        # the default when calling Nokogiri::CSS.xpath_for directly.
-        NEVER = :never
-
-        # Always use Nokogiri builtin functions whenever possible. This is probably only useful for testing.
-        ALWAYS = :always
-
-        # Only use Nokogiri builtin functions when they will be faster than vanilla XPath. This is
-        # the behavior chosen when searching for CSS selectors on a Nokogiri document, fragment, or
-        # node.
+        NEVER   = :never
+        ALWAYS  = :always
         OPTIMAL = :optimal
-
-        # :nodoc: array of values for validation
-        VALUES = [NEVER, ALWAYS, OPTIMAL].freeze
+        VALUES  = [NEVER, ALWAYS, OPTIMAL].freeze
       end
 
-      # Enum to direct XPathVisitor when to tweak the XPath query to suit the nature of the document
-      # being searched. Note that searches for CSS selectors from a Nokogiri document, fragment, or
-      # node will choose the correct option automatically.
       module DoctypeConfig
-        # The document being searched is an XML document. This is the default.
-        XML = :xml
-
-        # The document being searched is an HTML4 document.
+        XML   = :xml
         HTML4 = :html4
-
-        # The document being searched is an HTML5 document.
         HTML5 = :html5
-
-        # :nodoc: array of values for validation
         VALUES = [XML, HTML4, HTML5].freeze
       end
 
-      # The visitor configuration set via the +builtins:+ keyword argument to XPathVisitor.new.
       attr_reader :builtins
-
-      # The visitor configuration set via the +doctype:+ keyword argument to XPathVisitor.new.
       attr_reader :doctype
-
-      # The visitor configuration set via the +prefix:+ keyword argument to XPathVisitor.new.
       attr_reader :prefix
-
-      # The visitor configuration set via the +namespaces:+ keyword argument to XPathVisitor.new.
       attr_reader :namespaces
 
-      # :call-seq:
-      #   new() → XPathVisitor
-      #   new(builtins:, doctype:) → XPathVisitor
-      #
-      # [Parameters]
-      # - +builtins:+ (BuiltinsConfig) Determine when to use Nokogiri's built-in xpath functions for performance improvements.
-      # - +doctype:+ (DoctypeConfig) Make document-type-specific accommodations for CSS queries.
-      #
-      # [Returns] XPathVisitor
-      #
       def initialize(
         builtins: BuiltinsConfig::NEVER,
         doctype: DoctypeConfig::XML,
@@ -90,83 +46,97 @@ module Nokogiri
         @namespaces = namespaces
       end
 
-      # :call-seq: config() → Hash
-      #
-      # [Returns]
-      #   a Hash representing the configuration of the XPathVisitor, suitable for use as
-      #   part of the CSS cache key.
       def config
         { builtins: @builtins, doctype: @doctype, prefix: @prefix, namespaces: @namespaces }
       end
 
-      # :stopdoc:
       def visit_function(node)
-        msg = :"visit_function_#{node.value.first.gsub(/[(]/, "")}"
+        fn = node.value.first
+        msg = :"visit_function_#{fn.delete("(")}"
         return send(msg, node) if respond_to?(msg)
 
-        case node.value.first
-        when /^text\(/
+        case fn
+        when /\Atext\(/
           "child::text()"
-        when /^self\(/
+        when /\Aself\(/
           "self::#{node.value[1]}"
-        when /^eq\(/
+        when /\Aeq\(/
           "position()=#{node.value[1]}"
-        when /^(nth|nth-of-type)\(/
-          if node.value[1].is_a?(Nokogiri::CSS::Node) && (node.value[1].type == :NTH)
+        when /\A(nth|nth-of-type)\(/
+          if node.value[1].is_a?(Nokogiri::CSS::Node) && node.value[1].type == :NTH
             nth(node.value[1])
           else
             "position()=#{node.value[1]}"
           end
-        when /^nth-child\(/
-          if node.value[1].is_a?(Nokogiri::CSS::Node) && (node.value[1].type == :NTH)
+        when /\Anth-child\(/
+          of_node = node.value[2]
+          if of_node.is_a?(Nokogiri::CSS::Node) && of_node.type == :OF
+            nth_of_selector(node.value[1], of_node, last: false)
+          elsif node.value[1].is_a?(Nokogiri::CSS::Node) && node.value[1].type == :NTH
             nth(node.value[1], child: true)
           else
             "count(preceding-sibling::*)=#{node.value[1].to_i - 1}"
           end
-        when /^nth-last-of-type\(/
-          if node.value[1].is_a?(Nokogiri::CSS::Node) && (node.value[1].type == :NTH)
+        when /\Anth-last-of-type\(/
+          if node.value[1].is_a?(Nokogiri::CSS::Node) && node.value[1].type == :NTH
             nth(node.value[1], last: true)
           else
             index = node.value[1].to_i - 1
             index == 0 ? "position()=last()" : "position()=last()-#{index}"
           end
-        when /^nth-last-child\(/
-          if node.value[1].is_a?(Nokogiri::CSS::Node) && (node.value[1].type == :NTH)
+        when /\Anth-last-child\(/
+          of_node = node.value[2]
+          if of_node.is_a?(Nokogiri::CSS::Node) && of_node.type == :OF
+            nth_of_selector(node.value[1], of_node, last: true)
+          elsif node.value[1].is_a?(Nokogiri::CSS::Node) && node.value[1].type == :NTH
             nth(node.value[1], last: true, child: true)
           else
             "count(following-sibling::*)=#{node.value[1].to_i - 1}"
           end
-        when /^(first|first-of-type)\(/
+        when /\A(first|first-of-type)\(/
           "position()=1"
-        when /^(last|last-of-type)\(/
+        when /\A(last|last-of-type)\(/
           "position()=last()"
-        when /^contains\(/
+        when /\Acontains\(/
           "contains(.,#{xpath_function_argument(node.value[1])})"
-        when /^gt\(/
+        when /\Agt\(/
           "position()>#{node.value[1]}"
-        when /^only-child\(/
+        when /\Aonly-child\(/
           "last()=1"
-        when /^comment\(/
+        when /\Acomment\(/
           "comment()"
-        when /^has\(/
-          is_direct = node.value[1].value[0].nil? # e.g. "has(> a)", "has(~ a)", "has(+ a)"
-          ".#{"//" unless is_direct}#{node.value[1].accept(self)}"
+        when /\Ahas\(/
+          clauses = node.value[1..-1].map do |sub|
+            is_direct = sub.value[0].nil?
+            ".#{"//" unless is_direct}#{sub.accept(self)}"
+          end
+          clauses.length == 1 ? clauses.first : clauses.join(" or ")
+        when /\A(is|where)\(/
+          clauses = node.value[1..-1].map { |sub| selector_as_self_predicate(sub) }
+          clauses.length == 1 ? clauses.first : "(#{clauses.join(" or ")})"
         else
-          validate_xpath_function_name(node.value.first)
-
-          # xpath function call, let's marshal those arguments
+          validate_xpath_function_name(fn)
           args = ["."]
           args += node.value[1..-1].map { |arg| xpath_function_argument(arg) }
-          "nokogiri:#{node.value.first}#{args.join(",")})"
+          "nokogiri:#{fn}#{args.join(",")})"
         end
       end
 
       def visit_not(node)
-        child = node.value.first
-        if :ELEMENT_NAME == child.type
-          "not(self::#{child.accept(self)})"
+        if node.value.length == 1
+          child = node.value.first
+          if child.type == :ELEMENT_NAME
+            "not(self::#{child.accept(self)})"
+          elsif child.type == :CONDITIONAL_SELECTOR || child.type == :DESCENDANT_SELECTOR ||
+              child.type == :CHILD_SELECTOR || child.type == :DIRECT_ADJACENT_SELECTOR ||
+              child.type == :FOLLOWING_SELECTOR
+            "not(#{selector_as_self_predicate(child)})"
+          else
+            "not(#{child.accept(self)})"
+          end
         else
-          "not(#{child.accept(self)})"
+          clauses = node.value.map { |sub| selector_as_self_predicate(sub) }
+          "not(#{clauses.join(" or ")})"
         end
       end
 
@@ -178,37 +148,48 @@ module Nokogiri
         attribute = node.value.first.accept(self)
         return attribute if node.value.length == 1
 
-        str_value = node.value.last
+        op = node.value[1]
+        str_value = node.value[2]
+        ci = (node.value[3] == :case_insensitive)
+
+        if ci
+          lhs = "translate(#{attribute},'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')"
+          str_value = str_value.downcase
+        else
+          lhs = attribute
+        end
+
         value = xpath_string_literal(str_value)
 
-        case node.value[1]
+        case op
         when :equal
-          attribute + "=" + value.to_s
+          "#{lhs}=#{value}"
         when :not_equal
-          attribute + "!=" + value.to_s
+          "#{lhs}!=#{value}"
         when :substring_match
-          "contains(#{attribute},#{value})"
+          "contains(#{lhs},#{value})"
         when :prefix_match
-          "starts-with(#{attribute},#{value})"
+          "starts-with(#{lhs},#{value})"
         when :dash_match
-          "#{attribute}=#{value} or starts-with(#{attribute},concat(#{value},'-'))"
+          "#{lhs}=#{value} or starts-with(#{lhs},concat(#{value},'-'))"
         when :includes
-          css_class(attribute, str_value)
+          css_class(lhs, str_value)
         when :suffix_match
-          "substring(#{attribute},string-length(#{attribute})-string-length(#{value})+1,string-length(#{value}))=#{value}"
+          "substring(#{lhs},string-length(#{lhs})-string-length(#{value})+1,string-length(#{value}))=#{value}"
         else
-          attribute + " #{node.value[1]} " + value.to_s
+          "#{lhs} #{op} #{value}"
         end
       end
 
       def visit_pseudo_class(node)
-        if node.value.first.is_a?(Nokogiri::CSS::Node) && (node.value.first.type == :FUNCTION)
-          node.value.first.accept(self)
+        first = node.value.first
+        if first.is_a?(Nokogiri::CSS::Node) && first.type == :FUNCTION
+          first.accept(self)
         else
-          msg = :"visit_pseudo_class_#{node.value.first.gsub(/[(]/, "")}"
+          msg = :"visit_pseudo_class_#{first.delete("(")}"
           return send(msg, node) if respond_to?(msg)
 
-          case node.value.first
+          case first
           when "first" then "position()=1"
           when "first-child" then "count(preceding-sibling::*)=0"
           when "last" then "position()=last()"
@@ -221,8 +202,8 @@ module Nokogiri
           when "parent" then "node()"
           when "root" then "not(parent::*)"
           else
-            validate_xpath_function_name(node.value.first)
-            "nokogiri:#{node.value.first}(.)"
+            validate_xpath_function_name(first)
+            "nokogiri:#{first}(.)"
           end
         end
       end
@@ -246,15 +227,14 @@ module Nokogiri
         "child_selector" => "/",
       }.each do |k, v|
         class_eval <<~RUBY, __FILE__, __LINE__ + 1
-          def visit_#{k} node
+          def visit_#{k}(node)
             "\#{node.value.first.accept(self) if node.value.first}#{v}\#{node.value.last.accept(self)}"
           end
         RUBY
       end
 
       def visit_conditional_selector(node)
-        node.value.first.accept(self) + "[" +
-          node.value.last.accept(self) + "]"
+        "#{node.value.first.accept(self)}[#{node.value.last.accept(self)}]"
       end
 
       def visit_element_name(node)
@@ -262,8 +242,6 @@ module Nokogiri
         node.value.each { |name| validate_xpath_element_name(name) } unless html5_local_name
 
         if html5_local_name
-          # HTML5 has namespaces that should be ignored in CSS queries
-          # https://github.com/sparklemotion/nokogiri/issues/2376
           name = node.value.first
           if @builtins == BuiltinsConfig::ALWAYS || (@builtins == BuiltinsConfig::OPTIMAL && Nokogiri.uses_libxml?)
             if WILDCARD_NAMESPACES && xpath_name?(name)
@@ -274,14 +252,13 @@ module Nokogiri
           else
             "*[local-name()=#{xpath_string_literal(name)}]"
           end
-        elsif node.value.length == 2 # has a namespace prefix
-          if node.value.first.nil? # namespace prefix is empty
+        elsif node.value.length == 2
+          if node.value.first.nil?
             node.value.last
           else
             node.value.join(":")
           end
         elsif node.value.first != "*" && @namespaces&.key?("xmlns")
-          # apply the default namespace (if one is present) to a non-wildcard selector
           "xmlns:#{node.value.first}"
         else
           node.value.first
@@ -289,7 +266,7 @@ module Nokogiri
       end
 
       def visit_attrib_name(node)
-        if node.value.length == 2 # has a namespace prefix
+        if node.value.length == 2
           unless node.value.all? { |name| xpath_name?(name) }
             raise Nokogiri::CSS::SyntaxError, "Invalid attribute name '#{node.value.join("|")}'"
           end
@@ -298,7 +275,6 @@ module Nokogiri
         elsif xpath_name?(node.value.first)
           "@#{node.value.first}"
         else
-          # HTML parsers allow attribute names like "@click" and ":class". On JRuby, local-name() of ":class" is "class".
           "@*[namespace-uri()='' and name()=#{xpath_string_literal(node.value.first)}]"
         end
       end
@@ -308,6 +284,66 @@ module Nokogiri
       end
 
       private
+
+      def selector_as_self_predicate(sub)
+        case sub.type
+        when :ELEMENT_NAME
+          "self::#{sub.accept(self)}"
+        when :CONDITIONAL_SELECTOR
+          el = sub.value.first
+          if el.type == :ELEMENT_NAME && el.value.length == 1 && el.value.first == "*"
+            sub.value.last.accept(self)
+          else
+            "self::#{el.accept(self)}[#{sub.value.last.accept(self)}]"
+          end
+        when :CHILD_SELECTOR
+          lhs, rhs = sub.value
+          rhs_pred = selector_as_self_predicate(rhs)
+          lhs_pred = selector_as_self_predicate(lhs)
+          "(#{rhs_pred} and parent::*[#{lhs_pred}])"
+        when :DESCENDANT_SELECTOR
+          lhs, rhs = sub.value
+          rhs_pred = selector_as_self_predicate(rhs)
+          lhs_pred = selector_as_self_predicate(lhs)
+          "(#{rhs_pred} and ancestor::*[#{lhs_pred}])"
+        when :DIRECT_ADJACENT_SELECTOR
+          lhs, rhs = sub.value
+          rhs_pred = selector_as_self_predicate(rhs)
+          lhs_pred = selector_as_self_predicate(lhs)
+          "(#{rhs_pred} and preceding-sibling::*[1][#{lhs_pred}])"
+        when :FOLLOWING_SELECTOR
+          lhs, rhs = sub.value
+          rhs_pred = selector_as_self_predicate(rhs)
+          lhs_pred = selector_as_self_predicate(lhs)
+          "(#{rhs_pred} and preceding-sibling::*[#{lhs_pred}])"
+        else
+          sub.accept(self)
+        end
+      end
+
+      def nth_of_selector(arg, of_node, last:)
+        sel_pred = of_node.value.map { |s| selector_as_self_predicate(s) }.join(" or ")
+        axis = last ? "following-sibling::*" : "preceding-sibling::*"
+        pos_expr = "(count(#{axis}[#{sel_pred}])+1)"
+        nth_cond = if arg.is_a?(Nokogiri::CSS::Node) && arg.type == :NTH
+          a, b = read_a_and_positive_b(arg.value)
+          if a.zero?
+            "#{pos_expr}=#{b}"
+          elsif b.zero? && a.positive?
+            "(#{pos_expr} mod #{a})=0"
+          else
+            compare = a < 0 ? "<=" : ">="
+            if a.abs == 1
+              "#{pos_expr}#{compare}#{b}"
+            else
+              "(#{pos_expr}#{compare}#{b}) and (((#{pos_expr}-#{b}) mod #{a.abs})=0)"
+            end
+          end
+        else
+          "#{pos_expr}=#{arg.to_i}"
+        end
+        "(#{sel_pred}) and (#{nth_cond})"
+      end
 
       def validate_xpath_function_name(name)
         if name.start_with?("-")
@@ -325,22 +361,18 @@ module Nokogiri
         XPATH_NAME.match?(name)
       end
 
-      # Function arguments reach the visitor as raw tokens, and only a STRING token starts with a quote.
       def xpath_function_argument(arg)
         if arg.is_a?(Nokogiri::CSS::Node)
           arg.accept(self)
-        elsif arg.is_a?(String) && arg.start_with?("'", '"')
-          xpath_string_literal(Parser.unescape_css_string(arg[1..-2]))
+        elsif arg.is_a?(String) && (arg.start_with?("'") || arg.start_with?('"'))
+          xpath_string_literal(Parser.unescape_css_string(arg.byteslice(1, arg.bytesize - 2)))
         else
           arg
         end
       end
 
       def html5_element_name_needs_namespace_handling(node)
-        # if there is already a namespace (i.e., it is a prefixed QName), use it as normal
-        node.value.length == 1 &&
-          # if this is the wildcard selector "*", use it as normal
-          node.value.first != "*"
+        node.value.length == 1 && node.value.first != "*"
       end
 
       def nth(node, options = {})
@@ -385,26 +417,20 @@ module Nokogiri
 
       def is_of_type_pseudo_class?(node)
         if node.type == :PSEUDO_CLASS
-          if node.value[0].is_a?(Nokogiri::CSS::Node) && (node.value[0].type == :FUNCTION)
-            node.value[0].value[0]
-          else
-            node.value[0]
-          end =~ /(nth|first|last|only)-of-type(\()?/
+          v = node.value[0]
+          str = (v.is_a?(Nokogiri::CSS::Node) && v.type == :FUNCTION) ? v.value[0] : v
+          str =~ /(nth|first|last|only)-of-type(\()?/
         end
       end
 
       def css_class(hay, needle)
         if @builtins == BuiltinsConfig::ALWAYS || (@builtins == BuiltinsConfig::OPTIMAL && Nokogiri.uses_libxml?)
-          # use the builtin implementation
           "nokogiri-builtin:css-class(#{hay},#{xpath_string_literal(needle)})"
         else
-          # use only ordinary xpath functions
           "contains(concat(' ',normalize-space(#{hay}),' '),#{xpath_string_literal(" #{needle} ")})"
         end
       end
 
-      # XPath 1.0 string literals have no escape mechanism, so a string containing both quote
-      # characters has to be assembled with concat().
       def xpath_string_literal(string)
         if !string.include?("'")
           "'#{string}'"

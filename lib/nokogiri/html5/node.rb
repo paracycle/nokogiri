@@ -1,52 +1,73 @@
-# coding: utf-8
 # frozen_string_literal: true
 
-#
-#  Copyright 2013-2021 Sam Ruby, Stephen Checkoway
-#
-#  Licensed under the Apache License, Version 2.0 (the "License");
-#  you may not use this file except in compliance with the License.
-#  You may obtain a copy of the License at
-#
-#      http://www.apache.org/licenses/LICENSE-2.0
-#
-#  Unless required by applicable law or agreed to in writing, software
-#  distributed under the License is distributed on an "AS IS" BASIS,
-#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-#  See the License for the specific language governing permissions and
-#  limitations under the License.
-#
-
-#
-#  TODO: this whole file should go away. maybe make it a decorator?
-#
 require_relative "../xml/node"
 
 module Nokogiri
   module HTML5
-    # Since v1.12.0
-    #
-    # 💡 HTML5 functionality is not available when running JRuby.
     module Node
-      def inner_html(options = {})
-        return super unless document.is_a?(HTML5::Document)
-
-        result = options[:preserve_newline] && prepend_newline? ? +"\n" : +""
-        result << children.map { |child| child.to_html(options) }.join
-        result
-      end
-
-      # String#encode's +fallback+ accepts any object that responds to #[]. A module is shareable
-      # (unlike a proc), so this can be used from any Ractor. It is also not a closure, so it does
-      # not allocate a proc or make `write_to`'s frame escape to the heap on every call.
-      module EscapeChar # :nodoc:
+      module EscapeChar
         def self.[](char)
           "&#x#{char.ord.to_s(16)};"
         end
       end
       private_constant :EscapeChar
 
-      def write_to(io, *options)
+      def inner_html(options = {})
+        return super unless document.is_a?(HTML5::Document)
+
+        result = options[:preserve_newline] && prepend_newline? ? +"\n" : +""
+        child = _first_child
+        if options.empty?
+          while child
+            result << child.to_html
+            child = child._next_sibling
+          end
+        else
+          while child
+            result << child.to_html(options)
+            child = child._next_sibling
+          end
+        end
+        result
+      end
+
+      def to_html(options = nil)
+        return super(options || {}) unless document.is_a?(HTML5::Document)
+
+        return Pure::Html5::Serializer.serialize(self, false, document.parse_noscript_content_as_text) if options.nil? || options.empty?
+
+        serialize(options)
+      end
+
+      def serialize(*args, &block)
+        return super unless document.is_a?(HTML5::Document)
+        return Pure::Html5::Serializer.serialize(self, false, document.parse_noscript_content_as_text) if args.empty? && !block
+
+        options = if args.first.is_a?(Hash)
+          args.first
+        else
+          { encoding: args[0], save_with: args[1] }
+        end
+        save_options = options[:save_with] || XML::Node::SaveOptions::FORMAT
+        config = XML::Node::SaveOptions.new(save_options.to_i)
+        yield config if block
+
+        config_options = config.options
+        if config_options & (XML::Node::SaveOptions::AS_XML | XML::Node::SaveOptions::AS_XHTML) != 0
+          super(options.merge(save_with: config_options), &nil)
+        else
+          html = Pure::Html5::Serializer.serialize(
+            self,
+            options[:preserve_newline] || false,
+            document.parse_noscript_content_as_text,
+          )
+          encoding = options[:encoding] || options[0]
+          encoding = encoding.name if encoding.is_a?(Encoding)
+          encoding ? html.encode(encoding, fallback: EscapeChar) : html
+        end
+      end
+
+      def write_to(io, *options, &block)
         return super unless document.is_a?(HTML5::Document)
 
         options = options.first.is_a?(Hash) ? options.shift : {}
@@ -61,16 +82,13 @@ module Nokogiri
         indent_string = (options[:indent_text] || " ") * indent_times
 
         config = XML::Node::SaveOptions.new(save_options.to_i)
-        yield config if block_given?
-
-        encoding = encoding.is_a?(Encoding) ? encoding.name : encoding
+        block.call(config) if block
+        encoding = encoding.name if encoding.is_a?(Encoding)
 
         config_options = config.options
         if config_options & (XML::Node::SaveOptions::AS_XML | XML::Node::SaveOptions::AS_XHTML) != 0
-          # Use Nokogiri's serializing code.
           native_write_to(io, encoding, indent_string, config_options)
         else
-          # Serialize including the current node.
           html = html_standard_serialize(options[:preserve_newline] || false, document.parse_noscript_content_as_text)
           encoding ||= document.encoding || Encoding::UTF_8
           io << html.encode(encoding, fallback: EscapeChar)
@@ -85,29 +103,34 @@ module Nokogiri
 
       private
 
-      # HTML elements can have attributes that contain colons.
-      # Nokogiri::XML::Node#[]= treats names with colons as a prefixed QName
-      # and tries to create an attribute in a namespace. This is especially
-      # annoying with attribute names like xml:lang since libxml2 will
-      # actually create the xml namespace if it doesn't exist already.
+      def prepend_newline?
+        Pure::Html5::Serializer.prepend_newline?(self)
+      end
+
+      def html_standard_serialize(preserve_newline, noscript_as_text)
+        Pure::Html5::Serializer.serialize(self, preserve_newline, noscript_as_text)
+      end
+
+      def set(name, value)
+        return super unless document.is_a?(HTML5::Document)
+
+        if (colon = name.byteindex(":"))
+          prefix = name.byteslice(0, colon)
+          local = name.byteslice(colon + 1, name.bytesize - colon - 1)
+          ns = _lookup_namespace(prefix)
+          return ns ? _set_attr_with_ns_raw(local, value, ns) : _set_attr_with_ns_raw(name, value, nil)
+        end
+
+        _set_attr_with_ns_raw(name, value, nil)
+      end
+
       def add_child_node_and_reparent_attrs(node)
         return super unless document.is_a?(HTML5::Document)
 
-        # I'm not sure what this method is supposed to do. Reparenting
-        # namespaces is handled by libxml2, including child namespaces which
-        # this method wouldn't handle.
-        # https://github.com/sparklemotion/nokogiri/issues/1790
         add_child_node(node)
-        # node.attribute_nodes.find_all { |a| a.namespace }.each do |attr|
-        #  attr.remove
-        #  ns = attr.namespace
-        #  a["#{ns.prefix}:#{attr.name}"] = attr.value
-        # end
       end
     end
-    # Monkey patch
-    XML::Node.prepend(HTML5::Node)
+
+    XML::Node.prepend(Node)
   end
 end
-
-# vim: set shiftwidth=2 softtabstop=2 tabstop=8 expandtab:

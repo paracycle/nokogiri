@@ -4,30 +4,34 @@ module Nokogiri
   module HTML4
     module SAX
       class PushParser
-        # The Nokogiri::HTML4::SAX::Document on which the PushParser will be
-        # operating
         attr_accessor :document
+        attr_accessor :options
 
-        def initialize(doc = HTML4::SAX::Document.new, file_name = nil, encoding = "UTF-8")
+        def initialize(doc = Nokogiri::XML::SAX::Document.new, _file_name = nil, encoding = "UTF-8")
           @document = doc
-          @encoding = encoding
-          @sax_parser = HTML4::SAX::Parser.new(doc, @encoding)
+          @options  = 0
 
-          ## Create our push parser context
-          initialize_native(@sax_parser, file_name, encoding)
+          resolved_enc = if encoding.nil?
+            nil
+          elsif encoding.is_a?(Encoding)
+            encoding
+          else
+            enc = Nokogiri::EncodingHandler.resolve_encoding(encoding.to_s)
+            raise ArgumentError, "Unsupported Encoding" unless enc
+            enc
+          end
+
+          @encoding   = resolved_enc
+          @sax_parser = HTML4::SAX::Parser.new(doc, encoding)
+          @runner     = Pure::Html4SaxParser.new(doc, resolved_enc, replace_entities: true)
         end
 
-        ###
-        # Write a +chunk+ of HTML to the PushParser.  Any callback methods
-        # that can be called will be called immediately.
         def write(chunk, last_chunk = false)
-          native_write(chunk, last_chunk)
+          @runner.feed_chunk(chunk, last_chunk)
+          self
         end
         alias_method :<<, :write
 
-        ###
-        # Finish the parsing.  This method is only necessary for
-        # Nokogiri::HTML4::SAX::Document#end_document to be called.
         def finish
           write("", true)
         end

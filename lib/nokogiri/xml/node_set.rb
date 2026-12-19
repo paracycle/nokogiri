@@ -1,55 +1,201 @@
-# coding: utf-8
 # frozen_string_literal: true
 
 module Nokogiri
   module XML
-    ####
-    # A NodeSet is an Enumerable that contains a list of Nokogiri::XML::Node objects.
-    #
-    # Typically a NodeSet is returned as a result of searching a Document via
-    # Nokogiri::XML::Searchable#css or Nokogiri::XML::Searchable#xpath.
-    #
-    # Note that the `#dup` and `#clone` methods perform shallow copies; these methods do not copy
-    # the Nodes contained in the NodeSet (similar to how Array and other Enumerable classes work).
     class NodeSet
       include Nokogiri::XML::Searchable
       include Enumerable
 
-      # The Document this NodeSet is associated with
+      IMPLIED_XPATH_CONTEXTS = [".//", "self::"].freeze # :nodoc:
+
       attr_accessor :document
 
-      # Create a NodeSet with +document+ defaulting to +list+
+      def self._from_array(document, arr)
+        ns = allocate
+        ns._init_from_array(document, arr)
+        document.decorate(ns) if document && document._has_decorators?
+        ns
+      end
+
+      def _init_from_array(document, arr)
+        @document = document
+        @nodes    = arr
+        @seen     = nil
+        self
+      end
+
       def initialize(document, list = [])
         @document = document
-        document.decorate(self)
-        list.each { |x| self << x }
+        @nodes    = []
+        @seen     = nil
+        document.decorate(self) if document && document._has_decorators?
+        list.each { |x| push(x) } unless list.empty?
         yield self if block_given?
       end
 
-      ###
-      # Get the first element of the NodeSet.
-      def first(n = nil)
-        return self[0] unless n
-
-        list = []
-        [n, length].min.times { |i| list << self[i] }
-        list
+      def initialize_copy(other)
+        super
+        @document = other.document
+        @nodes    = other.to_a
+        @seen     = nil
+        @document.decorate(self) if @document && @document._has_decorators?
       end
 
-      ###
-      # Get the last element of the NodeSet.
-      def last
-        self[-1]
+      def length
+        @nodes.length
       end
+      alias_method :size, :length
 
-      ###
-      # Is this NodeSet empty?
       def empty?
-        length == 0
+        @nodes.empty?
       end
 
-      ###
-      # Returns the index of the first node in self that is == to +node+ or meets the given block. Returns nil if no match is found.
+      def to_a
+        @nodes.dup
+      end
+      alias_method :to_ary, :to_a
+
+      def [](index, length = nil)
+        if length
+          sub = @nodes[index, length]
+          return nil if sub.nil?
+          NodeSet._from_array(@document, sub)
+        elsif index.is_a?(Range)
+          sub = @nodes[index]
+          return nil if sub.nil?
+          NodeSet._from_array(@document, sub)
+        else
+          @nodes[index]
+        end
+      end
+      alias_method :slice, :[]
+
+      def push(node)
+        unless node.is_a?(Node) || node.is_a?(Namespace)
+          raise ArgumentError, "node must be a Nokogiri::XML::Node or Nokogiri::XML::Namespace"
+        end
+        return self if include?(node)
+
+        @nodes << node
+        if @seen
+          @seen[node] = true
+        elsif @nodes.length > 32
+          _build_seen
+        end
+        self
+      end
+      alias_method :<<, :push
+
+      def include?(node)
+        return false unless node.is_a?(Node) || node.is_a?(Namespace)
+
+        if @seen
+          !@seen[node].nil?
+        else
+          i = 0
+          nodes = @nodes
+          len = nodes.length
+          while i < len
+            return true if nodes[i].equal?(node)
+            i += 1
+          end
+          false
+        end
+      end
+
+      def delete(node)
+        unless node.is_a?(Node) || node.is_a?(Namespace)
+          raise ArgumentError, "node must be a Nokogiri::XML::Node or Nokogiri::XML::Namespace"
+        end
+        i = 0
+        nodes = @nodes
+        len = nodes.length
+        while i < len
+          if nodes[i].equal?(node)
+            removed = nodes.delete_at(i)
+            @seen.delete(removed) if @seen
+            return removed
+          end
+          i += 1
+        end
+        nil
+      end
+
+      def |(other)
+        raise ArgumentError, "node_set must be a Nokogiri::XML::NodeSet" unless other.is_a?(NodeSet)
+
+        res = NodeSet.new(@document)
+        @nodes.each { |n| res.push(n) }
+        other.each { |n| res.push(n) }
+        res
+      end
+      alias_method :+, :|
+
+      def &(other)
+        raise ArgumentError, "node_set must be a Nokogiri::XML::NodeSet" unless other.is_a?(NodeSet)
+
+        other_ids = {}.compare_by_identity
+        other.each { |n| other_ids[n] = true }
+        res = []
+        @nodes.each { |n| res << n if other_ids[n] }
+        NodeSet._from_array(@document, res)
+      end
+
+      def -(other)
+        raise ArgumentError, "node_set must be a Nokogiri::XML::NodeSet" unless other.is_a?(NodeSet)
+
+        other_ids = {}.compare_by_identity
+        other.each { |n| other_ids[n] = true }
+        res = []
+        @nodes.each { |n| res << n unless other_ids[n] }
+        NodeSet._from_array(@document, res)
+      end
+
+      def unlink
+        @nodes.each { |n| n.unlink if n.respond_to?(:unlink) }
+        self
+      end
+      alias_method :remove, :unlink
+
+      def first(n = nil)
+        return @nodes[0] unless n
+
+        @nodes.first(n)
+      end
+
+      def last
+        @nodes[-1]
+      end
+
+      def pop
+        return nil if @nodes.empty?
+
+        removed = @nodes.pop
+        @seen.delete(removed) if @seen
+        removed
+      end
+
+      def shift
+        return nil if @nodes.empty?
+
+        removed = @nodes.shift
+        @seen.delete(removed) if @seen
+        removed
+      end
+
+      def each
+        return to_enum(:each) unless block_given?
+
+        i = 0
+        nodes = @nodes
+        len = nodes.length
+        while i < len
+          yield nodes[i]
+          i += 1
+        end
+        self
+      end
+
       def index(node = nil)
         if node
           warn("given block not used") if block_given?
@@ -60,64 +206,78 @@ module Nokogiri
         nil
       end
 
-      ###
-      # Insert +datum+ before the first Node in this NodeSet
       def before(datum)
         first.before(datum)
       end
 
-      ###
-      # Insert +datum+ after the last Node in this NodeSet
       def after(datum)
         last.after(datum)
       end
 
-      alias_method :<<, :push
-      alias_method :remove, :unlink
-
-      ###
-      # call-seq: css *rules, [namespace-bindings, custom-pseudo-class]
-      #
-      # Search this node set for CSS +rules+. +rules+ must be one or more CSS
-      # selectors. For example:
-      #
-      # For more information see Nokogiri::XML::Searchable#css
       def css(*args)
         rules, handler, ns, _ = extract_params(args)
+
+        if handler.nil? && rules.length == 1 && rules[0].is_a?(String) && @document
+          plan = Pure::CssMatcher.lookup_or_compile(rules[0], @document, ns, true)
+          unless plan.equal?(Pure::CssMatcher::FALLBACK)
+            result = NodeSet.new(@document)
+            i = 0
+            len = @nodes.length
+            while i < len
+              node = @nodes[i]
+              if node.is_a?(Node)
+                matches = Pure::CssMatcher.exec_match_all(node, plan, true)
+                j = 0
+                mlen = matches.length
+                while j < mlen
+                  result.push(matches[j])
+                  j += 1
+                end
+              end
+              i += 1
+            end
+            return result
+          end
+        end
+
         paths = css_rules_to_xpath(rules, ns)
 
-        inject(NodeSet.new(document)) do |set, node|
+        inject(NodeSet.new(@document)) do |set, node|
           set + xpath_internal(node, paths, handler, ns, nil)
         end
       end
 
-      ###
-      # call-seq: xpath *paths, [namespace-bindings, variable-bindings, custom-handler-class]
-      #
-      # Search this node set for XPath +paths+. +paths+ must be one or more XPath
-      # queries.
-      #
-      # For more information see Nokogiri::XML::Searchable#xpath
+      def at_css(*args)
+        rules, handler, ns, _ = extract_params(args)
+
+        if handler.nil? && rules.length == 1 && rules[0].is_a?(String) && @document
+          plan = Pure::CssMatcher.lookup_or_compile(rules[0], @document, ns, true)
+          unless plan.equal?(Pure::CssMatcher::FALLBACK)
+            i = 0
+            len = @nodes.length
+            while i < len
+              node = @nodes[i]
+              if node.is_a?(Node)
+                found = Pure::CssMatcher.exec_match_first(node, plan, true)
+                return found if found
+              end
+              i += 1
+            end
+            return nil
+          end
+        end
+
+        css(*args).first
+      end
+
       def xpath(*args)
         paths, handler, ns, binds = extract_params(args)
 
-        inject(NodeSet.new(document)) do |set, node|
+        inject(NodeSet.new(@document)) do |set, node|
           set + xpath_internal(node, paths, handler, ns, binds)
         end
       end
 
-      ###
-      # call-seq: search *paths, [namespace-bindings, xpath-variable-bindings, custom-handler-class]
-      #
-      # Search this object for +paths+, and return only the first
-      # result. +paths+ must be one or more XPath or CSS queries.
-      #
-      # See Searchable#search for more information.
-      #
-      # Or, if passed an integer, index into the NodeSet:
-      #
-      #   node_set.at(3) # same as node_set[3]
-      #
       def at(*args)
         if args.length == 1 && args.first.is_a?(Numeric)
           return self[args.first]
@@ -127,81 +287,25 @@ module Nokogiri
       end
       alias_method :%, :at
 
-      ###
-      # Filter this list for nodes that match +expr+
       def filter(expr)
         find_all { |node| node.matches?(expr) }
       end
 
-      ###
-      # Add the class attribute +name+ to all Node objects in the
-      # NodeSet.
-      #
-      # See Nokogiri::XML::Node#add_class for more information.
       def add_class(name)
-        each do |el|
-          el.add_class(name)
-        end
+        each { |el| el.add_class(name) }
         self
       end
 
-      ###
-      # Append the class attribute +name+ to all Node objects in the
-      # NodeSet.
-      #
-      # See Nokogiri::XML::Node#append_class for more information.
       def append_class(name)
-        each do |el|
-          el.append_class(name)
-        end
+        each { |el| el.append_class(name) }
         self
       end
 
-      ###
-      # Remove the class attribute +name+ from all Node objects in the
-      # NodeSet.
-      #
-      # See Nokogiri::XML::Node#remove_class for more information.
       def remove_class(name = nil)
-        each do |el|
-          el.remove_class(name)
-        end
+        each { |el| el.remove_class(name) }
         self
       end
 
-      ###
-      # Set attributes on each Node in the NodeSet, or get an
-      # attribute from the first Node in the NodeSet.
-      #
-      # To get an attribute from the first Node in a NodeSet:
-      #
-      #   node_set.attr("href") # => "https://www.nokogiri.org"
-      #
-      # Note that an empty NodeSet will return nil when +#attr+ is called as a getter.
-      #
-      # To set an attribute on each node, +key+ can either be an
-      # attribute name, or a Hash of attribute names and values. When
-      # called as a setter, +#attr+ returns the NodeSet.
-      #
-      # If +key+ is an attribute name, then either +value+ or +block+
-      # must be passed.
-      #
-      # If +key+ is a Hash then attributes will be set for each
-      # key/value pair:
-      #
-      #   node_set.attr("href" => "https://www.nokogiri.org", "class" => "member")
-      #
-      # If +value+ is passed, it will be used as the attribute value
-      # for all nodes:
-      #
-      #   node_set.attr("href", "https://www.nokogiri.org")
-      #
-      # If +block+ is passed, it will be called on each Node object in
-      # the NodeSet and the return value used as the attribute value
-      # for that node:
-      #
-      #   node_set.attr("class") { |node| node.name }
-      #
       def attr(key, value = nil, &block)
         unless key.is_a?(Hash) || (key && (value || block))
           return first&.attribute(key)
@@ -220,230 +324,94 @@ module Nokogiri
       alias_method :set, :attr
       alias_method :attribute, :attr
 
-      ###
-      # Remove the attributed named +name+ from all Node objects in the NodeSet
       def remove_attr(name)
         each { |el| el.delete(name) }
         self
       end
       alias_method :remove_attribute, :remove_attr
 
-      ###
-      # Iterate over each node, yielding  to +block+
-      def each
-        return to_enum unless block_given?
-
-        0.upto(length - 1) do |x|
-          yield self[x]
-        end
-        self
-      end
-
-      ###
-      # Get the inner text of all contained Node objects
-      #
-      # Note: This joins the text of all Node objects in the NodeSet:
-      #
-      #    doc = Nokogiri::XML('<xml><a><d>foo</d><d>bar</d></a></xml>')
-      #    doc.css('d').text # => "foobar"
-      #
-      # Instead, if you want to return the text of all nodes in the NodeSet:
-      #
-      #    doc.css('d').map(&:text) # => ["foo", "bar"]
-      #
-      # See Nokogiri::XML::Node#content for more information.
       def inner_text
         collect(&:inner_text).join("")
       end
       alias_method :text, :inner_text
 
-      ###
-      # Get the inner html of all contained Node objects
       def inner_html(*args)
         collect { |j| j.inner_html(*args) }.join("")
       end
 
-      # :call-seq:
-      #   wrap(markup) -> self
-      #   wrap(node) -> self
-      #
-      # Wrap each member of this NodeSet with the node parsed from +markup+ or a dup of the +node+.
-      #
-      # [Parameters]
-      # - *markup* (String)
-      #   Markup that is parsed, once per member of the NodeSet, and used as the wrapper. Each
-      #   node's parent, if it exists, is used as the context node for parsing; otherwise the
-      #   associated document is used. If the parsed fragment has multiple roots, the first root
-      #   node is used as the wrapper.
-      # - *node* (Nokogiri::XML::Node)
-      #   An element that is `#dup`ed and used as the wrapper.
-      #
-      # [Returns] +self+, to support chaining.
-      #
-      # ⚠️️️ Note that if a +String+ is passed, the markup will be parsed <b>once per node</b> in the
-      # NodeSet. You can avoid this overhead in cases where you know exactly the wrapper you wish to
-      # use by passing a +Node+ instead.
-      #
-      # Also see Node#wrap
-      #
-      # *Example* with a +String+ argument:
-      #
-      #   doc = Nokogiri::HTML5(<<~HTML)
-      #     <html><body>
-      #       <a>a</a>
-      #       <a>b</a>
-      #       <a>c</a>
-      #       <a>d</a>
-      #     </body></html>
-      #   HTML
-      #   doc.css("a").wrap("<div></div>")
-      #   doc.to_html
-      #   # => <html><head></head><body>
-      #   #      <div><a>a</a></div>
-      #   #      <div><a>b</a></div>
-      #   #      <div><a>c</a></div>
-      #   #      <div><a>d</a></div>
-      #   #    </body></html>
-      #
-      # *Example* with a +Node+ argument
-      #
-      # 💡 Note that this is faster than the equivalent call passing a +String+ because it avoids
-      # having to reparse the wrapper markup for each node.
-      #
-      #   doc = Nokogiri::HTML5(<<~HTML)
-      #     <html><body>
-      #       <a>a</a>
-      #       <a>b</a>
-      #       <a>c</a>
-      #       <a>d</a>
-      #     </body></html>
-      #   HTML
-      #   doc.css("a").wrap(doc.create_element("div"))
-      #   doc.to_html
-      #   # => <html><head></head><body>
-      #   #      <div><a>a</a></div>
-      #   #      <div><a>b</a></div>
-      #   #      <div><a>c</a></div>
-      #   #      <div><a>d</a></div>
-      #   #    </body></html>
-      #
       def wrap(node_or_tags)
-        map { |node| node.wrap(node_or_tags) }
+        each { |node| node.wrap(node_or_tags) }
         self
       end
 
-      ###
-      # Convert this NodeSet to a string.
       def to_s
-        map(&:to_s).join # not an Array # rubocop:disable Style/MapJoin
+        map(&:to_s).join
       end
 
-      ###
-      # Convert this NodeSet to HTML
       def to_html(*args)
-        if Nokogiri.jruby?
-          options = args.first.is_a?(Hash) ? args.shift : {}
-          options[:save_with] ||= Node::SaveOptions::DEFAULT_HTML
-          args.insert(0, options)
-        end
         if empty?
           encoding = (args.first.is_a?(Hash) ? args.first[:encoding] : nil)
-          encoding ||= document.encoding
+          encoding ||= @document&.encoding
           encoding.nil? ? "" : "".encode(encoding)
         else
           map { |x| x.to_html(*args) }.join
         end
       end
 
-      ###
-      # Convert this NodeSet to XHTML
       def to_xhtml(*args)
         map { |x| x.to_xhtml(*args) }.join
       end
 
-      ###
-      # Convert this NodeSet to XML
       def to_xml(*args)
         map { |x| x.to_xml(*args) }.join
       end
 
-      alias_method :size, :length
-      alias_method :to_ary, :to_a
-
-      ###
-      # Removes the last element from set and returns it, or +nil+ if
-      # the set is empty
-      def pop
-        return if length == 0
-
-        delete(last)
-      end
-
-      ###
-      # Returns the first element of the NodeSet and removes it.  Returns
-      # +nil+ if the set is empty.
-      def shift
-        return if length == 0
-
-        delete(first)
-      end
-
-      ###
-      # Equality -- Two NodeSets are equal if the contain the same number
-      # of elements and if each element is equal to the corresponding
-      # element in the other NodeSet
       def ==(other)
         return false unless other.is_a?(Nokogiri::XML::NodeSet)
         return false unless length == other.length
 
-        each_with_index do |node, i|
-          return false unless node == other[i]
+        i = 0
+        len = @nodes.length
+        while i < len
+          return false unless @nodes[i] == other[i]
+          i += 1
         end
         true
       end
 
-      ###
-      # Returns a new NodeSet containing all the children of all the nodes in
-      # the NodeSet
       def children
-        node_set = NodeSet.new(document)
-        each do |node|
-          node.children.each { |n| node_set.push(n) }
+        res = []
+        doc = @document
+        @nodes.each do |node|
+          c = node._first_child
+          while c
+            res << c
+            doc._pin_node_in_cache(c) if c._node_type == Node::TEXT_NODE && doc && c.blank?
+            c = c._next_sibling
+          end
         end
-        node_set
+        NodeSet._from_array(doc, res)
       end
 
-      ###
-      # Returns a new NodeSet containing all the nodes in the NodeSet
-      # in reverse order
       def reverse
-        node_set = NodeSet.new(document)
-        (length - 1).downto(0) do |x|
-          node_set.push(self[x])
-        end
-        node_set
+        NodeSet._from_array(@document, @nodes.reverse)
       end
 
-      ###
-      # Return a nicely formatted string representation
       def inspect
         "[#{map(&:inspect).join(", ")}]"
       end
 
-      alias_method :+, :|
-
-      #
-      #  :call-seq: deconstruct() → Array
-      #
-      #  Returns the members of this NodeSet as an array, to use in pattern matching.
-      #
-      #  Since v1.14.0
-      #
       def deconstruct
         to_a
       end
 
-      IMPLIED_XPATH_CONTEXTS = [".//", "self::"].freeze # :nodoc:
+      private
+
+      def _build_seen
+        s = {}.compare_by_identity
+        @nodes.each { |n| s[n] = true }
+        @seen = s
+      end
     end
   end
 end

@@ -1,59 +1,48 @@
-# coding: utf-8
 # frozen_string_literal: true
 
 require "pathname"
 
 module Nokogiri
   module XML
-    # Nokogiri::XML::Document is the main entry point for dealing with \XML documents. The Document
-    # is created by parsing \XML content from a String or an IO object. See
-    # Nokogiri::XML::Document.parse for more information on parsing.
-    #
-    # Document inherits a great deal of functionality from its superclass Nokogiri::XML::Node, so
-    # please read that class's documentation as well.
     class Document < Nokogiri::XML::Node
-      # See http://www.w3.org/TR/REC-xml-names/#ns-decl for more details. Note that we're not
-      # attempting to handle unicode characters partly because libxml2 doesn't handle unicode
-      # characters in NCNAMEs.
       NCNAME_START_CHAR = "A-Za-z_"
-      NCNAME_CHAR       = NCNAME_START_CHAR + "\\-\\.0-9"
+      NCNAME_CHAR       = (NCNAME_START_CHAR + "\\-\\.0-9").freeze
       NCNAME_RE         = /^xmlns(?::([#{NCNAME_START_CHAR}][#{NCNAME_CHAR}]*))?$/
 
+      IMPLIED_XPATH_CONTEXTS = ["//"].freeze # :nodoc:
+
       class << self
-        # call-seq:
-        #   parse(input) { |options| ... } => Nokogiri::XML::Document
-        #   parse(input, url:, encoding:, options:) => Nokogiri::XML::Document
-        #
-        # Parse \XML input from a String or IO object, and return a new XML::Document.
-        #
-        # 🛡️️ By default, Nokogiri treats documents as untrusted, and so does not attempt to load DTDs
-        # or access the network. See Nokogiri::XML::ParseOptions for a complete list of options; and
-        # that module's DEFAULT_XML constant for what's set (and not set) by default.
-        #
-        # [Required Parameters]
-        # - +input+ (String | IO) The content to be parsed.
-        #
-        # [Optional Keyword Arguments]
-        # - +url:+ (String) The base URI for this document.
-        #
-        # - +encoding:+ (String) The name of the encoding that should be used when processing the
-        #   document. When not provided, the encoding will be determined based on the document
-        #   content.
-        #
-        # - +options:+ (Nokogiri::XML::ParseOptions) Configuration object that determines some
-        #   behaviors during parsing. See ParseOptions for more information. The default value is
-        #   +ParseOptions::DEFAULT_XML+.
-        #
-        # [Yields]
-        #   If a block is given, a Nokogiri::XML::ParseOptions object is yielded to the block which
-        #   can be configured before parsing. See Nokogiri::XML::ParseOptions for more information.
-        #
-        # [Returns] Nokogiri::XML::Document
+        def new(*args, &block)
+          version = args.first ? args.first.to_s : "1.0"
+          doc = allocate
+          doc._init_document(version)
+          doc.send(:initialize, *args)
+          yield doc if block_given?
+          doc
+        end
+
         def parse(
           string_or_io,
           url_ = nil, encoding_ = nil, options_ = XML::ParseOptions::DEFAULT_XML,
           url: url_, encoding: encoding_, options: options_
         )
+          # Ultra-fast zero-overhead path for the 99% case: exact String input, exact Integer options, no block
+          if !block_given? && string_or_io.class.equal?(String) && options.class.equal?(Integer)
+            url ||= string_or_io.path if string_or_io.respond_to?(:path)
+            if string_or_io.empty?
+              if (options & XML::ParseOptions::RECOVER) == 0
+                raise Nokogiri::XML::SyntaxError, "Empty document"
+              else
+                doc = new
+                doc.encoding = encoding if encoding
+                return doc
+              end
+            end
+            doc = read_memory(string_or_io, url, encoding, options)
+            doc.do_xinclude(XML::ParseOptions.new(options), safe_copy: false) if (options & XML::ParseOptions::XINCLUDE) != 0
+            return doc
+          end
+
           options = Nokogiri::XML::ParseOptions.new(options) if Integer === options
           yield options if block_given?
 
@@ -63,29 +52,52 @@ module Nokogiri
             if options.strict?
               raise Nokogiri::XML::SyntaxError, "Empty document"
             else
-              return encoding ? new.tap { |i| i.encoding = encoding } : new
+              doc = new
+              doc.encoding = encoding if encoding
+              return doc
             end
           end
 
           doc = if string_or_io.respond_to?(:read)
-            # TODO: should we instead check for respond_to?(:to_path) ?
             if string_or_io.is_a?(Pathname)
-              # resolve the Pathname to the file and open it as an IO object, see #2110
               string_or_io = string_or_io.expand_path.open
               url ||= string_or_io.path
             end
 
             read_io(string_or_io, url, encoding, options.to_i)
           else
-            # read_memory pukes on empty docs
             read_memory(string_or_io, url, encoding, options.to_i)
           end
 
-          # do xinclude processing; the document is freshly parsed and unexposed to Ruby, so the
-          # defensive copy is unnecessary
           doc.do_xinclude(options, safe_copy: false) if options.xinclude?
-
           doc
+        end
+
+        def read_memory(string, url, encoding, options)
+          unless string.is_a?(String)
+            raise TypeError, "no implicit conversion of #{string.class} into String" unless string.respond_to?(:to_str)
+            string = string.to_str
+          end
+          Pure::XmlParser.parse(string, url, encoding, options, self)
+        end
+
+        def read_io(io, url, encoding, options)
+          raise TypeError, "io must respond to #read" unless io.respond_to?(:read)
+
+          chunks = []
+          arity = io.method(:read).arity
+          if arity == 0
+            data = io.read
+            chunks << data if data && !data.empty?
+          else
+            while true
+              chunk = io.read(4096)
+              break if chunk.nil? || chunk.empty?
+              chunks << chunk
+            end
+          end
+          content = chunks.empty? ? "" : chunks.join
+          Pure::XmlParser.parse(content, url, encoding, options, self)
         end
 
         private
@@ -97,179 +109,233 @@ module Nokogiri
         end
       end
 
-      ##
-      # :singleton-method: wrap
-      # :call-seq: wrap(java_document) → Nokogiri::XML::Document
-      #
-      # ⚠️️️ This method is only available when running JRuby.
-      #
-      # Create a Document using an existing Java DOM document object.
-      #
-      # The returned Document shares the same underlying data structure as the Java object, so
-      # changes in one are reflected in the other.
-      #
-      # [Parameters]
-      # - `java_document` (Java::OrgW3cDom::Document)
-      #   (The class `Java::OrgW3cDom::Document` is also accessible as `org.w3c.dom.Document`.)
-      #
-      # [Returns] Nokogiri::XML::Document
-      #
-      # See also \#to_java
-
-      # :method: to_java
-      # :call-seq: to_java() → Java::OrgW3cDom::Document
-      #
-      # ⚠️️️ This method is only available when running JRuby.
-      #
-      # Returns the underlying Java DOM document object for this document.
-      #
-      # The returned Java object shares the same underlying data structure as this document, so
-      # changes in one are reflected in the other.
-      #
-      # [Returns]
-      #   Java::OrgW3cDom::Document
-      #   (The class `Java::OrgW3cDom::Document` is also accessible as `org.w3c.dom.Document`.)
-      #
-      # See also Document.wrap
-
-      # The errors found while parsing a document.
-      #
-      # [Returns] Array<Nokogiri::XML::SyntaxError>
       attr_accessor :errors
-
-      # When `true`, reparented elements without a namespace will inherit their new parent's
-      # namespace (if one exists). Defaults to `false`.
-      #
-      # [Returns] Boolean
-      #
-      # *Example:* Default behavior of namespace inheritance
-      #
-      #   xml = <<~EOF
-      #           <root xmlns:foo="http://nokogiri.org/default_ns/test/foo">
-      #             <foo:parent>
-      #             </foo:parent>
-      #           </root>
-      #         EOF
-      #   doc = Nokogiri::XML(xml)
-      #   parent = doc.at_xpath("//foo:parent", "foo" => "http://nokogiri.org/default_ns/test/foo")
-      #   parent.add_child("<child></child>")
-      #   doc.to_xml
-      #   # => <?xml version="1.0"?>
-      #   #    <root xmlns:foo="http://nokogiri.org/default_ns/test/foo">
-      #   #      <foo:parent>
-      #   #        <child/>
-      #   #      </foo:parent>
-      #   #    </root>
-      #
-      # *Example:* Setting namespace inheritance to `true`
-      #
-      #   xml = <<~EOF
-      #           <root xmlns:foo="http://nokogiri.org/default_ns/test/foo">
-      #             <foo:parent>
-      #             </foo:parent>
-      #           </root>
-      #         EOF
-      #   doc = Nokogiri::XML(xml)
-      #   doc.namespace_inheritance = true
-      #   parent = doc.at_xpath("//foo:parent", "foo" => "http://nokogiri.org/default_ns/test/foo")
-      #   parent.add_child("<child></child>")
-      #   doc.to_xml
-      #   # => <?xml version="1.0"?>
-      #   #    <root xmlns:foo="http://nokogiri.org/default_ns/test/foo">
-      #   #      <foo:parent>
-      #   #        <foo:child/>
-      #   #      </foo:parent>
-      #   #    </root>
-      #
-      # Since v1.12.4
       attr_accessor :namespace_inheritance
+      attr_reader   :version
+      attr_reader   :url
 
-      def initialize(*args) # :nodoc: # rubocop:disable Lint/MissingSuper
-        @errors     = []
-        @decorators = nil
+      def _init_document(version = "1.0", node_type = DOCUMENT_NODE)
+        _init_node(self, node_type, "document", nil, 0)
+        @version               = version
+        @encoding              = nil
+        @url                   = nil
+        @errors                = []
+        @decorators            = nil
         @namespace_inheritance = false
+        @internal_subset       = nil
+        @external_subset       = nil
+        @xml_namespace         = nil
+        @entities              = nil
+        @node_cache            = []
+        @attr_raw_values       = nil
+        self
       end
 
-      #
-      # :call-seq:
-      #   dup → Nokogiri::XML::Document
-      #   dup(level) → Nokogiri::XML::Document
-      #
-      # Duplicate this node.
-      #
-      # [Parameters]
-      # - +level+ (optional Integer). 0 is a shallow copy, 1 (the default) is a deep copy.
-      # [Returns] The new Nokogiri::XML::Document
-      #
+      def initialize(*_args)
+        # Shape already initialized by _init_document
+      end
+
+      def _version=(v); @version = v; end
+      def _url=(v); @url = v; end
+      def _encoding; @encoding; end
+      def _encoding=(v); @encoding = v; end
+      def _internal_subset=(v); @internal_subset = v; end
+      def _external_subset=(v); @external_subset = v; end
+      def _has_decorators?; !@decorators.nil?; end
+
+      def _pin_node_in_cache(node)
+        cache = @node_cache
+        cache << node unless cache.any? { |n| n.equal?(node) }
+      end
+
+      def _has_wrapped_blank_nodes?
+        @node_cache.any? { |n| n.is_a?(Node) && n.blank? }
+      end
+
+      def _set_attr_raw_value(elem, name, ns_href, raw)
+        map = (@attr_raw_values ||= {}.compare_by_identity)
+        list = (map[elem] ||= [])
+        list << name << ns_href << raw
+      end
+
+      def _get_attr_raw_value(elem, name, ns)
+        map = @attr_raw_values
+        return nil unless map
+        list = map[elem]
+        return nil unless list
+        href = ns ? ns.href : nil
+        i = 0
+        len = list.length
+        while i < len
+          return list[i + 2] if list[i] == name && list[i + 1] == href
+          i += 3
+        end
+        nil
+      end
+
+      def _clear_attr_raw_value(elem, name, ns)
+        map = @attr_raw_values
+        return unless map
+        list = map[elem]
+        return unless list
+        href = ns ? ns.href : nil
+        i = 0
+        len = list.length
+        while i < len
+          if list[i] == name && list[i + 1] == href
+            list.slice!(i, 3)
+            map.delete(elem) if list.empty?
+            return
+          end
+          i += 3
+        end
+      end
+
+      def _xml_namespace
+        @xml_namespace ||= Namespace.new(self, "xml", XML_NS_URI)
+      end
+
+      def _entities
+        @entities
+      end
+
+      def _set_entity(name, decl)
+        (@entities ||= {})[name] = decl
+      end
+
+      def _on_child_unlinked(child)
+        @internal_subset = nil if child.equal?(@internal_subset)
+        @external_subset = nil if child.equal?(@external_subset)
+      end
+
+      def encoding
+        @encoding
+      end
+
+      def encoding=(enc)
+        raise RuntimeError, "Uninitialized #{self.class} struct (null data pointer)" if @document.nil?
+        unless enc.nil? || enc.is_a?(String)
+          unless enc.respond_to?(:to_str)
+            raise TypeError, "no implicit conversion of #{enc.class} into String"
+          end
+          enc = enc.to_str
+        end
+        @encoding = enc
+      end
+
+      def name
+        "document"
+      end
+
+      def document
+        self
+      end
+
+      def root
+        c = @first_child
+        while c
+          return c if c._node_type == ELEMENT_NODE
+          c = c._next_sibling
+        end
+        nil
+      end
+
+      def root=(node)
+        old_root = root
+        if node.nil?
+          old_root&.unlink
+          return nil
+        end
+
+        unless node.is_a?(Node)
+          raise ArgumentError, "expected Nokogiri::XML::Node but received #{node.class}"
+        end
+        unless node._node_type == ELEMENT_NODE
+          raise TypeError, "root must be a Nokogiri::XML::Element"
+        end
+
+        return node if node.equal?(old_root)
+
+        node.unlink if node._parent
+        node._adopt_into_document(self) unless node._document.equal?(self)
+
+        if old_root
+          prv = old_root._prev_sibling
+          nxt = old_root._next_sibling
+          old_root._parent = nil
+          old_root._prev_sibling = nil
+          old_root._next_sibling = nil
+
+          node._parent = self
+          node._prev_sibling = prv
+          node._next_sibling = nxt
+          if prv
+            prv._next_sibling = node
+          else
+            @first_child = node
+          end
+          if nxt
+            nxt._prev_sibling = node
+          else
+            @last_child = node
+          end
+        else
+          _append_child_fast(node)
+        end
+        _reconcile_namespaces_on_attach(node)
+        node
+      end
+
+      def internal_subset
+        @internal_subset
+      end
+
+      def external_subset
+        @external_subset
+      end
+
+      def create_internal_subset(name, external_id, system_id)
+        if @internal_subset
+          raise RuntimeError, "Document already has an internal subset"
+        end
+        dtd = DTD._fast_new(self, name.to_s, external_id, system_id)
+        @internal_subset = dtd
+        # Insert DTD before root element if one exists, otherwise append
+        if (r = root)
+          r.__send__(:add_previous_sibling_node, dtd)
+        else
+          _append_child_fast(dtd)
+        end
+        dtd
+      end
+
+      def create_external_subset(name, external_id, system_id)
+        if @external_subset
+          raise RuntimeError, "Document already has an external subset"
+        end
+        dtd = DTD._fast_new(self, name.to_s, external_id, system_id)
+        @external_subset = dtd
+        dtd
+      end
+
+      def create_entity(name, type = EntityDecl::INTERNAL_GENERAL, external_id = nil, system_id = nil, content = nil)
+        decl = EntityDecl._fast_new(self, name.to_s, type, external_id, system_id, content)
+        _set_entity(name.to_s, decl)
+        if @internal_subset
+          @internal_subset._register_entity(decl)
+          @internal_subset._append_child_fast(decl)
+        end
+        decl
+      end
+
       def dup(level = 1)
-        copy = Object.instance_method(:dup).bind_call(self)
-        copy.initialize_copy_with_args(self, level)
+        Object.instance_method(:dup).bind_call(self).initialize_copy_with_args(self, level)
       end
 
-      #
-      # :call-seq:
-      #   clone → Nokogiri::XML::Document
-      #   clone(level) → Nokogiri::XML::Document
-      #
-      # Clone this node.
-      #
-      # [Parameters]
-      # - +level+ (optional Integer). 0 is a shallow copy, 1 (the default) is a deep copy.
-      # [Returns] The new Nokogiri::XML::Document
-      #
       def clone(level = 1)
-        copy = Object.instance_method(:clone).bind_call(self)
-        copy.initialize_copy_with_args(self, level)
+        Object.instance_method(:clone).bind_call(self).initialize_copy_with_args(self, level)
       end
 
-      # :call-seq:
-      #   create_element(name, *contents_or_attrs, &block) → Nokogiri::XML::Element
-      #
-      # Create a new Element with `name` belonging to this document, optionally setting contents or
-      # attributes.
-      #
-      # This method is _not_ the most user-friendly option if your intention is to add a node to the
-      # document tree. Prefer one of the Nokogiri::XML::Node methods like Node#add_child,
-      # Node#add_next_sibling, Node#replace, etc. which will both create an element (or subtree) and
-      # place it in the document tree.
-      #
-      # Arguments may be passed to initialize the element:
-      #
-      # - a Hash argument will be used to set attributes
-      # - a non-Hash object that responds to \#to_s will be used to set the new node's contents
-      #
-      # A block may be passed to mutate the node.
-      #
-      # [Parameters]
-      # - `name` (String)
-      # - `contents_or_attrs` (\#to_s, Hash)
-      # [Yields] `node` (Nokogiri::XML::Element)
-      # [Returns] Nokogiri::XML::Element
-      #
-      # *Example:* An empty element without attributes
-      #
-      #   doc.create_element("div")
-      #   # => <div></div>
-      #
-      # *Example:* An element with contents
-      #
-      #   doc.create_element("div", "contents")
-      #   # => <div>contents</div>
-      #
-      # *Example:* An element with attributes
-      #
-      #   doc.create_element("div", {"class" => "container"})
-      #   # => <div class='container'></div>
-      #
-      # *Example:* An element with contents and attributes
-      #
-      #   doc.create_element("div", "contents", {"class" => "container"})
-      #   # => <div class='container'>contents</div>
-      #
-      # *Example:* Passing a block to mutate the element
-      #
-      #   doc.create_element("div") { |node| node["class"] = "blue" if before_noon? }
-      #
       def create_element(name, *contents_or_attrs, &block)
         elm = Nokogiri::XML::Element.new(name, self, &block)
         contents_or_attrs.each do |arg|
@@ -281,128 +347,135 @@ module Nokogiri
                 ns_name = Regexp.last_match(1)
                 elm.add_namespace_definition(ns_name, v)
               else
-                elm[k.to_s] = v.to_s
+                elm[key] = v.to_s
               end
             end
           else
             elm.content = arg
           end
         end
-        if (ns = elm.namespace_definitions.find { |n| n.prefix.nil? || (n.prefix == "") })
+        if (colon = elm._name.byteindex(":"))
+          prefix = elm._name.byteslice(0, colon)
+          local = elm._name.byteslice(colon + 1, elm._name.bytesize - colon - 1)
+          ns = elm._lookup_namespace(prefix) || root&._lookup_namespace(prefix)
+          if ns
+            elm._name = local
+            elm._namespace = ns
+          end
+        elsif (ns = elm.namespace_definitions.find { |n| n.prefix.nil? || n.prefix == "" })
           elm.namespace = ns
         end
         elm
       end
 
-      # Create a Text Node with +string+
       def create_text_node(string, &block)
         Nokogiri::XML::Text.new(string.to_s, self, &block)
       end
 
-      # Create a CDATA Node containing +string+
       def create_cdata(string, &block)
         Nokogiri::XML::CDATA.new(self, string.to_s, &block)
       end
 
-      # Create a Comment Node containing +string+
       def create_comment(string, &block)
         Nokogiri::XML::Comment.new(self, string.to_s, &block)
       end
 
-      # The name of this document.  Always returns "document"
-      def name
-        "document"
+      def collect_namespaces
+        hash = {}
+        cur = @first_child
+        while cur
+          if cur._node_type == ELEMENT_NODE
+            if (defs = cur._ns_defs)
+              i = 0
+              len = defs.length
+              while i < len
+                ns = defs[i]
+                if ns.prefix != "xml"
+                  key = ns.prefix ? "xmlns:#{ns.prefix}" : "xmlns"
+                  hash[key] = ns.href
+                end
+                i += 1
+              end
+            end
+          end
+
+          if (child = cur._first_child)
+            cur = child
+          else
+            while true
+              break if cur.equal?(self)
+              if (sib = cur._next_sibling)
+                cur = sib
+                break
+              end
+              cur = cur._parent
+              return hash if cur.nil? || cur.equal?(self)
+            end
+          end
+        end
+        hash
       end
 
-      # A reference to +self+
-      def document
+      def remove_namespaces!
+        cur = @first_child
+        while cur
+          if cur._node_type == ELEMENT_NODE
+            cur._namespace = nil
+            cur._ns_defs = nil
+            if (attrs = cur._attrs)
+              i = 0
+              len = attrs.length
+              while i < len
+                attrs[i + 2] = nil
+                if (aobj = attrs[i + 3])
+                  aobj._namespace = nil
+                end
+                i += 4
+              end
+            end
+          end
+
+          if (child = cur._first_child)
+            cur = child
+          else
+            while true
+              break if cur.equal?(self)
+              if (sib = cur._next_sibling)
+                cur = sib
+                break
+              end
+              cur = cur._parent
+              return self if cur.nil? || cur.equal?(self)
+            end
+          end
+        end
         self
       end
 
-      # :call-seq:
-      #   collect_namespaces() → Hash<String(Namespace#prefix) ⇒ String(Namespace#href)>
-      #
-      # Recursively get all namespaces from this node and its subtree and return them as a
-      # hash.
-      #
-      # ⚠️️️ This method will not handle duplicate namespace prefixes, since the return value is a hash.
-      #
-      # Note that this method does an xpath lookup for nodes with namespaces, and as a result the
-      # order (and which duplicate prefix "wins") may be dependent on the implementation of the
-      # underlying XML library.
-      #
-      # *Example:* Basic usage
-      #
-      # Given this document:
-      #
-      #   <root xmlns="default" xmlns:foo="bar">
-      #     <bar xmlns:hello="world" />
-      #   </root>
-      #
-      # This method will return:
-      #
-      #   {"xmlns:foo"=>"bar", "xmlns"=>"default", "xmlns:hello"=>"world"}
-      #
-      # *Example:* Duplicate prefixes
-      #
-      # Given this document:
-      #
-      #   <root xmlns:foo="bar">
-      #     <bar xmlns:foo="baz" />
-      #   </root>
-      #
-      # The hash returned will be something like:
-      #
-      #   {"xmlns:foo" => "baz"}
-      #
-      def collect_namespaces
-        xpath("//namespace::*").each_with_object({}) do |ns, hash|
-          hash[["xmlns", ns.prefix].compact.join(":")] = ns.href if ns.prefix != "xml"
-        end
-      end
-
-      # Get the list of decorators given +key+
       def decorators(key)
         @decorators ||= {}
         @decorators[key] ||= []
       end
 
-      ##
-      # Validate this Document against its DTD.  Returns a list of errors on
-      # the document or +nil+ when there is no DTD.
       def validate
-        return unless internal_subset
+        return nil unless @internal_subset
 
-        internal_subset.validate(self)
+        @internal_subset.validate(self)
       end
 
-      ##
-      # Explore a document with shortcut methods. See Nokogiri::Slop for details.
-      #
-      # Note that any nodes that have been instantiated before #slop!
-      # is called will not be decorated with sloppy behavior. So, if you're in
-      # irb, the preferred idiom is:
-      #
-      #   irb> doc = Nokogiri::Slop my_markup
-      #
-      # and not
-      #
-      #   irb> doc = Nokogiri::HTML my_markup
-      #   ... followed by irb's implicit inspect (and therefore instantiation of every node) ...
-      #   irb> doc.slop!
-      #   ... which does absolutely nothing.
-      #
       def slop!
         unless decorators(XML::Node).include?(Nokogiri::Decorators::Slop)
           decorators(XML::Node) << Nokogiri::Decorators::Slop
           decorate!
         end
-
         self
       end
 
-      ##
-      # Apply any decorators to +node+
+      def decorate!
+        traverse { |n| decorate(n) }
+        self
+      end
+
       def decorate(node)
         return unless @decorators
 
@@ -415,25 +488,29 @@ module Nokogiri
 
       alias_method :to_xml, :serialize
 
-      # Get the hash of namespaces on the root Nokogiri::XML::Node
-      def namespaces
-        root ? root.namespaces : {}
+      def canonicalize(mode = XML::XML_C14N_1_0, inclusive_namespaces = nil, with_comments = false, &block)
+        Pure::C14N.canonicalize(self, mode, inclusive_namespaces, with_comments, &block)
       end
 
-      ##
-      # Create a Nokogiri::XML::DocumentFragment from +tags+
-      # Returns an empty fragment if +tags+ is nil.
+      def namespaces
+        r = root
+        r ? r.namespaces : {}
+      end
+
+      def xpath_doctype
+        Nokogiri::CSS::XPathVisitor::DoctypeConfig::XML
+      end
+
       def fragment(tags = nil)
         DocumentFragment.new(self, tags, root)
       end
 
-      undef_method :swap, :parent, :namespace, :default_namespace=
-      undef_method :add_namespace_definition, :attributes
-      undef_method :namespace_definitions, :line, :add_namespace
-      undef_method :line= if method_defined?(:line=)
-
       def add_child(node_or_tags)
-        raise "A document may not have multiple root nodes." if root && root.name != "nokogiri_text_wrapper" && !(node_or_tags.comment? || node_or_tags.processing_instruction?)
+        r = root
+        if r && r.name != "nokogiri_text_wrapper" &&
+            !(node_or_tags.respond_to?(:comment?) && (node_or_tags.comment? || node_or_tags.processing_instruction?))
+          raise "A document may not have multiple root nodes."
+        end
 
         node_or_tags = coerce(node_or_tags)
         if node_or_tags.is_a?(XML::NodeSet)
@@ -446,61 +523,52 @@ module Nokogiri
       end
       alias_method :<<, :add_child
 
-      # :call-seq:
-      #   xpath_doctype() → Nokogiri::CSS::XPathVisitor::DoctypeConfig
-      #
-      # [Returns] The document type which determines CSS-to-XPath translation.
-      #
-      # See XPathVisitor for more information.
-      def xpath_doctype
-        Nokogiri::CSS::XPathVisitor::DoctypeConfig::XML
-      end
-
-      #
-      #  :call-seq: deconstruct_keys(array_of_names) → Hash
-      #
-      #  Returns a hash describing the Document, to use in pattern matching.
-      #
-      #  Valid keys and their values:
-      #  - +root+ → (Node, nil) The root node of the Document, or +nil+ if the document is empty.
-      #
-      #  In the future, other keys may allow accessing things like doctype and processing
-      #  instructions. If you have a use case and would like this functionality, please let us know
-      #  by opening an issue or a discussion on the github project.
-      #
-      #  *Example*
-      #
-      #    doc = Nokogiri::XML.parse(<<~XML)
-      #      <?xml version="1.0"?>
-      #      <root>
-      #        <child>
-      #      </root>
-      #    XML
-      #
-      #    doc.deconstruct_keys([:root])
-      #    # => {:root=>
-      #    #      #(Element:0x35c {
-      #    #        name = "root",
-      #    #        children = [
-      #    #          #(Text "\n" + "  "),
-      #    #          #(Element:0x370 { name = "child", children = [ #(Text "\n")] }),
-      #    #          #(Text "\n")]
-      #    #        })}
-      #
-      #  *Example* of an empty document
-      #
-      #    doc = Nokogiri::XML::Document.new
-      #
-      #    doc.deconstruct_keys([:root])
-      #    # => {:root=>nil}
-      #
-      #  Since v1.14.0
-      #
-      def deconstruct_keys(keys)
+      def deconstruct_keys(_keys)
         { root: root }
       end
 
-      IMPLIED_XPATH_CONTEXTS = ["//"].freeze # :nodoc:
+      undef_method :swap, :parent, :namespace, :default_namespace=
+      undef_method :add_namespace_definition, :attributes
+      undef_method :namespace_definitions, :line, :add_namespace
+      undef_method :line= if method_defined?(:line=)
+
+      protected
+
+      def initialize_copy_with_args(orig, level)
+        unless orig.is_a?(Document)
+          raise TypeError, "expected Nokogiri::XML::Document, got #{orig.class}"
+        end
+
+        _init_document(orig.version ? orig.version.dup : "1.0", orig._node_type)
+        @encoding = orig.encoding ? orig.encoding.dup : nil
+        @url = orig.url ? orig.url.dup : nil
+        @errors = orig.errors.dup
+        @namespace_inheritance = orig.namespace_inheritance
+        if (orig_decs = orig.instance_variable_get(:@decorators))
+          orig_decs.each do |k, list|
+            decorators(k).concat(list)
+          end
+        end
+
+        if level != 0
+          ns_map = {}
+          c = orig._first_child
+          while c
+            child_copy = if c._node_type == DTD_NODE
+              c._copy_node(level, self, :dup, ns_map)
+            else
+              Object.instance_method(:dup).bind_call(c).initialize_copy_with_args(c, level, self, ns_map)
+            end
+            _append_child_fast(child_copy)
+            @internal_subset = child_copy if c.equal?(orig.internal_subset)
+            c = c._next_sibling
+          end
+          if orig.external_subset
+            @external_subset = orig.external_subset._copy_node(level, self, :dup, ns_map)
+          end
+        end
+        self
+      end
 
       private
 
