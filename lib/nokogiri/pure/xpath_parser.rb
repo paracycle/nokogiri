@@ -169,6 +169,7 @@ module Nokogiri
         def initialize(axis, test_type, prefix, local, preds)
           @axis          = axis
           @test_type     = test_type
+          # Fstrings make identity checks on parsed namespace and local names cheap.
           @prefix        = prefix ? -prefix : nil
           @local         = local ? -local : nil
           @local_len     = @local ? @local.bytesize : 0
@@ -350,21 +351,18 @@ module Nokogiri
         # Conservative static check: can this predicate depend on position()/last() or return a Number?
         def expr_may_be_positional?(expr)
           op = expr.op
-          case op
-          when OP_NUMBER, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_NEG, OP_VAR
+          if op == OP_NUMBER || op == OP_ADD || op == OP_SUB || op == OP_MUL ||
+              op == OP_DIV || op == OP_MOD || op == OP_NEG || op == OP_VAR
             true
-          when OP_LITERAL
-            false
-          when OP_PATH
-            false # A path always evaluates to a NodeSet (boolean truthiness, never a Number)
-          when OP_FILTER_PATH
-            # If steps present, it's a NodeSet; otherwise base could be a number
+          elsif op == OP_LITERAL || op == OP_PATH || op == OP_UNION
+            false # Paths/unions are NodeSets; their truthiness is never a Number.
+          elsif op == OP_FILTER_PATH
+            # If steps present, it's a NodeSet; otherwise base could be a number.
             expr.c ? false : expr_may_be_positional?(expr.a)
-          when OP_UNION
-            false
-          when OP_OR, OP_AND, OP_EQ, OP_NEQ, OP_LT, OP_LE, OP_GT, OP_GE
+          elsif op == OP_OR || op == OP_AND || op == OP_EQ || op == OP_NEQ ||
+              op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE
             expr_uses_pos_or_last?(expr.a) || expr_uses_pos_or_last?(expr.b)
-          when OP_FUNC
+          elsif op == OP_FUNC
             fid = expr.a
             if fid == FN_POSITION || fid == FN_LAST || fid == FN_CUSTOM ||
                 fid == FN_NUMBER || fid == FN_COUNT || fid == FN_SUM ||
@@ -386,8 +384,7 @@ module Nokogiri
 
         def expr_uses_last?(expr)
           op = expr.op
-          case op
-          when OP_FUNC
+          if op == OP_FUNC
             fid = expr.a
             return true if fid == FN_LAST || fid == FN_CUSTOM
             args = expr.b
@@ -398,12 +395,13 @@ module Nokogiri
               i += 1
             end
             false
-          when OP_OR, OP_AND, OP_EQ, OP_NEQ, OP_LT, OP_LE, OP_GT, OP_GE,
-               OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_UNION
+          elsif op == OP_OR || op == OP_AND || op == OP_EQ || op == OP_NEQ ||
+              op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE ||
+              op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD || op == OP_UNION
             expr_uses_last?(expr.a) || expr_uses_last?(expr.b)
-          when OP_NEG
+          elsif op == OP_NEG
             expr_uses_last?(expr.a)
-          when OP_FILTER_PATH
+          elsif op == OP_FILTER_PATH
             expr_uses_last?(expr.a)
           else
             false
@@ -412,8 +410,7 @@ module Nokogiri
 
         def expr_uses_pos_or_last?(expr)
           op = expr.op
-          case op
-          when OP_FUNC
+          if op == OP_FUNC
             fid = expr.a
             return true if fid == FN_POSITION || fid == FN_LAST || fid == FN_CUSTOM
             args = expr.b
@@ -424,14 +421,14 @@ module Nokogiri
               i += 1
             end
             false
-          when OP_OR, OP_AND, OP_EQ, OP_NEQ, OP_LT, OP_LE, OP_GT, OP_GE,
-               OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_UNION
+          elsif op == OP_OR || op == OP_AND || op == OP_EQ || op == OP_NEQ ||
+              op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE ||
+              op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD || op == OP_UNION
             expr_uses_pos_or_last?(expr.a) || expr_uses_pos_or_last?(expr.b)
-          when OP_NEG
+          elsif op == OP_NEG
             expr_uses_pos_or_last?(expr.a)
-          when OP_FILTER_PATH
-            return true if expr_uses_pos_or_last?(expr.a)
-            false
+          elsif op == OP_FILTER_PATH
+            expr_uses_pos_or_last?(expr.a)
           else
             false
           end

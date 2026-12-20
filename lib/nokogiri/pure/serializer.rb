@@ -161,8 +161,8 @@ module Nokogiri
         # Pre-built frozen indentation strings matching XmlParser::INDENT_STRINGS ("\n", "\n ", ..., "\n" + " "*16)
         INDENTS = Array.new(17) { |n| -("\n" + " " * n) }.freeze
 
-        # Cached default 2-space indent prefixes for programmatic DOM formatting (0 String allocs!)
-        DEFAULT_INDENT_LINES = Array.new(33) { |d| -("\n" + "  " * d) }.freeze
+        # Cached default 2-space indent prefixes matching libxml2's exact 60-byte indent cap (depth 0..30)!
+        DEFAULT_INDENT_LINES = Array.new(31) { |d| -("\n" + "  " * d) }.freeze
 
         # Per-Thread/Ractor direct-mapped tag-name and attribute-name caches (never value-keyed).
         # Fetched ONCE per Writer#initialize (~8 ns/doc, 0 overhead in hot loops, 100% Thread- & Ractor-safe).
@@ -173,76 +173,86 @@ module Nokogiri
         #  54..71  = "<tag/>" / INDENTS[0..16] + "<tag/>"
         class Cache
           attr_reader :tag_cache, :tag_keys, :tag_entries,
+                      :ns_tag_cache, :ns_tag_keys, :ns_tag_prefs, :ns_tag_entries,
                       :attr_cache, :attr_keys, :attr_first, :attr_next,
                       :attr_ns_cache, :attr_ns_keys, :attr_ns_prefs, :attr_ns_first, :attr_ns_next,
                       :ea0_cache, :ea0_open, :ea0_key, :ea0_str
 
           def initialize
-            @tag_cache     = {}
-            @tag_keys      = Array.new(256)
-            @tag_entries   = Array.new(256)
+            @tag_cache      = {}
+            @tag_keys       = Array.new(256)
+            @tag_entries    = Array.new(256)
 
-            @attr_cache    = {}
-            @attr_keys     = Array.new(256)
-            @attr_first    = Array.new(256)
-            @attr_next     = Array.new(256)
+            @ns_tag_cache   = {}
+            @ns_tag_keys    = Array.new(128)
+            @ns_tag_prefs   = Array.new(128)
+            @ns_tag_entries = Array.new(128)
 
-            @attr_ns_cache = {}
-            @attr_ns_keys  = Array.new(64)
-            @attr_ns_prefs = Array.new(64)
-            @attr_ns_first = Array.new(64)
-            @attr_ns_next  = Array.new(64)
+            @attr_cache     = {}
+            @attr_keys      = Array.new(256)
+            @attr_first     = Array.new(256)
+            @attr_next      = Array.new(256)
 
-            @ea0_cache     = {}
-            @ea0_open      = Array.new(256)
-            @ea0_key       = Array.new(256)
-            @ea0_str       = Array.new(256)
+            @attr_ns_cache  = {}
+            @attr_ns_keys   = Array.new(64)
+            @attr_ns_prefs  = Array.new(64)
+            @attr_ns_first  = Array.new(64)
+            @attr_ns_next   = Array.new(64)
+
+            @ea0_cache      = {}
+            @ea0_open       = Array.new(256)
+            @ea0_key        = Array.new(256)
+            @ea0_str        = Array.new(256)
           end
         end
 
         attr_reader :buf
 
         def initialize(indentation, save_options, cap, doc = nil)
-          @buf           = String.new("", capacity: cap)
-          @esc           = String.new("", capacity: 256)
-          @indentation   = indentation
-          @indent_active = ((save_options & SO::FORMAT) != 0 && !indentation.empty?) ? 1 : 0
-          @default_ind   = (@indent_active != 0 && indentation == "  ") ? 1 : 0
-          @no_decl       = (save_options & SO::NO_DECLARATION) != 0 ? 1 : 0
-          @no_empty_tags = (save_options & SO::NO_EMPTY_TAGS) != 0 ? 1 : 0
-          @fmt_depth     = 0
-          @doc           = doc
-          @has_raw_attrs = (doc && doc._has_attr_raw_values?) ? 1 : 0
-          @check_cr      = 0
+          # Use ASCII-8BIT (BINARY) buffer during serialization so append_as_bytes & byteindex("\r")
+          # never trigger O(N) UTF-8 coderange re-scans; force_encoding(UTF_8) once at the end (O(1))!
+          @buf            = Pure::BinaryBuffer.new(cap)
+          @esc            = String.new("", capacity: 256)
+          @indentation      = indentation
+          @indent_active    = ((save_options & SO::FORMAT) != 0 && !indentation.empty?) ? 1 : 0
+          @default_ind      = (@indent_active != 0 && indentation == "  ") ? 1 : 0
+          @max_indent_depth = (@indent_active != 0 && indentation.bytesize > 0) ? (60 / indentation.bytesize) : 0
+          @custom_indents   = nil
+          @no_decl        = (save_options & SO::NO_DECLARATION) != 0 ? 1 : 0
+          @no_empty_tags  = (save_options & SO::NO_EMPTY_TAGS) != 0 ? 1 : 0
+          @fmt_depth      = 0
+          @doc            = doc
+          @has_raw_attrs  = (doc && doc._has_attr_raw_values?) ? 1 : 0
+          @has_ctrl_attr  = (doc.nil? || doc._has_ctrl_attr?) ? 1 : 0
+          @check_cr       = 0
 
-          c              = Thread.current[:nokogiri_serializer_cache] || (Thread.current[:nokogiri_serializer_cache] = Cache.new)
-          @cache         = c
-          @tag_keys      = c.tag_keys
-          @tag_entries   = c.tag_entries
-          @attr_keys     = c.attr_keys
-          @attr_first    = c.attr_first
-          @attr_next     = c.attr_next
-          @attr_ns_keys  = c.attr_ns_keys
-          @attr_ns_prefs = c.attr_ns_prefs
-          @attr_ns_first = c.attr_ns_first
-          @attr_ns_next  = c.attr_ns_next
-          @ea0_open      = c.ea0_open
-          @ea0_key       = c.ea0_key
-          @ea0_str       = c.ea0_str
+          c               = Thread.current[:nokogiri_serializer_cache] || (Thread.current[:nokogiri_serializer_cache] = Cache.new)
+          @cache          = c
+          @tag_keys       = c.tag_keys
+          @tag_entries    = c.tag_entries
+          @ns_tag_keys    = c.ns_tag_keys
+          @ns_tag_prefs   = c.ns_tag_prefs
+          @ns_tag_entries = c.ns_tag_entries
+          @attr_keys      = c.attr_keys
+          @attr_first     = c.attr_first
+          @attr_next      = c.attr_next
+          @attr_ns_keys   = c.attr_ns_keys
+          @attr_ns_prefs  = c.attr_ns_prefs
+          @attr_ns_first  = c.attr_ns_first
+          @attr_ns_next   = c.attr_ns_next
+          @ea0_open       = c.ea0_open
+          @ea0_key        = c.ea0_key
+          @ea0_str        = c.ea0_str
         end
 
         def serialize_document(doc, encoding)
           buf = @buf
           if @no_decl == 0
-            buf << '<?xml version="'
-            buf << (doc.version || "1.0")
-            buf << '"'
             if encoding && !encoding.empty?
-              buf << ' encoding="'
-              buf << encoding
-              buf << '"'
+              buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" encoding="', encoding, "\"?>\n")
+            else
+              buf.append_as_bytes('<?xml version="', doc.version || "1.0", "\"?>\n")
             end
-            buf << "?>\n"
           end
 
           c = doc._first_child
@@ -256,13 +266,13 @@ module Nokogiri
             c = c._next_sibling
           end
           buf.gsub!("\r", "&#13;") if @check_cr == 0 && buf.byteindex("\r")
-          buf
+          Pure::BinaryBuffer.to_utf8_string(buf)
         end
 
         def finalize_node_buf
           buf = @buf
           buf.gsub!("\r", "&#13;") if @check_cr == 0 && buf.byteindex("\r")
-          buf
+          Pure::BinaryBuffer.to_utf8_string(buf)
         end
 
         def serialize_node(node, depth)
@@ -286,58 +296,50 @@ module Nokogiri
             if s && !s.empty?
               if TEXTNOENC_NAME.equal?(node._name)
                 enable_per_node_cr_check if s.byteindex("\r")
-                @buf << s
+                @buf.append_as_bytes(s)
               else
                 append_text(@buf, s)
               end
             end
           elsif t == XML::Node::CDATA_SECTION_NODE
-            @buf << "<![CDATA["
             s = node._content
             if s
               enable_per_node_cr_check if s.byteindex("\r")
-              @buf << s
+              @buf.append_as_bytes("<![CDATA[", s, "]]>")
+            else
+              @buf << "<![CDATA[]]>"
             end
-            @buf << "]]>"
           elsif t == XML::Node::COMMENT_NODE
-            @buf << "<!--"
             s = node._content
             if s
               enable_per_node_cr_check if s.byteindex("\r")
-              @buf << s
+              @buf.append_as_bytes("<!--", s, "-->")
+            else
+              @buf << "<!---->"
             end
-            @buf << "-->"
           elsif t == XML::Node::PI_NODE
-            @buf << "<?"
-            @buf << node._name
             s = node._content
             if s && !s.empty?
               enable_per_node_cr_check if s.byteindex("\r")
-              @buf << " "
-              @buf << s
+              @buf.append_as_bytes("<?", node._name, " ", s, "?>")
+            else
+              @buf.append_as_bytes("<?", node._name, "?>")
             end
-            @buf << "?>"
           elsif t == XML::Node::ENTITY_REF_NODE
-            @buf << "&"
-            @buf << node._name
-            @buf << ";"
+            @buf.append_as_bytes("&", node._name, ";")
           elsif t == XML::Node::DTD_NODE
             serialize_dtd(node)
           elsif t == XML::Node::ENTITY_DECL || t == XML::Node::ELEMENT_DECL || t == XML::Node::ATTRIBUTE_DECL
-            @buf << node.to_s
-            @buf << "\n"
+            @buf.append_as_bytes(node.to_s, "\n")
           elsif t == XML::Node::ATTRIBUTE_NODE
-            @buf << " "
             ns = node._namespace
-            if ns && ns.prefix
-              @buf << ns.prefix
-              @buf << ":"
-            end
-            @buf << node._name
-            @buf << '="'
             s = node._content
-            append_attr(@buf, s) if s && !s.empty?
-            @buf << '"'
+            es = (s && !s.empty?) ? escape_attr_val(s) : ""
+            if ns && ns.prefix
+              @buf.append_as_bytes(" ", ns.prefix, ":", node._name, '="', es, '"')
+            else
+              @buf.append_as_bytes(" ", node._name, '="', es, '"')
+            end
           elsif t == XML::Node::DOCUMENT_FRAG_NODE
             c = node._first_child
             while c
@@ -384,14 +386,94 @@ module Nokogiri
           entry
         end
 
+        def lookup_ns_tag(slot, prefix, name)
+          ns_tag_cache = @cache.ns_tag_cache
+          sub = ns_tag_cache[prefix]
+          unless sub
+            return nil if ns_tag_cache.size >= 128
+            sub = {}
+            ns_tag_cache[-prefix] = sub
+          end
+          entry = sub[name]
+          unless entry
+            return nil if sub.size >= 512
+            qname   = "#{prefix}:#{name}"
+            open_s  = -"<#{qname}>"
+            attr_s  = -"<#{qname}"
+            close_s = -"</#{qname}>"
+            empty_s = -"<#{qname}/>"
+            entry = Array.new(72)
+            entry[0]  = open_s
+            entry[18] = attr_s
+            entry[36] = close_s
+            entry[54] = empty_s
+            indents = INDENTS
+            k = 0
+            while k < 17
+              ind = indents[k]
+              idx = k + 1
+              entry[idx]      = -"#{ind}#{open_s}"
+              entry[18 + idx] = -"#{ind}#{attr_s}"
+              entry[36 + idx] = -"#{ind}#{close_s}"
+              entry[54 + idx] = -"#{ind}#{empty_s}"
+              k += 1
+            end
+            entry.freeze
+            sub[-name] = entry
+          end
+          if name.frozen? && prefix.frozen?
+            @ns_tag_entries[slot] = entry
+            @ns_tag_prefs[slot]   = prefix
+            @ns_tag_keys[slot]    = name
+          end
+          entry
+        end
+
+        def lookup_attr_str(slot, name, is_first)
+          attr_cache = @cache.attr_cache
+          pair = attr_cache[name]
+          unless pair
+            return (is_first ? " #{name}=\"" : "\" #{name}=\"") if attr_cache.size >= 4096
+            pair = [-" #{name}=\"", -"\" #{name}=\""].freeze
+            attr_cache[-name] = pair
+          end
+          if name.frozen?
+            @attr_first[slot] = pair[0]
+            @attr_next[slot]  = pair[1]
+            @attr_keys[slot]  = name
+          end
+          is_first ? pair[0] : pair[1]
+        end
+
+        def lookup_attr_ns_str(nslot, ap, an, is_first)
+          attr_ns_cache = @cache.attr_ns_cache
+          sub = attr_ns_cache[ap]
+          unless sub
+            return (is_first ? " #{ap}:#{an}=\"" : "\" #{ap}:#{an}=\"") if attr_ns_cache.size >= 128
+            sub = {}
+            attr_ns_cache[-ap] = sub
+          end
+          pair = sub[an]
+          unless pair
+            return (is_first ? " #{ap}:#{an}=\"" : "\" #{ap}:#{an}=\"") if sub.size >= 512
+            pair = [-" #{ap}:#{an}=\"", -"\" #{ap}:#{an}=\""].freeze
+            sub[-an] = pair
+          end
+          if an.frozen? && ap.frozen?
+            @attr_ns_first[nslot] = pair[0]
+            @attr_ns_next[nslot]  = pair[1]
+            @attr_ns_prefs[nslot] = ap
+            @attr_ns_keys[nslot]  = an
+          end
+          is_first ? pair[0] : pair[1]
+        end
+
         def lookup_attr_into(slot, name, is_first, buf)
           attr_cache = @cache.attr_cache
           pair = attr_cache[name]
           unless pair
             if attr_cache.size >= 4096
-              buf << (is_first ? " " : '" ')
-              buf << name
-              buf << '="'
+              buf.append_as_bytes(is_first ? " " : '" ', name, '="')
               return
             end
             pair = [-" #{name}=\"", -"\" #{name}=\""].freeze
@@ -402,7 +484,7 @@ module Nokogiri
             @attr_next[slot]  = pair[1]
             @attr_keys[slot]  = name
           end
-          buf << (is_first ? pair[0] : pair[1])
+          buf.append_as_bytes(is_first ? pair[0] : pair[1])
         end
 
         def lookup_attr_ns_into(nslot, ap, an, is_first, buf)
@@ -410,11 +492,7 @@ module Nokogiri
           sub = attr_ns_cache[ap]
           unless sub
             if attr_ns_cache.size >= 128
-              buf << (is_first ? " " : '" ')
-              buf << ap
-              buf << ":"
-              buf << an
-              buf << '="'
+              buf.append_as_bytes(is_first ? " " : '" ', ap, ":", an, '="')
               return
             end
             sub = {}
@@ -423,11 +501,7 @@ module Nokogiri
           pair = sub[an]
           unless pair
             if sub.size >= 512
-              buf << (is_first ? " " : '" ')
-              buf << ap
-              buf << ":"
-              buf << an
-              buf << '="'
+              buf.append_as_bytes(is_first ? " " : '" ', ap, ":", an, '="')
               return
             end
             pair = [-" #{ap}:#{an}=\"", -"\" #{ap}:#{an}=\""].freeze
@@ -439,17 +513,17 @@ module Nokogiri
             @attr_ns_prefs[nslot] = ap
             @attr_ns_keys[nslot]  = an
           end
-          buf << (is_first ? pair[0] : pair[1])
+          buf.append_as_bytes(is_first ? pair[0] : pair[1])
         end
 
         # Hot element serializer (3 args, minimal branches so ZJIT NEVER hits no_side_exits!):
         # - lead_off: 0 = no leading indent, 1..17 = INDENTS[lead_off - 1] fused into open tag!
-        # - Saves `entry` in a local variable before recursion (100% collision-safe!).
-        # - Single Array#[] per open/close tag via flat 72-element entry.
+        # - Handles both unprefixed AND prefixed elements (when no ns_defs / raw attrs) via flat 72-slot tag cache!
+        # - Batches 3..9 adjacent strings into single buf.append_as_bytes calls to cut rb_str_buf_append C-call overhead.
         def serialize_element_fast(elem, buf, lead_off)
           ns   = elem._namespace
           defs = elem._ns_defs
-          if defs || (ns && ns.prefix) || @has_raw_attrs != 0
+          if defs || @has_raw_attrs != 0
             serialize_element_ns(elem, ns, defs, buf, lead_off)
             return
           end
@@ -461,14 +535,32 @@ module Nokogiri
             return
           end
 
-          slot = ((name.getbyte(0) * 33) ^ nlen) & 255
-          if @tag_keys[slot].equal?(name)
-            entry = @tag_entries[slot]
-          else
-            entry = lookup_tag(slot, name)
-            unless entry
-              serialize_element_ns(elem, nil, nil, buf, lead_off)
+          if ns && (prefix = ns.prefix)
+            plen = prefix.bytesize
+            if plen == 0
+              serialize_element_ns(elem, ns, defs, buf, lead_off)
               return
+            end
+            slot = ((prefix.getbyte(0) * 17) ^ (name.getbyte(0) * 33) ^ (name.getbyte(nlen - 1) * 7) ^ nlen) & 127
+            if @ns_tag_keys[slot].equal?(name) && @ns_tag_prefs[slot].equal?(prefix)
+              entry = @ns_tag_entries[slot]
+            else
+              entry = lookup_ns_tag(slot, prefix, name)
+              unless entry
+                serialize_element_ns(elem, ns, nil, buf, lead_off)
+                return
+              end
+            end
+          else
+            slot = ((name.getbyte(0) * 33) ^ (name.getbyte(nlen - 1) * 7) ^ nlen) & 255
+            if @tag_keys[slot].equal?(name)
+              entry = @tag_entries[slot]
+            else
+              entry = lookup_tag(slot, name)
+              unless entry
+                serialize_element_ns(elem, nil, nil, buf, lead_off)
+                return
+              end
             end
           end
 
@@ -480,45 +572,63 @@ module Nokogiri
             return
           end
 
-          if attrs
-            if attrs.length == 4 && attrs[2].nil?
-              an0 = attrs[0]
-              nlen0 = an0.bytesize
-              if nlen0 > 0
-                open_str = entry[18 + lead_off]
-                aslot = ((slot * 7) ^ (an0.getbyte(0) * 17) ^ nlen0) & 255
-                if @ea0_open[aslot].equal?(open_str) && @ea0_key[aslot].equal?(an0)
-                  buf << @ea0_str[aslot]
-                else
-                  lookup_elem_a0_into(aslot, open_str, an0, buf)
-                end
-                av0 = attrs[1]
-                append_attr(buf, av0) if av0
-                buf << '">'
-              else
-                serialize_attrs_multi(slot, entry[18 + lead_off], attrs, buf, 0)
-              end
-            else
-              serialize_attrs_multi(slot, entry[18 + lead_off], attrs, buf, 0)
-            end
-          else
+          unless attrs
             if TEXT_CLASS.equal?(first.class)
               unless first._next_sibling
                 s = first._content
-                buf << entry[lead_off]
-                append_text(buf, s) if s
-                buf << entry[36]
+                if s && s.bytesize > 0
+                  buf.append_as_bytes(entry[lead_off], escape_text_val(s), entry[36])
+                else
+                  buf.append_as_bytes(entry[lead_off], entry[36])
+                end
                 return
               end
-              buf << entry[lead_off]
+              buf.append_as_bytes(entry[lead_off])
               saved_indent = @indent_active
               @indent_active = 0 if saved_indent != 0
               trail_off = serialize_children_unformatted(first, buf)
               @indent_active = saved_indent
-              buf << entry[36 + trail_off]
+              buf.append_as_bytes(entry[36 + trail_off])
               return
             end
-            buf << entry[lead_off]
+            buf.append_as_bytes(entry[lead_off])
+            if @indent_active != 0 && can_indent_children?(first)
+              serialize_children_formatted(first, buf)
+              buf.append_as_bytes(entry[36])
+            else
+              saved_indent = @indent_active
+              @indent_active = 0 if saved_indent != 0
+              trail_off = serialize_children_unformatted(first, buf)
+              @indent_active = saved_indent
+              buf.append_as_bytes(entry[36 + trail_off])
+            end
+            return
+          end
+
+          if attrs.length == 4 && attrs[2].nil?
+            an0 = attrs[0]
+            nlen0 = an0.bytesize
+            if nlen0 > 0
+              open_str = entry[18 + lead_off]
+              aslot = ((slot * 7) ^ (an0.getbyte(0) * 17) ^ nlen0) & 255
+              oa0 = (@ea0_open[aslot].equal?(open_str) && @ea0_key[aslot].equal?(an0)) ? @ea0_str[aslot] : lookup_elem_a0_str(aslot, open_str, an0)
+              av0 = attrs[1]
+              eav0 = (av0 && av0.bytesize > 0) ? escape_attr_val(av0) : ""
+              if TEXT_CLASS.equal?(first.class) && first._next_sibling.nil?
+                s = first._content
+                if s && s.bytesize > 0
+                  buf.append_as_bytes(oa0, eav0, '">', escape_text_val(s), entry[36])
+                else
+                  buf.append_as_bytes(oa0, eav0, '">', entry[36])
+                end
+                return
+              end
+              buf.append_as_bytes(oa0, eav0, '">')
+            else
+              serialize_attrs_multi(slot, entry[18 + lead_off], attrs, buf, 0)
+            end
+          else
+            serialize_attrs_multi(slot, entry[18 + lead_off], attrs, buf, 0)
           end
 
           if TEXT_CLASS.equal?(first.class)
@@ -527,24 +637,27 @@ module Nokogiri
               @indent_active = 0 if saved_indent != 0
               trail_off = serialize_children_unformatted(first, buf)
               @indent_active = saved_indent
-              buf << entry[36 + trail_off]
+              buf.append_as_bytes(entry[36 + trail_off])
             else
               s = first._content
-              append_text(buf, s) if s
-              buf << entry[36]
+              if s && s.bytesize > 0
+                buf.append_as_bytes(escape_text_val(s), entry[36])
+              else
+                buf.append_as_bytes(entry[36])
+              end
             end
             return
           end
 
           if @indent_active != 0 && can_indent_children?(first)
             serialize_children_formatted(first, buf)
-            buf << entry[36]
+            buf.append_as_bytes(entry[36])
           else
             saved_indent = @indent_active
             @indent_active = 0 if saved_indent != 0
             trail_off = serialize_children_unformatted(first, buf)
             @indent_active = saved_indent
-            buf << entry[36 + trail_off]
+            buf.append_as_bytes(entry[36 + trail_off])
           end
         end
 
@@ -552,15 +665,14 @@ module Nokogiri
           if attrs
             if @no_empty_tags != 0
               serialize_attrs_multi(slot, entry[18 + lead_off], attrs, buf, 0)
-              buf << entry[36]
+              buf.append_as_bytes(entry[36])
             else
               serialize_attrs_multi(slot, entry[18 + lead_off], attrs, buf, 1)
             end
           elsif @no_empty_tags != 0
-            buf << entry[lead_off]
-            buf << entry[36]
+            buf.append_as_bytes(entry[lead_off], entry[36])
           else
-            buf << entry[54 + lead_off]
+            buf.append_as_bytes(entry[54 + lead_off])
           end
         end
 
@@ -574,14 +686,21 @@ module Nokogiri
           true
         end
 
+        def indent_line_for(depth)
+          d = depth > @max_indent_depth ? @max_indent_depth : depth
+          lines = (@custom_indents ||= [])
+          lines[d] || (lines[d] = -("\n" + (@indentation * d)))
+        end
+
         def serialize_children_formatted(first, buf)
           depth = @fmt_depth
           next_depth = depth + 1
           @fmt_depth = next_depth
           c = first
-          if @default_ind != 0 && next_depth < 33
+          if @default_ind != 0
             ind_lines = DEFAULT_INDENT_LINES
-            child_ind = ind_lines[next_depth]
+            child_ind = ind_lines[next_depth > 30 ? 30 : next_depth]
+            parent_ind = ind_lines[depth > 30 ? 30 : depth]
             while c
               buf << child_ind
               if ELEM_CLASS.equal?(c.class)
@@ -591,16 +710,12 @@ module Nokogiri
               end
               c = c._next_sibling
             end
-            buf << ind_lines[depth]
+            buf << parent_ind
           else
-            ind = @indentation
+            child_ind = indent_line_for(next_depth)
+            parent_ind = indent_line_for(depth)
             while c
-              buf << "\n"
-              k = 0
-              while k < next_depth
-                buf << ind
-                k += 1
-              end
+              buf.append_as_bytes(child_ind)
               if ELEM_CLASS.equal?(c.class)
                 serialize_element_fast(c, buf, 0)
               else
@@ -608,12 +723,7 @@ module Nokogiri
               end
               c = c._next_sibling
             end
-            buf << "\n"
-            k = 0
-            while k < depth
-              buf << ind
-              k += 1
-            end
+            buf.append_as_bytes(parent_ind)
           end
           @fmt_depth = depth
         end
@@ -665,19 +775,13 @@ module Nokogiri
           c._next_sibling
         end
 
-        def lookup_elem_a0_into(aslot, open_str, an, buf)
+        def lookup_elem_a0_str(aslot, open_str, an)
           if an.frozen?
             ea0_cache = @cache.ea0_cache
             sub = ea0_cache[open_str]
             fused = sub ? sub[an] : nil
             unless fused
-              if ea0_cache.size >= 1024 || (sub && sub.size >= 64)
-                buf << open_str
-                buf << " "
-                buf << an
-                buf << '="'
-                return
-              end
+              return "#{open_str} #{an}=\"" if ea0_cache.size >= 1024 || (sub && sub.size >= 64)
               fused = -"#{open_str} #{an}=\""
               sub ||= (ea0_cache[open_str] = {})
               sub[-an] = fused
@@ -685,16 +789,36 @@ module Nokogiri
             @ea0_str[aslot]  = fused
             @ea0_open[aslot] = open_str
             @ea0_key[aslot]  = an
-            buf << fused
+            fused
           else
-            buf << open_str
-            buf << " "
-            buf << an
-            buf << '="'
+            "#{open_str} #{an}=\""
           end
         end
 
-        # General-purpose multi-attr serializer: zero value-keyed caches, zero miss allocations!
+        def attr_next_str(an, ans)
+          if ans && (ap = ans.prefix)
+            nslot = ((ap.getbyte(0) * 17) ^ an.getbyte(0) ^ an.bytesize) & 63
+            if @attr_ns_keys[nslot].equal?(an) && @attr_ns_prefs[nslot].equal?(ap)
+              @attr_ns_next[nslot]
+            else
+              lookup_attr_ns_str(nslot, ap, an, false)
+            end
+          else
+            nlen = an.bytesize
+            if nlen > 0
+              slot = ((an.getbyte(0) * 33) ^ (an.getbyte(nlen - 1) * 7) ^ nlen) & 255
+              if @attr_keys[slot].equal?(an)
+                @attr_next[slot]
+              else
+                lookup_attr_str(slot, an, false)
+              end
+            else
+              '" ="'
+            end
+          end
+        end
+
+        # General-purpose multi-attr serializer with append_as_bytes batching: zero value-keyed caches!
         def serialize_attrs_multi(tslot, open_str, attrs, buf, is_empty)
           alen = attrs.length
           olen = open_str.bytesize
@@ -702,52 +826,90 @@ module Nokogiri
           av0  = attrs[1]
           ans0 = attrs[2]
 
-          if olen > 0 && ans0.nil?
-            nlen0 = an0.bytesize
-            if nlen0 > 0
-              aslot = ((tslot * 7) ^ (an0.getbyte(0) * 17) ^ nlen0) & 255
-              if @ea0_open[aslot].equal?(open_str) && @ea0_key[aslot].equal?(an0)
-                buf << @ea0_str[aslot]
+          if olen > 0
+            if ans0.nil?
+              nlen0 = an0.bytesize
+              if nlen0 > 0
+                aslot = ((tslot * 7) ^ (an0.getbyte(0) * 17) ^ nlen0) & 255
+                oa0 = (@ea0_open[aslot].equal?(open_str) && @ea0_key[aslot].equal?(an0)) ? @ea0_str[aslot] : lookup_elem_a0_str(aslot, open_str, an0)
               else
-                lookup_elem_a0_into(aslot, open_str, an0, buf)
+                oa0 = "#{open_str} =\""
               end
-            else
-              buf << open_str
-              buf << ' ="'
-            end
-            append_attr(buf, av0) if av0
-          else
-            buf << open_str if olen > 0
-            serialize_attr_first_cold(an0, av0, ans0, buf)
-          end
+              eav0 = (av0 && av0.bytesize > 0) ? escape_attr_val(av0) : ""
 
-          i = 4
-          while i < alen
-            an  = attrs[i]
-            av  = attrs[i + 1]
-            ans = attrs[i + 2]
-            if ans && (ap = ans.prefix)
-              nslot = ((ap.getbyte(0) * 17) ^ an.getbyte(0) ^ an.bytesize) & 63
-              if @attr_ns_keys[nslot].equal?(an) && @attr_ns_prefs[nslot].equal?(ap)
-                buf << @attr_ns_next[nslot]
-              else
-                lookup_attr_ns_into(nslot, ap, an, false, buf)
-              end
-            else
-              nlen = an.bytesize
-              if nlen > 0
-                slot = ((an.getbyte(0) * 33) ^ nlen) & 255
-                if @attr_keys[slot].equal?(an)
-                  buf << @attr_next[slot]
+              if alen >= 8
+                p1   = attr_next_str(attrs[4], attrs[6])
+                av1  = attrs[5]
+                eav1 = (av1 && av1.bytesize > 0) ? escape_attr_val(av1) : ""
+                if alen == 8
+                  buf.append_as_bytes(oa0, eav0, p1, eav1, is_empty != 0 ? '"/>' : '">')
+                  return
+                elsif alen == 16
+                  p2   = attr_next_str(attrs[8], attrs[10])
+                  av2  = attrs[9]
+                  eav2 = (av2 && av2.bytesize > 0) ? escape_attr_val(av2) : ""
+                  p3   = attr_next_str(attrs[12], attrs[14])
+                  av3  = attrs[13]
+                  eav3 = (av3 && av3.bytesize > 0) ? escape_attr_val(av3) : ""
+                  buf.append_as_bytes(oa0, eav0, p1, eav1, p2, eav2, p3, eav3, is_empty != 0 ? '"/>' : '">')
+                  return
                 else
-                  lookup_attr_into(slot, an, false, buf)
+                  buf.append_as_bytes(oa0, eav0, p1, eav1)
+                  i = 8
                 end
               else
-                buf << '" ="'
+                buf.append_as_bytes(oa0, eav0, is_empty != 0 ? '"/>' : '">')
+                return
+              end
+            else
+              ap0 = ans0.prefix
+              p0 = if ap0
+                nslot0 = ((ap0.getbyte(0) * 17) ^ an0.getbyte(0) ^ an0.bytesize) & 63
+                (@attr_ns_keys[nslot0].equal?(an0) && @attr_ns_prefs[nslot0].equal?(ap0)) ? @attr_ns_first[nslot0] : lookup_attr_ns_str(nslot0, ap0, an0, true)
+              else
+                nlen0 = an0.bytesize
+                if nlen0 > 0
+                  s0 = ((an0.getbyte(0) * 33) ^ nlen0) & 255
+                  @attr_keys[s0].equal?(an0) ? @attr_first[s0] : lookup_attr_str(s0, an0, true)
+                else
+                  ' ="'
+                end
+              end
+              eav0 = (av0 && av0.bytesize > 0) ? escape_attr_val(av0) : ""
+              if alen == 4
+                buf.append_as_bytes(open_str, p0, eav0, is_empty != 0 ? '"/>' : '">')
+                return
+              else
+                buf.append_as_bytes(open_str, p0, eav0)
+                i = 4
               end
             end
-            append_attr(buf, av) if av
-            i += 4
+          else
+            serialize_attr_first_cold(an0, av0, ans0, buf)
+            i = 4
+          end
+
+          while i < alen
+            p0   = attr_next_str(attrs[i], attrs[i + 2])
+            av   = attrs[i + 1]
+            eav  = (av && av.bytesize > 0) ? escape_attr_val(av) : ""
+            if i + 4 == alen
+              buf.append_as_bytes(p0, eav, is_empty != 0 ? '"/>' : '">')
+              return
+            elsif i + 8 <= alen
+              p1   = attr_next_str(attrs[i + 4], attrs[i + 6])
+              av1  = attrs[i + 5]
+              eav1 = (av1 && av1.bytesize > 0) ? escape_attr_val(av1) : ""
+              if i + 8 == alen
+                buf.append_as_bytes(p0, eav, p1, eav1, is_empty != 0 ? '"/>' : '">')
+                return
+              end
+              buf.append_as_bytes(p0, eav, p1, eav1)
+              i += 8
+            else
+              buf.append_as_bytes(p0, eav)
+              i += 4
+            end
           end
 
           buf << (is_empty != 0 ? '"/>' : '">')
@@ -757,7 +919,7 @@ module Nokogiri
           if ans && (ap = ans.prefix)
             nslot = ((ap.getbyte(0) * 17) ^ an.getbyte(0) ^ an.bytesize) & 63
             if @attr_ns_keys[nslot].equal?(an) && @attr_ns_prefs[nslot].equal?(ap)
-              buf << @attr_ns_first[nslot]
+              buf.append_as_bytes(@attr_ns_first[nslot])
             else
               lookup_attr_ns_into(nslot, ap, an, true, buf)
             end
@@ -766,7 +928,7 @@ module Nokogiri
             if nlen > 0
               slot = ((an.getbyte(0) * 33) ^ nlen) & 255
               if @attr_keys[slot].equal?(an)
-                buf << @attr_first[slot]
+                buf.append_as_bytes(@attr_first[slot])
               else
                 lookup_attr_into(slot, an, true, buf)
               end
@@ -781,12 +943,11 @@ module Nokogiri
           buf << INDENTS[lead_off - 1] if lead_off > 0
           prefix = ns ? ns.prefix : nil
           name   = elem._name
-          buf << "<"
           if prefix
-            buf << prefix
-            buf << ":"
+            buf.append_as_bytes("<", prefix, ":", name)
+          else
+            buf.append_as_bytes("<", name)
           end
-          buf << name
 
           serialize_ns_defs(elem, defs, buf) if defs
 
@@ -797,26 +958,22 @@ module Nokogiri
               serialize_attrs_with_raw(elem, attrs, buf, (!first && @no_empty_tags == 0) ? 1 : 0)
               return unless first || @no_empty_tags != 0
               unless first
-                buf << "</"
                 if prefix
-                  buf << prefix
-                  buf << ":"
+                  buf.append_as_bytes("</", prefix, ":", name, ">")
+                else
+                  buf.append_as_bytes("</", name, ">")
                 end
-                buf << name
-                buf << ">"
                 return
               end
             elsif first
               serialize_attrs_multi(0, "", attrs, buf, 0)
             elsif @no_empty_tags != 0
               serialize_attrs_multi(0, "", attrs, buf, 0)
-              buf << "</"
               if prefix
-                buf << prefix
-                buf << ":"
+                buf.append_as_bytes("</", prefix, ":", name, ">")
+              else
+                buf.append_as_bytes("</", name, ">")
               end
-              buf << name
-              buf << ">"
               return
             else
               serialize_attrs_multi(0, "", attrs, buf, 1)
@@ -825,13 +982,11 @@ module Nokogiri
           elsif first
             buf << ">"
           elsif @no_empty_tags != 0
-            buf << "></"
             if prefix
-              buf << prefix
-              buf << ":"
+              buf.append_as_bytes("></", prefix, ":", name, ">")
+            else
+              buf.append_as_bytes("></", name, ">")
             end
-            buf << name
-            buf << ">"
             return
           else
             buf << "/>"
@@ -848,13 +1003,11 @@ module Nokogiri
             buf << INDENTS[trail_off - 1] if trail_off > 0
           end
 
-          buf << "</"
           if prefix
-            buf << prefix
-            buf << ":"
+            buf.append_as_bytes("</", prefix, ":", name, ">")
+          else
+            buf.append_as_bytes("</", name, ">")
           end
-          buf << name
-          buf << ">"
         end
 
         def serialize_ns_defs(elem, defs, buf)
@@ -872,15 +1025,12 @@ module Nokogiri
                 next
               end
             end
+            edh = (dh && !dh.empty?) ? escape_attr_val(dh) : ""
             if dp
-              buf << " xmlns:"
-              buf << dp
-              buf << '="'
+              buf.append_as_bytes(" xmlns:", dp, '="', edh, '"')
             else
-              buf << ' xmlns="'
+              buf.append_as_bytes(' xmlns="', edh, '"')
             end
-            append_attr(buf, dh) if dh && !dh.empty?
-            buf << '"'
             i += 1
           end
         end
@@ -892,13 +1042,11 @@ module Nokogiri
             an  = attrs[i]
             av  = attrs[i + 1]
             ans = attrs[i + 2]
-            buf << " "
             if ans && (ap = ans.prefix)
-              buf << ap
-              buf << ":"
+              buf.append_as_bytes(" ", ap, ":", an, '="')
+            else
+              buf.append_as_bytes(" ", an, '="')
             end
-            buf << an
-            buf << '="'
             raw = @doc._get_attr_raw_value(elem, an, ans)
             if raw
               append_attr_raw(buf, raw)
@@ -922,7 +1070,7 @@ module Nokogiri
               while j < len
                 c = s.getbyte(j)
                 if c == 60 || c == 62 || c == 34 || c == 13 || c == 10 || c == 9
-                  buf << s.byteslice(seg, j - seg) if j > seg
+                  buf.append_as_bytes(s.byteslice(seg, j - seg)) if j > seg
                   if c == 60
                     buf << "&lt;"
                   elsif c == 62
@@ -940,12 +1088,12 @@ module Nokogiri
                 end
                 j += 1
               end
-              buf << s.byteslice(seg, len - seg) if seg < len
+              buf.append_as_bytes(s.byteslice(seg, len - seg)) if seg < len
               return
             end
             i += 1
           end
-          buf << s
+          buf.append_as_bytes(s)
         end
 
         def enable_per_node_cr_check
@@ -956,105 +1104,127 @@ module Nokogiri
         end
 
         if HAS_ERB_ESCAPE
-          def append_text(buf, s)
+          def escape_text_val(s)
             len = s.bytesize
-            return if len == 0
             if len > 16
-              if !s.byteindex("&") && !s.byteindex("<") && !s.byteindex(">")
-                if @check_cr != 0 && s.byteindex("\r")
-                  append_text_slow(buf, s, 0, len)
-                else
-                  buf << s
-                end
-              elsif !s.byteindex('"') && !s.byteindex("'") && (@check_cr == 0 || !s.byteindex("\r"))
-                buf << ERB_ESCAPE.html_escape(s)
+              if s.byteindex("&").nil? && s.byteindex("<").nil? && s.byteindex(">").nil?
+                return (@check_cr == 0 || s.byteindex("\r").nil?) ? s : escape_text_slow_str(s, 0, len)
+              elsif s.byteindex('"').nil? && s.byteindex("'").nil? && (@check_cr == 0 || s.byteindex("\r").nil?)
+                return ERB_ESCAPE.html_escape(s)
               else
-                append_text_slow(buf, s, 0, len)
+                return escape_text_slow_str(s, 0, len)
               end
-              return
             end
             i = 0
             while i < len
               b = s.getbyte(i)
               if b <= 62 && (b == 38 || b == 60 || b == 62 || b == 13)
-                append_text_slow(buf, s, i, len)
-                return
+                return escape_text_slow_str(s, i, len)
               end
               i += 1
             end
-            buf << s
+            s
           end
 
-          def append_attr(buf, s)
+          def escape_attr_val(s)
+            return escape_attr_val_ctrl(s) if @has_ctrl_attr != 0
+            es = ERB_ESCAPE.html_escape(s)
+            if es.equal?(s)
+              (@check_cr == 0 || s.byteindex("\r").nil?) ? s : escape_attr_slow_str(s, 0, s.bytesize)
+            elsif s.byteindex("'").nil? && (@check_cr == 0 || s.byteindex("\r").nil?)
+              es
+            else
+              escape_attr_slow_str(s, 0, s.bytesize)
+            end
+          end
+
+          def escape_attr_val_ctrl(s)
             len = s.bytesize
-            return if len == 0
             if len > 20
               es = ERB_ESCAPE.html_escape(s)
               if es.equal?(s)
-                if s.byteindex("\n") || s.byteindex("\t") || (@check_cr != 0 && s.byteindex("\r"))
-                  append_attr_slow(buf, s, 0, len)
+                if s.byteindex("\n").nil? && s.byteindex("\t").nil? && (@check_cr == 0 || s.byteindex("\r").nil?)
+                  return s
                 else
-                  buf << s
+                  return escape_attr_slow_str(s, 0, len)
                 end
-              elsif !s.byteindex("'") && !s.byteindex("\n") && !s.byteindex("\t") && (@check_cr == 0 || !s.byteindex("\r"))
-                buf << es
+              elsif s.byteindex("'").nil? && s.byteindex("\n").nil? && s.byteindex("\t").nil? && (@check_cr == 0 || s.byteindex("\r").nil?)
+                return es
               else
-                append_attr_slow(buf, s, 0, len)
+                return escape_attr_slow_str(s, 0, len)
               end
-              return
             end
             i = 0
             while i < len
               b = s.getbyte(i)
               if b <= 62
                 if b > 38
-                  if b == 60 || b == 62
-                    append_attr_slow(buf, s, i, len)
-                    return
-                  end
+                  return escape_attr_slow_str(s, i, len) if b == 60 || b == 62
                 elsif b == 38 || b == 34 || (b <= 13 && (b == 13 || b == 10 || b == 9))
-                  append_attr_slow(buf, s, i, len)
-                  return
+                  return escape_attr_slow_str(s, i, len)
                 end
               end
               i += 1
             end
-            buf << s
+            s
           end
-        else
+
           def append_text(buf, s)
             len = s.bytesize
-            i = 0
-            while i < len
-              b = s.getbyte(i)
-              if b <= 62 && (b == 38 || b == 60 || b == 62 || b == 13)
-                append_text_slow(buf, s, i, len)
-                return
-              end
-              i += 1
-            end
-            buf << s
+            return if len == 0
+            buf.append_as_bytes(escape_text_val(s))
           end
 
           def append_attr(buf, s)
             len = s.bytesize
+            return if len == 0
+            buf.append_as_bytes(escape_attr_val(s))
+          end
+        else
+          def escape_text_val(s)
+            len = s.bytesize
+            i = 0
+            while i < len
+              b = s.getbyte(i)
+              if b <= 62 && (b == 38 || b == 60 || b == 62 || b == 13)
+                return escape_text_slow_str(s, i, len)
+              end
+              i += 1
+            end
+            s
+          end
+
+          def escape_attr_val(s)
+            len = s.bytesize
             i = 0
             while i < len
               b = s.getbyte(i)
               if b <= 62 && (b == 60 || b == 62 || (b <= 38 && (b == 38 || b == 34 || b == 13 || b == 10 || b == 9)))
-                append_attr_slow(buf, s, i, len)
-                return
+                return escape_attr_slow_str(s, i, len)
               end
               i += 1
             end
-            buf << s
+            s
+          end
+
+          def append_text(buf, s)
+            len = s.bytesize
+            return if len == 0
+            buf.append_as_bytes(escape_text_val(s))
+          end
+
+          def append_attr(buf, s)
+            len = s.bytesize
+            return if len == 0
+            buf.append_as_bytes(escape_attr_val(s))
           end
         end
 
-        def append_text_slow(buf, s, first_esc, len)
+        def escape_text_slow_str(s, first_esc, len)
           if len <= 2048
             esc = @esc
             esc.replace(s)
+            esc.force_encoding(Encoding::ASCII_8BIT)
             shift = 0
             i = first_esc
             while i < len
@@ -1076,71 +1246,34 @@ module Nokogiri
               end
               i += 1
             end
-            buf << esc
+            esc.force_encoding(Encoding::UTF_8)
+            esc
           else
-            Serializer.escape_text_slow(buf, s, first_esc, len)
+            out = String.new("", capacity: len + 16)
+            Serializer.escape_text_slow(out, s, first_esc, len)
+            out
           end
         end
 
-        def append_attr_slow(buf, s, first_esc, len)
-          if len <= 2048
-            esc = @esc
-            esc.replace(s)
-            shift = 0
-            i = first_esc
-            while i < len
-              b = s.getbyte(i)
-              if b <= 62 && (b == 60 || b == 62 || (b <= 38 && (b == 38 || b == 34 || b == 13 || b == 10 || b == 9)))
-                if b == 38
-                  esc.bytesplice(i + shift, 1, "&amp;")
-                  shift += 4
-                elsif b == 60
-                  esc.bytesplice(i + shift, 1, "&lt;")
-                  shift += 3
-                elsif b == 62
-                  esc.bytesplice(i + shift, 1, "&gt;")
-                  shift += 3
-                elsif b == 34
-                  esc.bytesplice(i + shift, 1, "&quot;")
-                  shift += 5
-                elsif b == 13
-                  esc.bytesplice(i + shift, 1, "&#13;")
-                  shift += 4
-                elsif b == 10
-                  esc.bytesplice(i + shift, 1, "&#10;")
-                  shift += 4
-                else
-                  esc.bytesplice(i + shift, 1, "&#9;")
-                  shift += 3
-                end
-              end
-              i += 1
-            end
-            buf << esc
-          else
-            Serializer.escape_attr_slow(buf, s, first_esc, len)
-          end
+        def escape_attr_slow_str(s, first_esc, len)
+          out = String.new("", capacity: len + 16)
+          Serializer.escape_attr_slow(out, s, first_esc, len)
+          out
         end
 
         def serialize_dtd(dtd)
           buf = @buf
-          buf << "<!DOCTYPE "
-          buf << dtd._name
+          buf.append_as_bytes("<!DOCTYPE ", dtd._name)
           ext = dtd.external_id
           sys = dtd.system_id
           if ext
-            buf << ' PUBLIC "'
-            buf << ext
-            buf << '"'
             if sys
-              buf << ' "'
-              buf << sys
-              buf << '"'
+              buf.append_as_bytes(' PUBLIC "', ext, '" "', sys, '"')
+            else
+              buf.append_as_bytes(' PUBLIC "', ext, '"')
             end
           elsif sys
-            buf << ' SYSTEM "'
-            buf << sys
-            buf << '"'
+            buf.append_as_bytes(' SYSTEM "', sys, '"')
           end
 
           notations = dtd._notations_hash
@@ -1149,23 +1282,17 @@ module Nokogiri
             buf << " [\n"
             if notations && !notations.empty?
               notations.each_value do |n|
-                buf << "<!NOTATION "
-                buf << n.name
                 if n.public_id
-                  buf << ' PUBLIC "'
-                  buf << n.public_id
-                  buf << '"'
                   if n.system_id
-                    buf << ' "'
-                    buf << n.system_id
-                    buf << '"'
+                    buf.append_as_bytes("<!NOTATION ", n.name, ' PUBLIC "', n.public_id, '" "', n.system_id, "\" >\n")
+                  else
+                    buf.append_as_bytes("<!NOTATION ", n.name, ' PUBLIC "', n.public_id, "\" >\n")
                   end
                 elsif n.system_id
-                  buf << ' SYSTEM "'
-                  buf << n.system_id
-                  buf << '"'
+                  buf.append_as_bytes("<!NOTATION ", n.name, ' SYSTEM "', n.system_id, "\" >\n")
+                else
+                  buf.append_as_bytes("<!NOTATION ", n.name, " >\n")
                 end
-                buf << " >\n"
               end
             end
             c = first_child

@@ -296,6 +296,7 @@ module Nokogiri
         @pos               = 0
         @line              = 1
         @line_start        = 0
+        @is_ascii          = 0
 
         # SIMD byteindex watermarks (eliminates byte-by-byte text & attr scanning!)
         @next_nl           = 0
@@ -341,6 +342,7 @@ module Nokogiri
         prepare_input(@raw_input, @explicit_encoding)
         return @doc if @len == 0
 
+        @is_ascii = @str.ascii_only? ? 1 : 0
         @doc._source_bytesize = @len
         parse_loop(@doc, false)
 
@@ -358,6 +360,8 @@ module Nokogiri
       def parse_fragment_into(wrapper, context_node)
         prepare_input(@raw_input, @explicit_encoding)
         return if @len == 0
+
+        @is_ascii = @str.ascii_only? ? 1 : 0
 
         # Seed namespace stack from context_node
         if context_node && context_node._node_type == XML::Node::ELEMENT_NODE
@@ -860,7 +864,8 @@ module Nokogiri
         end
 
         out = str.byteslice(start_pos, span_len)
-        out.force_encoding(Encoding::ASCII_8BIT)
+        is_ascii = @is_ascii
+        out.force_encoding(Encoding::ASCII_8BIT) if is_ascii == 0
         shrink = 0
         amp = first_amp
         pos = start_pos
@@ -911,13 +916,13 @@ module Nokogiri
           end
 
           # Cold path: numeric char refs, custom/external entities, or malformed '&'
-          out.force_encoding(Encoding::UTF_8)
+          out.force_encoding(Encoding::UTF_8) if is_ascii == 0
           prefix = out.byteslice(0, amp - start_pos - shrink)
           emit_text_with_entities_slice_slow(parent, prefix, amp, amp, text_end, line)
           return
         end
 
-        out.force_encoding(Encoding::UTF_8)
+        out.force_encoding(Encoding::UTF_8) if is_ascii == 0
         @next_amp = amp || (pos < text_end ? len : (@next_amp < text_end ? (str.byteindex("&", text_end) || len) : @next_amp))
         unless out.empty?
           if @can_merge_text != 0
@@ -1489,12 +1494,12 @@ module Nokogiri
             end
           elsif acolon < 0
             if attrs_arr
-              attrs_arr << attr_qname << val << nil << nil
+              attrs_arr.push(attr_qname, val, nil, nil)
             else
               attrs_arr = [attr_qname, val, nil, nil]
             end
             if @last_raw_attr_val
-              (raw_entity_attrs ||= []) << (attrs_arr.length - 4) << @last_raw_attr_val
+              (raw_entity_attrs ||= []).push(attrs_arr.length - 4, @last_raw_attr_val)
               @last_raw_attr_val = nil
             end
           else
@@ -1505,20 +1510,20 @@ module Nokogiri
             ans = @last_ns_prefix.equal?(aprefix) ? @last_ns_obj : lookup_active_ns_cached(aprefix)
             if ans
               if attrs_arr
-                attrs_arr << alocal << val << ans << nil
+                attrs_arr.push(alocal, val, ans, nil)
               else
                 attrs_arr = [alocal, val, ans, nil]
               end
             else
               has_unresolved_attr = true
               if attrs_arr
-                attrs_arr << attr_qname << val << nil << nil
+                attrs_arr.push(attr_qname, val, nil, nil)
               else
                 attrs_arr = [attr_qname, val, nil, nil]
               end
             end
             if @last_raw_attr_val
-              (raw_entity_attrs ||= []) << (attrs_arr.length - 4) << @last_raw_attr_val
+              (raw_entity_attrs ||= []).push(attrs_arr.length - 4, @last_raw_attr_val)
               @last_raw_attr_val = nil
             end
           end
@@ -1672,7 +1677,8 @@ module Nokogiri
         end
 
         out = str.byteslice(vstart, span_len)
-        out.force_encoding(Encoding::ASCII_8BIT)
+        is_ascii = @is_ascii
+        out.force_encoding(Encoding::ASCII_8BIT) if is_ascii == 0
         shrink = 0
         amp = first_amp
         pos = vstart
@@ -1726,7 +1732,7 @@ module Nokogiri
           return normalize_attr_value(str.byteslice(vstart, span_len))
         end
 
-        out.force_encoding(Encoding::UTF_8)
+        out.force_encoding(Encoding::UTF_8) if is_ascii == 0
         @next_amp = amp || (pos < qend ? @len : (@next_amp < qend ? (str.byteindex("&", qend) || @len) : @next_amp))
         out
       end
@@ -1750,7 +1756,7 @@ module Nokogiri
         return val if !has_amp && !has_ws
 
         if has_ws
-          val = val.gsub("\r\n", " ")
+          val.gsub!("\r\n", " ") if val.byteindex("\r\n")
           val.tr!("\r\n\t", "   ")
         end
 
@@ -1759,6 +1765,9 @@ module Nokogiri
             @last_raw_attr_val = val
           end
           val = self.class._decode_entities_into(val, @doc, true, method(:record_error))
+          if val.byteindex("\n") || val.byteindex("\t") || val.byteindex("\r")
+            @doc._mark_has_ctrl_attr
+          end
         end
         val
       end

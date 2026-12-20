@@ -37,6 +37,7 @@ module Nokogiri
       IMPLIED_XPATH_CONTEXTS = [".//"].freeze # :nodoc:
       DECONSTRUCT_KEYS = [:name, :attributes, :children, :namespace, :content, :elements, :inner_html].freeze # :nodoc:
       DECONSTRUCT_METHODS = { attributes: :attribute_nodes }.freeze # :nodoc:
+      OBJ_DUP = Object.instance_method(:dup) # :nodoc:
 
       # Shape-stable initialization of ALL 13 core instance variables in one fixed order.
       # Every Node subclass MUST call _init_node first so ZJIT maintains monomorphic shapes.
@@ -73,8 +74,7 @@ module Nokogiri
             warn("Passing a Node as the second parameter to Node.new is deprecated. Please pass a Document instead, or prefer an alternative constructor like Node#add_child. This will become an error in Nokogiri v1.17.0.", uplevel: 1, category: :deprecated)
           end
           doc = _extract_document(doc_or_node)
-          klass = equal?(Node) ? Element : self
-          node = klass.allocate
+          node = equal?(Node) ? Element.allocate : allocate
           node._init_node(doc, Node::ELEMENT_NODE, name.to_s, nil, 0)
           node.send(:initialize, name, doc, *rest)
           doc.decorate(node) if doc._has_decorators?
@@ -1277,16 +1277,21 @@ module Nokogiri
       end
 
       def _set_attr_with_ns_raw(name, value, ns)
+        doc = @document
+        if doc && !doc._has_ctrl_attr? && value && (!value.frozen? || value.byteindex("\n") || value.byteindex("\t") || value.byteindex("\r"))
+          doc._mark_has_ctrl_attr
+        end
         attrs = @attrs
         if attrs
           len = attrs.length
           i = 0
           while i < len
-            if attrs[i] == name
+            ai = attrs[i]
+            if ai.equal?(name) || ai == name
               existing_ns = attrs[i + 2]
-              match = ns.nil? ? existing_ns.nil? : (existing_ns && existing_ns.href == ns.href)
+              match = ns.nil? ? existing_ns.nil? : (existing_ns && (existing_ns.equal?(ns) || existing_ns.href == ns.href))
               if match
-                @document._clear_attr_raw_value(self, name, ns) if @document
+                doc._clear_attr_raw_value(self, name, ns) if doc && doc._has_attr_raw_values?
                 attrs[i + 1] = value
                 attrs[i + 2] = ns
                 if (aobj = attrs[i + 3])
@@ -1375,21 +1380,22 @@ module Nokogiri
       def _adopt_into_document(target_doc, ns_map = nil)
         return if @document.equal?(target_doc)
 
+        target_doc._mark_has_ctrl_attr if target_doc && @document && @document._has_ctrl_attr?
         @document = target_doc
-        ns_map ||= {}
+        ns_map ||= {}.compare_by_identity
 
         # Clone namespace definitions into target_doc
         if @ns_defs
           new_defs = []
           @ns_defs.each do |ns|
-            copied = ns_map[ns.object_id] ||= Namespace.new(target_doc, ns.prefix, ns.href)
+            copied = ns_map[ns] ||= Namespace.new(target_doc, ns.prefix, ns.href)
             new_defs << copied
           end
           @ns_defs = new_defs
         end
 
         if @namespace
-          @namespace = ns_map[@namespace.object_id] ||= Namespace.new(target_doc, @namespace.prefix, @namespace.href)
+          @namespace = ns_map[@namespace] ||= Namespace.new(target_doc, @namespace.prefix, @namespace.href)
         end
 
         if @attrs
@@ -1397,7 +1403,7 @@ module Nokogiri
           len = @attrs.length
           while i < len
             if (ans = @attrs[i + 2])
-              @attrs[i + 2] = ns_map[ans.object_id] ||= Namespace.new(target_doc, ans.prefix, ans.href)
+              @attrs[i + 2] = ns_map[ans] ||= Namespace.new(target_doc, ans.prefix, ans.href)
             end
             if (aobj = @attrs[i + 3])
               aobj._document = target_doc
@@ -1414,6 +1420,94 @@ module Nokogiri
         end
       end
 
+      def _copy_node_fast(level, target_doc, ns_map, has_dec)
+        kc = self.class
+        if XML::Text.equal?(kc)
+          cstr = @content
+          copy = XML::Text.allocate._init_node(
+            target_doc,
+            TEXT_NODE,
+            @name,
+            (cstr && !cstr.frozen?) ? cstr.dup : cstr,
+            @line,
+          )
+          target_doc.decorate(copy) if has_dec
+          return copy
+        end
+
+        if XML::Element.equal?(kc)
+          copy = XML::Element.allocate
+        elsif XML::Comment.equal?(kc)
+          copy = XML::Comment.allocate
+        elsif XML::CDATA.equal?(kc)
+          copy = XML::CDATA.allocate
+        elsif XML::ProcessingInstruction.equal?(kc)
+          copy = XML::ProcessingInstruction.allocate
+        elsif XML::EntityReference.equal?(kc)
+          copy = XML::EntityReference.allocate
+        else
+          return OBJ_DUP.bind_call(self).initialize_copy_with_args(self, level, target_doc, ns_map)
+        end
+
+        nstr = @name
+        cstr = @content
+        copy._init_node(
+          target_doc,
+          @node_type,
+          (nstr && !nstr.frozen?) ? nstr.dup : nstr,
+          (cstr && !cstr.frozen?) ? cstr.dup : cstr,
+          @line,
+        )
+
+        if (orig_defs = @ns_defs)
+          dlen = orig_defs.length
+          new_defs = Array.new(dlen)
+          di = 0
+          while di < dlen
+            ns = orig_defs[di]
+            cns = Namespace.new(target_doc, ns.prefix, ns.href)
+            ns_map[ns] = cns
+            new_defs[di] = cns
+            di += 1
+          end
+          copy._ns_defs = new_defs
+        end
+
+        if (orig_ns = @namespace)
+          copy._namespace = ns_map[orig_ns] ||
+            (target_doc.equal?(@document) ? orig_ns : Namespace.new(target_doc, orig_ns.prefix, orig_ns.href))
+        end
+
+        if (src = @attrs)
+          len = src.length
+          dst = Array.new(len)
+          same_doc = target_doc.equal?(@document)
+          i = 0
+          while i < len
+            dst[i] = src[i]
+            sv = src[i + 1]
+            dst[i + 1] = (sv && !sv.frozen?) ? sv.dup : sv
+            ans = src[i + 2]
+            if ans
+              dst[i + 2] = ns_map[ans] || (same_doc ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
+            end
+            i += 4
+          end
+          copy._attrs = dst
+        end
+
+        if level != 0
+          c = @first_child
+          while c
+            copy._append_child_fast(c._copy_node_fast(level, target_doc, ns_map, has_dec))
+            c = c._next_sibling
+          end
+        end
+
+        target_doc.decorate(copy) if has_dec
+        copy
+      end
+
       protected
 
       def initialize_copy_with_args(orig, level, new_parent_doc = nil, ns_map = nil)
@@ -1423,13 +1517,17 @@ module Nokogiri
 
         deep = level != 0
         target_doc = new_parent_doc || orig._document
-        ns_map ||= {}
+        ns_map ||= {}.compare_by_identity
+        same_doc = target_doc.equal?(orig._document)
+        target_doc._mark_has_ctrl_attr if target_doc && !same_doc && orig._document && orig._document._has_ctrl_attr?
 
+        nstr = orig._name
+        cstr = orig._content
         _init_node(
           target_doc,
           orig._node_type,
-          orig._name ? orig._name.dup : nil,
-          orig._content ? orig._content.dup : nil,
+          (nstr && !nstr.frozen?) ? nstr.dup : nstr,
+          (cstr && !cstr.frozen?) ? cstr.dup : cstr,
           orig._line,
         )
 
@@ -1437,15 +1535,15 @@ module Nokogiri
           new_defs = []
           orig_defs.each do |ns|
             cns = Namespace.new(target_doc, ns.prefix, ns.href)
-            ns_map[ns.object_id] = cns
+            ns_map[ns] = cns
             new_defs << cns
           end
           @ns_defs = new_defs
         end
 
         if (orig_ns = orig._namespace)
-          @namespace = ns_map[orig_ns.object_id] ||
-            (target_doc.equal?(orig._document) ? orig_ns : Namespace.new(target_doc, orig_ns.prefix, orig_ns.href))
+          @namespace = ns_map[orig_ns] ||
+            (same_doc ? orig_ns : Namespace.new(target_doc, orig_ns.prefix, orig_ns.href))
         end
 
         if (src = orig._attrs)
@@ -1454,10 +1552,11 @@ module Nokogiri
           i = 0
           while i < len
             dst[i] = src[i]
-            dst[i + 1] = src[i + 1] ? src[i + 1].dup : nil
+            sv = src[i + 1]
+            dst[i + 1] = (sv && !sv.frozen?) ? sv.dup : sv
             ans = src[i + 2]
             dst[i + 2] = if ans
-              ns_map[ans.object_id] || (target_doc.equal?(orig._document) ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
+              ns_map[ans] || (same_doc ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
             end
             dst[i + 3] = nil
             i += 4
@@ -1465,16 +1564,16 @@ module Nokogiri
           @attrs = dst
         end
 
+        has_dec = target_doc && target_doc._has_decorators?
         if deep
           c = orig._first_child
           while c
-            child_copy = Object.instance_method(:dup).bind_call(c).initialize_copy_with_args(c, level, target_doc, ns_map)
-            _append_child_fast(child_copy)
+            _append_child_fast(c._copy_node_fast(level, target_doc, ns_map, has_dec))
             c = c._next_sibling
           end
         end
 
-        target_doc.decorate(self) if target_doc && target_doc._has_decorators?
+        target_doc.decorate(self) if has_dec
         self
       end
 
@@ -1541,7 +1640,8 @@ module Nokogiri
         else
           i = 0
           while i < len
-            return attrs[i + 1] || "" if attrs[i] == name && attrs[i + 2].nil?
+            ai = attrs[i]
+            return attrs[i + 1] || "" if (ai.equal?(name) || ai == name) && attrs[i + 2].nil?
             i += 4
           end
           nil
@@ -1574,33 +1674,52 @@ module Nokogiri
       end
 
       def _extract_subtree_content
-        buf = String.new(capacity: 64, encoding: Encoding::UTF_8)
-        cur = @first_child
-        while cur
-          t = cur._node_type
-          if t == TEXT_NODE || t == CDATA_SECTION_NODE
-            s = cur._content
-            buf << s if s
-          elsif t == ENTITY_REF_NODE
-            s = cur._content
-            buf << s if s
-          end
+        first = @first_child
+        return +"" unless first
 
-          if (child = cur._first_child)
-            cur = child
-          else
-            while true
-              break if cur.equal?(self)
-              if (sib = cur._next_sibling)
-                cur = sib
-                break
-              end
-              cur = cur._parent
-              return buf if cur.nil? || cur.equal?(self)
-            end
-          end
+        # Fast path for single text/cdata child (most leaf elements!)
+        if XML::Text.equal?(first.class) && first._next_sibling.nil?
+          s = first._content
+          return s ? s.dup : +""
         end
-        buf
+
+        cap = if (@node_type == DOCUMENT_NODE || @node_type == HTML_DOCUMENT_NODE) && (sz = @source_bytesize) > 128
+          sz >> 1
+        else
+          128
+        end
+        buf = Pure::BinaryBuffer.new(cap)
+        _collect_text_recursive(first, buf)
+        Pure::BinaryBuffer.to_utf8_string(buf)
+      end
+
+      def _collect_text_recursive(cur, buf)
+        while cur
+          kc = cur.class
+          if XML::Text.equal?(kc)
+            s = cur._content
+            buf.append_as_bytes(s) if s
+          elsif XML::Element.equal?(kc)
+            fc = cur._first_child
+            if fc
+              if XML::Text.equal?(fc.class) && fc._next_sibling.nil?
+                s = fc._content
+                buf.append_as_bytes(s) if s
+              else
+                _collect_text_recursive(fc, buf)
+              end
+            end
+          else
+            t = cur._node_type
+            if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == ENTITY_REF_NODE
+              s = cur._content
+              buf.append_as_bytes(s) if s
+            end
+            fc = cur._first_child
+            _collect_text_recursive(fc, buf) if fc
+          end
+          cur = cur._next_sibling
+        end
       end
 
       def _decode_entities_basic(str)
@@ -1634,7 +1753,7 @@ module Nokogiri
             d = defs[i]
             anc = p._lookup_namespace(d.prefix)
             if anc && anc.href == d.href
-              (remap ||= {})[d.object_id] = anc
+              (remap ||= {}.compare_by_identity)[d] = anc
               if node._namespace.equal?(d)
                 node._namespace = anc
               end
@@ -1647,7 +1766,7 @@ module Nokogiri
         end
 
         # Remap node._namespace if an ancestor def was deduplicated
-        if remap && node._namespace && (mapped = remap[node._namespace.object_id])
+        if remap && node._namespace && (mapped = remap[node._namespace])
           node._namespace = mapped
         end
 
@@ -1689,7 +1808,7 @@ module Nokogiri
           while i < len
             ans = attrs[i + 2]
             if ans
-              if remap && (mapped = remap[ans.object_id])
+              if remap && (mapped = remap[ans])
                 ans = mapped
                 attrs[i + 2] = ans
                 attrs[i + 3]._namespace = ans if attrs[i + 3]
@@ -1904,65 +2023,10 @@ module Nokogiri
       end
 
       def _copy_node(level, new_parent_doc, method_name, ns_map = nil)
-        deep = level != 0
         target_doc = new_parent_doc || @document
-        ns_map ||= {}
-
-        copy = self.class.allocate
-        copy._init_node(
-          target_doc,
-          @node_type,
-          @name ? @name.dup : nil,
-          @content ? @content.dup : nil,
-          @line,
-        )
-
-        # Copy namespace definitions
-        if @ns_defs
-          new_defs = []
-          @ns_defs.each do |ns|
-            cns = Namespace.new(target_doc, ns.prefix, ns.href)
-            ns_map[ns.object_id] = cns
-            new_defs << cns
-          end
-          copy._ns_defs = new_defs
-        end
-
-        if @namespace
-          copy._namespace = ns_map[@namespace.object_id] ||
-            (target_doc.equal?(@document) ? @namespace : Namespace.new(target_doc, @namespace.prefix, @namespace.href))
-        end
-
-        # Copy attributes
-        if @attrs
-          src = @attrs
-          len = src.length
-          dst = Array.new(len)
-          i = 0
-          while i < len
-            dst[i] = src[i]
-            dst[i + 1] = src[i + 1] ? src[i + 1].dup : nil
-            ans = src[i + 2]
-            dst[i + 2] = if ans
-              ns_map[ans.object_id] || (target_doc.equal?(@document) ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
-            end
-            dst[i + 3] = nil
-            i += 4
-          end
-          copy._attrs = dst
-        end
-
-        if deep
-          c = @first_child
-          while c
-            child_copy = c.__send__(:_copy_node, level, target_doc, method_name, ns_map)
-            copy._append_child_fast(child_copy)
-            c = c._next_sibling
-          end
-        end
-
-        target_doc.decorate(copy) if target_doc._has_decorators?
-        copy
+        ns_map ||= {}.compare_by_identity
+        target_doc._mark_has_ctrl_attr if target_doc && !target_doc.equal?(@document) && @document && @document._has_ctrl_attr?
+        _copy_node_fast(level, target_doc, ns_map, target_doc ? target_doc._has_decorators? : false)
       end
 
       def compare(other)

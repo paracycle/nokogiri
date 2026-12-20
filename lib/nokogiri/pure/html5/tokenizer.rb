@@ -170,67 +170,66 @@ module Nokogiri
           budget = 256
           while @pos < @len && !@tok_done && budget > 0
             budget -= 1
-            case @state
-            when STATE_DATA
+            if @state == STATE_DATA
               scan_data
-            when STATE_RCDATA
+            elsif @state == STATE_RCDATA
               scan_raw_text(true, false, false)
-            when STATE_RAWTEXT
+            elsif @state == STATE_RAWTEXT
               scan_raw_text(false, false, false)
-            when STATE_SCRIPT_DATA, STATE_SCRIPT_DATA_ESCAPE_START, STATE_SCRIPT_DATA_ESCAPE_START_DASH,
-                 STATE_SCRIPT_DATA_ESCAPED, STATE_SCRIPT_DATA_ESCAPED_DASH, STATE_SCRIPT_DATA_ESCAPED_DASH_DASH,
-                 STATE_SCRIPT_DATA_ESCAPED_LESS_THAN_SIGN, STATE_SCRIPT_DATA_ESCAPED_END_TAG_OPEN,
-                 STATE_SCRIPT_DATA_ESCAPED_END_TAG_NAME, STATE_SCRIPT_DATA_DOUBLE_ESCAPE_START,
-                 STATE_SCRIPT_DATA_DOUBLE_ESCAPED, STATE_SCRIPT_DATA_DOUBLE_ESCAPED_DASH,
-                 STATE_SCRIPT_DATA_DOUBLE_ESCAPED_DASH_DASH, STATE_SCRIPT_DATA_DOUBLE_ESCAPED_LESS_THAN_SIGN,
-                 STATE_SCRIPT_DATA_DOUBLE_ESCAPE_END
+            elsif @state == STATE_SCRIPT_DATA || @state == STATE_SCRIPT_DATA_ESCAPE_START || @state == STATE_SCRIPT_DATA_ESCAPE_START_DASH ||
+                @state == STATE_SCRIPT_DATA_ESCAPED || @state == STATE_SCRIPT_DATA_ESCAPED_DASH || @state == STATE_SCRIPT_DATA_ESCAPED_DASH_DASH ||
+                @state == STATE_SCRIPT_DATA_ESCAPED_LESS_THAN_SIGN || @state == STATE_SCRIPT_DATA_ESCAPED_END_TAG_OPEN ||
+                @state == STATE_SCRIPT_DATA_ESCAPED_END_TAG_NAME || @state == STATE_SCRIPT_DATA_DOUBLE_ESCAPE_START ||
+                @state == STATE_SCRIPT_DATA_DOUBLE_ESCAPED || @state == STATE_SCRIPT_DATA_DOUBLE_ESCAPED_DASH ||
+                @state == STATE_SCRIPT_DATA_DOUBLE_ESCAPED_DASH_DASH || @state == STATE_SCRIPT_DATA_DOUBLE_ESCAPED_LESS_THAN_SIGN ||
+                @state == STATE_SCRIPT_DATA_DOUBLE_ESCAPE_END
               scan_raw_text(false, true, false)
-            when STATE_PLAINTEXT
+            elsif @state == STATE_PLAINTEXT
               scan_raw_text(false, false, true)
-            when STATE_CDATA_SECTION
+            elsif @state == STATE_CDATA_SECTION
               scan_cdata
-            when STATE_TAG_OPEN
+            elsif @state == STATE_TAG_OPEN
               state_tag_open
-            when STATE_END_TAG_OPEN
+            elsif @state == STATE_END_TAG_OPEN
               state_end_tag_open
-            when STATE_TAG_NAME
+            elsif @state == STATE_TAG_NAME
               state_tag_name
-            when STATE_BEFORE_ATTRIBUTE_NAME
+            elsif @state == STATE_BEFORE_ATTRIBUTE_NAME
               state_before_attribute_name
-            when STATE_ATTRIBUTE_NAME
+            elsif @state == STATE_ATTRIBUTE_NAME
               state_attribute_name
-            when STATE_AFTER_ATTRIBUTE_NAME
+            elsif @state == STATE_AFTER_ATTRIBUTE_NAME
               state_after_attribute_name
-            when STATE_BEFORE_ATTRIBUTE_VALUE
+            elsif @state == STATE_BEFORE_ATTRIBUTE_VALUE
               state_before_attribute_value
-            when STATE_ATTRIBUTE_VALUE_DOUBLE_QUOTED
+            elsif @state == STATE_ATTRIBUTE_VALUE_DOUBLE_QUOTED
               state_attribute_value(34)
-            when STATE_ATTRIBUTE_VALUE_SINGLE_QUOTED
+            elsif @state == STATE_ATTRIBUTE_VALUE_SINGLE_QUOTED
               state_attribute_value(39)
-            when STATE_ATTRIBUTE_VALUE_UNQUOTED
+            elsif @state == STATE_ATTRIBUTE_VALUE_UNQUOTED
               state_attribute_value_unquoted
-            when STATE_AFTER_ATTRIBUTE_VALUE_QUOTED
+            elsif @state == STATE_AFTER_ATTRIBUTE_VALUE_QUOTED
               state_after_attribute_value_quoted
-            when STATE_SELF_CLOSING_START_TAG
+            elsif @state == STATE_SELF_CLOSING_START_TAG
               state_self_closing_start_tag
-            when STATE_MARKUP_DECLARATION_OPEN
+            elsif @state == STATE_MARKUP_DECLARATION_OPEN
               state_markup_declaration_open
-            when STATE_BOGUS_COMMENT
+            elsif @state == STATE_BOGUS_COMMENT
               state_bogus_comment
-            when STATE_COMMENT_START, STATE_COMMENT_START_DASH, STATE_COMMENT,
-                 STATE_COMMENT_LESS_THAN_SIGN, STATE_COMMENT_LESS_THAN_SIGN_BANG,
-                 STATE_COMMENT_LESS_THAN_SIGN_BANG_DASH, STATE_COMMENT_LESS_THAN_SIGN_BANG_DASH_DASH,
-                 STATE_COMMENT_END_DASH, STATE_COMMENT_END, STATE_COMMENT_END_BANG
+            elsif @state == STATE_COMMENT_START || @state == STATE_COMMENT_START_DASH || @state == STATE_COMMENT ||
+                @state == STATE_COMMENT_LESS_THAN_SIGN || @state == STATE_COMMENT_LESS_THAN_SIGN_BANG || @state == STATE_COMMENT_LESS_THAN_SIGN_BANG_DASH ||
+                @state == STATE_COMMENT_LESS_THAN_SIGN_BANG_DASH_DASH || @state == STATE_COMMENT_END_DASH || @state == STATE_COMMENT_END ||
+                @state == STATE_COMMENT_END_BANG
               state_comment
-            when STATE_DOCTYPE, STATE_BEFORE_DOCTYPE_NAME, STATE_DOCTYPE_NAME, STATE_AFTER_DOCTYPE_NAME,
-                 STATE_AFTER_DOCTYPE_PUBLIC_KEYWORD, STATE_BEFORE_DOCTYPE_PUBLIC_IDENTIFIER,
-                 STATE_DOCTYPE_PUBLIC_IDENTIFIER_DOUBLE_QUOTED, STATE_DOCTYPE_PUBLIC_IDENTIFIER_SINGLE_QUOTED,
-                 STATE_AFTER_DOCTYPE_PUBLIC_IDENTIFIER, STATE_BETWEEN_DOCTYPE_PUBLIC_AND_SYSTEM_IDENTIFIERS,
-                 STATE_AFTER_DOCTYPE_SYSTEM_KEYWORD, STATE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER,
-                 STATE_DOCTYPE_SYSTEM_IDENTIFIER_DOUBLE_QUOTED, STATE_DOCTYPE_SYSTEM_IDENTIFIER_SINGLE_QUOTED,
-                 STATE_AFTER_DOCTYPE_SYSTEM_IDENTIFIER, STATE_BOGUS_DOCTYPE
+            elsif @state == STATE_DOCTYPE || @state == STATE_BEFORE_DOCTYPE_NAME || @state == STATE_DOCTYPE_NAME ||
+                @state == STATE_AFTER_DOCTYPE_NAME || @state == STATE_AFTER_DOCTYPE_PUBLIC_KEYWORD || @state == STATE_BEFORE_DOCTYPE_PUBLIC_IDENTIFIER ||
+                @state == STATE_DOCTYPE_PUBLIC_IDENTIFIER_DOUBLE_QUOTED || @state == STATE_DOCTYPE_PUBLIC_IDENTIFIER_SINGLE_QUOTED ||
+                @state == STATE_AFTER_DOCTYPE_PUBLIC_IDENTIFIER || @state == STATE_BETWEEN_DOCTYPE_PUBLIC_AND_SYSTEM_IDENTIFIERS ||
+                @state == STATE_AFTER_DOCTYPE_SYSTEM_KEYWORD || @state == STATE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER ||
+                @state == STATE_DOCTYPE_SYSTEM_IDENTIFIER_DOUBLE_QUOTED || @state == STATE_DOCTYPE_SYSTEM_IDENTIFIER_SINGLE_QUOTED ||
+                @state == STATE_AFTER_DOCTYPE_SYSTEM_IDENTIFIER || @state == STATE_BOGUS_DOCTYPE
               state_doctype
-            when STATE_CDATA_SECTION_BRACKET, STATE_CDATA_SECTION_END
+            elsif @state == STATE_CDATA_SECTION_BRACKET || @state == STATE_CDATA_SECTION_END
               scan_cdata
             else
               # Character-reference substates are consumed synchronously by the
@@ -769,13 +768,15 @@ module Nokogiri
             else
               has_upper ? input.byteslice(name_start, nlen).downcase : input.byteslice(name_start, nlen)
             end
+            attr_name = -attr_name if nlen <= 64
 
             # Duplicate check & max_attributes check
             duplicate = false
             if attr_len <= 8
               i = 0
               while i < attr_len
-                if tok_attrs[i * 2] == attr_name
+                existing_name = tok_attrs[i * 2]
+                if existing_name.equal?(attr_name) || existing_name == attr_name
                   duplicate = true
                   break
                 end
@@ -831,12 +832,14 @@ module Nokogiri
                     c = pos
                     val_line = line
                     val_col = col
+                    amp_pos = nil
                     clean = true
                     while c < qpos
                       vb = input.getbyte(c)
-                      if vb == 38 || vb == 0 || vb == 13
+                      if vb == 38
+                        amp_pos ||= c
+                      elsif vb == 0 || vb == 13
                         clean = false
-                        break
                       end
                       if vb == 10
                         val_line += 1
@@ -846,9 +849,20 @@ module Nokogiri
                       end
                       c += 1
                     end
-                    if clean
+                    decoded_value = if clean
+                      if amp_pos.nil?
+                        (qpos == pos) ? "" : input.byteslice(pos, qpos - pos)
+                      elsif recording_errors
+                        nil
+                      elsif duplicate
+                        ""
+                      else
+                        decode_fast_attribute_entities(input, pos, qpos)
+                      end
+                    end
+                    if clean && decoded_value
                       unless duplicate
-                        tok_attrs[attr_len * 2 - 1] = (qpos == pos) ? "" : input.byteslice(pos, qpos - pos)
+                        tok_attrs[attr_len * 2 - 1] = decoded_value
                       end
                       pos = qpos + 1
                       line = val_line
@@ -1376,8 +1390,7 @@ module Nokogiri
             return
           end
           byte = @input.getbyte(@pos)
-          case @state
-          when STATE_DOCTYPE
+          if @state == STATE_DOCTYPE
             if tokenizer_ascii_ws?(byte)
               consume_byte
               @state = STATE_BEFORE_DOCTYPE_NAME
@@ -1387,7 +1400,7 @@ module Nokogiri
               tokenizer_error("missing-whitespace-before-doctype-name")
               @state = STATE_BEFORE_DOCTYPE_NAME
             end
-          when STATE_BEFORE_DOCTYPE_NAME
+          elsif @state == STATE_BEFORE_DOCTYPE_NAME
             if tokenizer_ascii_ws?(byte)
               consume_byte
             elsif byte == 62
@@ -1405,7 +1418,7 @@ module Nokogiri
               consume_byte
               @state = STATE_DOCTYPE_NAME
             end
-          when STATE_DOCTYPE_NAME
+          elsif @state == STATE_DOCTYPE_NAME
             if tokenizer_ascii_ws?(byte)
               consume_byte
               @state = STATE_AFTER_DOCTYPE_NAME
@@ -1420,7 +1433,7 @@ module Nokogiri
               append_lowercase_input_byte(@tok_doctype_name, byte)
               consume_byte
             end
-          when STATE_AFTER_DOCTYPE_NAME
+          elsif @state == STATE_AFTER_DOCTYPE_NAME
             if tokenizer_ascii_ws?(byte)
               consume_byte
             elsif byte == 62
@@ -1437,7 +1450,7 @@ module Nokogiri
               @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
-          when STATE_AFTER_DOCTYPE_PUBLIC_KEYWORD
+          elsif @state == STATE_AFTER_DOCTYPE_PUBLIC_KEYWORD
             if tokenizer_ascii_ws?(byte)
               consume_byte
               @state = STATE_BEFORE_DOCTYPE_PUBLIC_IDENTIFIER
@@ -1454,7 +1467,7 @@ module Nokogiri
               @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
-          when STATE_BEFORE_DOCTYPE_PUBLIC_IDENTIFIER
+          elsif @state == STATE_BEFORE_DOCTYPE_PUBLIC_IDENTIFIER
             if tokenizer_ascii_ws?(byte)
               consume_byte
             elsif byte == 34 || byte == 39
@@ -1469,9 +1482,9 @@ module Nokogiri
               @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
-          when STATE_DOCTYPE_PUBLIC_IDENTIFIER_DOUBLE_QUOTED, STATE_DOCTYPE_PUBLIC_IDENTIFIER_SINGLE_QUOTED
+          elsif @state == STATE_DOCTYPE_PUBLIC_IDENTIFIER_DOUBLE_QUOTED || @state == STATE_DOCTYPE_PUBLIC_IDENTIFIER_SINGLE_QUOTED
             scan_doctype_identifier(true, byte)
-          when STATE_AFTER_DOCTYPE_PUBLIC_IDENTIFIER
+          elsif @state == STATE_AFTER_DOCTYPE_PUBLIC_IDENTIFIER
             if tokenizer_ascii_ws?(byte)
               consume_byte
               @state = STATE_BETWEEN_DOCTYPE_PUBLIC_AND_SYSTEM_IDENTIFIERS
@@ -1486,7 +1499,7 @@ module Nokogiri
               @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
-          when STATE_BETWEEN_DOCTYPE_PUBLIC_AND_SYSTEM_IDENTIFIERS
+          elsif @state == STATE_BETWEEN_DOCTYPE_PUBLIC_AND_SYSTEM_IDENTIFIERS
             if tokenizer_ascii_ws?(byte)
               consume_byte
             elsif byte == 62
@@ -1499,7 +1512,7 @@ module Nokogiri
               @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
-          when STATE_AFTER_DOCTYPE_SYSTEM_KEYWORD
+          elsif @state == STATE_AFTER_DOCTYPE_SYSTEM_KEYWORD
             if tokenizer_ascii_ws?(byte)
               consume_byte
               @state = STATE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER
@@ -1516,7 +1529,7 @@ module Nokogiri
               @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
-          when STATE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER
+          elsif @state == STATE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER
             if tokenizer_ascii_ws?(byte)
               consume_byte
             elsif byte == 34 || byte == 39
@@ -1531,9 +1544,9 @@ module Nokogiri
               @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
-          when STATE_DOCTYPE_SYSTEM_IDENTIFIER_DOUBLE_QUOTED, STATE_DOCTYPE_SYSTEM_IDENTIFIER_SINGLE_QUOTED
+          elsif @state == STATE_DOCTYPE_SYSTEM_IDENTIFIER_DOUBLE_QUOTED || @state == STATE_DOCTYPE_SYSTEM_IDENTIFIER_SINGLE_QUOTED
             scan_doctype_identifier(false, byte)
-          when STATE_AFTER_DOCTYPE_SYSTEM_IDENTIFIER
+          elsif @state == STATE_AFTER_DOCTYPE_SYSTEM_IDENTIFIER
             if tokenizer_ascii_ws?(byte)
               consume_byte
             elsif byte == 62
@@ -1544,7 +1557,7 @@ module Nokogiri
               @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
-          when STATE_BOGUS_DOCTYPE
+          elsif @state == STATE_BOGUS_DOCTYPE
             if byte == 62
               consume_byte
               emit_doctype
@@ -1618,6 +1631,7 @@ module Nokogiri
             @tok_tag_id = Constants::TAG_ID_BY_NAME[@tok_tag_name] || Constants::TAG_UNKNOWN
             @tok_tag_name = Constants::TAG_NAMES[@tok_tag_id] if @tok_tag_id != Constants::TAG_UNKNOWN
           end
+          @tok_tag_name = -@tok_tag_name if @tok_tag_id == Constants::TAG_UNKNOWN && @tok_tag_len <= 64
         end
 
         def start_attribute_name
@@ -1674,12 +1688,14 @@ module Nokogiri
           else
             @tok_attr_name = @tok_attr_name_buf || ""
           end
+          @tok_attr_name = -@tok_attr_name if @tok_attr_name_len <= 64
 
           duplicate = false
           if @tok_attr_len <= 8
             i = 0
             while i < @tok_attr_len
-              if @tok_attrs[i * 2] == @tok_attr_name
+              existing_name = @tok_attrs[i * 2]
+              if existing_name.equal?(@tok_attr_name) || existing_name == @tok_attr_name
                 duplicate = true
                 break
               end
@@ -1829,6 +1845,44 @@ module Nokogiri
           @state = @tok_charref_return_state
         end
 
+        def decode_fast_attribute_entities(input, start, finish)
+          value = input.byteslice(start, finish - start)
+          value.force_encoding(Encoding::ASCII_8BIT)
+          index = 0
+          size = value.bytesize
+          alnum = ASCII_ALNUM_BYTE
+          while index < size
+            amp = value.byteindex("&", index)
+            break unless amp
+            cursor = amp + 1
+            return nil if cursor < size && value.getbyte(cursor) == 35
+            unless cursor < size && alnum[value.getbyte(cursor)]
+              index = cursor
+              next
+            end
+
+            pk = 0
+            length = 0
+            while cursor < size && length < MAX_ENTITY_LEN && alnum[value.getbyte(cursor)]
+              byte = value.getbyte(cursor)
+              length += 1
+              return nil if length > 7
+              pk = pk * 256 + byte
+              cursor += 1
+            end
+            return nil unless cursor < size && value.getbyte(cursor) == 59
+
+            replacement = SEMI_PACKED_BE[pk]
+            return nil unless replacement
+            rep_len = replacement.bytesize
+            value.bytesplice(amp, cursor - amp + 1, replacement)
+            size += rep_len - (cursor - amp + 1)
+            index = amp + rep_len
+          end
+          value.force_encoding(Encoding::UTF_8)
+          value
+        end
+
         def parse_named_reference(attribute, amp_line, amp_col)
           input = @input
           len = @len
@@ -1839,24 +1893,17 @@ module Nokogiri
           legacy_value = nil
           legacy_length = 0
           alnum = ASCII_ALNUM_BYTE
-          legacy_tbl = LEGACY_PACKED_BE
           while cursor < len && length < MAX_ENTITY_LEN
             byte = input.getbyte(cursor)
             break unless alnum[byte]
             length += 1
             if length <= 7
               pk = pk * 256 + byte
-              if length <= MAX_LEGACY_LEN
-                value = legacy_tbl[pk]
-                if value
-                  legacy_value = value
-                  legacy_length = length
-                end
-              end
             end
             cursor += 1
           end
 
+          name_end = cursor
           semi_value = nil
           if cursor < len && input.getbyte(cursor) == 59 && length > 0
             semi_value = if length <= 7
@@ -1875,7 +1922,27 @@ module Nokogiri
             else
               @tree_builder.on_characters(semi_value, false, amp_line, amp_col)
             end
-          elsif legacy_value
+            return
+          end
+
+          cursor = pos + 1
+          pk = 0
+          prefix_length = 0
+          legacy_limit = length < MAX_LEGACY_LEN ? length : MAX_LEGACY_LEN
+          legacy_tbl = LEGACY_PACKED_BE
+          while prefix_length < legacy_limit
+            byte = input.getbyte(cursor)
+            pk = pk * 256 + byte
+            prefix_length += 1
+            value = legacy_tbl[pk]
+            if value
+              legacy_value = value
+              legacy_length = prefix_length
+            end
+            cursor += 1
+          end
+
+          if legacy_value
             after = pos + legacy_length + 1
             if attribute && after < len
               byte = input.getbyte(after)
@@ -1896,7 +1963,7 @@ module Nokogiri
             end
           else
             if @recording_errors
-              scan = cursor
+              scan = name_end
               scan += 1 while scan < len && alnum[input.getbyte(scan)]
               if scan < len && input.getbyte(scan) == 59
                 tokenizer_error("unknown-named-character-reference", amp_line, amp_col)

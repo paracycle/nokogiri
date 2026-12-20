@@ -58,6 +58,8 @@ module Nokogiri
       PS_PARENT           = 16
 
       FALLBACK = Object.new.freeze
+      ID_ATTR_NAME = -"id"
+      CLASS_ATTR_NAME = -"class"
 
       # Shape-stable attribute check (fixed 8 ivars)
       class AttrCheck
@@ -333,6 +335,13 @@ module Nokogiri
 
         def compile(selector, doctype, default_ns_uri, prefix_map)
           asts = CSS::Parser.new.parse(selector)
+          if asts.length == 1
+            compiled = compile_selector_ast(asts[0], doctype, default_ns_uri, prefix_map)
+            return FALLBACK unless compiled
+            asts[0] = compiled
+            return Plan.new(asts)
+          end
+
           compiled = []
           i = 0
           len = asts.length
@@ -346,69 +355,46 @@ module Nokogiri
         end
 
         def compile_selector_ast(ast, doctype, default_ns_uri, prefix_map)
-          # Flatten right-associative combinator tree into left-to-right [comb, simple_ast] pairs
-          pairs = []
-          cur = ast
-          pending_comb = COMB_NONE
+          _compile_selector_chain(ast, COMB_NONE, nil, doctype, default_ns_uri, prefix_map)
+        end
 
+        def _compile_selector_chain(cur, combinator, prev, doctype, default_ns_uri, prefix_map)
           while cur
             case cur.type
             when :DESCENDANT_SELECTOR
               lhs = cur.value[0]
-              rhs = cur.value[1]
               return nil if lhs.nil?
-              pairs << [pending_comb, lhs]
-              pending_comb = COMB_DESCENDANT
-              cur = rhs
+              prev = compile_simple_selector(lhs, combinator, prev, doctype, default_ns_uri, prefix_map)
+              return nil unless prev
+              combinator = COMB_DESCENDANT
+              cur = cur.value[1]
             when :CHILD_SELECTOR
               lhs = cur.value[0]
-              rhs = cur.value[1]
-              if lhs.nil?
-                pending_comb = COMB_CHILD
-                cur = rhs
-              else
-                pairs << [pending_comb, lhs]
-                pending_comb = COMB_CHILD
-                cur = rhs
+              if lhs
+                prev = compile_simple_selector(lhs, combinator, prev, doctype, default_ns_uri, prefix_map)
+                return nil unless prev
               end
+              combinator = COMB_CHILD
+              cur = cur.value[1]
             when :DIRECT_ADJACENT_SELECTOR
               lhs = cur.value[0]
-              rhs = cur.value[1]
-              if lhs.nil?
-                pending_comb = COMB_ADJACENT
-                cur = rhs
-              else
-                pairs << [pending_comb, lhs]
-                pending_comb = COMB_ADJACENT
-                cur = rhs
+              if lhs
+                prev = compile_simple_selector(lhs, combinator, prev, doctype, default_ns_uri, prefix_map)
+                return nil unless prev
               end
+              combinator = COMB_ADJACENT
+              cur = cur.value[1]
             when :FOLLOWING_SELECTOR
               lhs = cur.value[0]
-              rhs = cur.value[1]
-              if lhs.nil?
-                pending_comb = COMB_SIBLING
-                cur = rhs
-              else
-                pairs << [pending_comb, lhs]
-                pending_comb = COMB_SIBLING
-                cur = rhs
+              if lhs
+                prev = compile_simple_selector(lhs, combinator, prev, doctype, default_ns_uri, prefix_map)
+                return nil unless prev
               end
+              combinator = COMB_SIBLING
+              cur = cur.value[1]
             else
-              pairs << [pending_comb, cur]
-              break
+              return compile_simple_selector(cur, combinator, prev, doctype, default_ns_uri, prefix_map)
             end
-          end
-
-          # Build linked right-to-left Compound chain
-          prev = nil
-          i = 0
-          len = pairs.length
-          while i < len
-            comb, simple = pairs[i]
-            comp = compile_simple_selector(simple, comb, prev, doctype, default_ns_uri, prefix_map)
-            return nil if comp.nil?
-            prev = comp
-            i += 1
           end
           prev
         end
@@ -867,7 +853,7 @@ module Nokogiri
         def _scan_tag_all(root, tag, tlen, tb0, ns_mode, ns_uri, include_self, out)
           if include_self && root._node_type == ELEMENT_NODE
             rn = root._name
-            if rn.bytesize == tlen && rn.getbyte(0) == tb0 && rn == tag && (ns_mode == NS_ANY || _ns_ok?(root, ns_mode, ns_uri))
+            if (rn.equal?(tag) || (rn.bytesize == tlen && rn.getbyte(0) == tb0 && rn == tag)) && (ns_mode == NS_ANY || _ns_ok?(root, ns_mode, ns_uri))
               out << root
             end
           end
@@ -877,7 +863,7 @@ module Nokogiri
           while cur
             if cur._node_type == ELEMENT_NODE
               nm = cur._name
-              if nm.bytesize == tlen && nm.getbyte(0) == tb0 && nm == tag && (ns_mode == NS_ANY || _ns_ok?(cur, ns_mode, ns_uri))
+              if (nm.equal?(tag) || (nm.bytesize == tlen && nm.getbyte(0) == tb0 && nm == tag)) && (ns_mode == NS_ANY || _ns_ok?(cur, ns_mode, ns_uri))
                 out << cur
               end
               if (child = cur._first_child)
@@ -1026,7 +1012,7 @@ module Nokogiri
             while cur
               if cur._node_type == ELEMENT_NODE
                 nm = cur._name
-                if nm.bytesize == tlen && nm.getbyte(0) == tb0 && nm == tag && match_chain?(cur, single, root, include_self)
+                if (nm.equal?(tag) || (nm.bytesize == tlen && nm.getbyte(0) == tb0 && nm == tag)) && match_chain?(cur, single, root, include_self)
                   out << cur
                 end
                 if (child = cur._first_child)
@@ -1181,8 +1167,7 @@ module Nokogiri
             return false
           end
 
-          case comb
-          when COMB_CHILD
+          if comb == COMB_CHILD
             return false if el.equal?(scope_root)
             p = el._parent
             return false if p.nil?
@@ -1192,7 +1177,7 @@ module Nokogiri
             end
             return false if p._node_type != ELEMENT_NODE
             match_chain?(p, prev, scope_root, include_self)
-          when COMB_DESCENDANT
+          elsif comb == COMB_DESCENDANT
             return false if el.equal?(scope_root)
             p = el._parent
             while p
@@ -1204,13 +1189,13 @@ module Nokogiri
               p = p._parent
             end
             false
-          when COMB_ADJACENT
+          elsif comb == COMB_ADJACENT
             return false if el.equal?(scope_root)
             s = el._prev_sibling
             s = s._prev_sibling while s && s._node_type != ELEMENT_NODE
             return false unless s
             match_chain?(s, prev, scope_root, include_self)
-          when COMB_SIBLING
+          elsif comb == COMB_SIBLING
             return false if el.equal?(scope_root)
             s = el._prev_sibling
             while s
@@ -1230,7 +1215,7 @@ module Nokogiri
 
           if (mask & MASK_TAG) != 0
             nm = el._name
-            return false unless nm.bytesize == comp.tag_len && nm.getbyte(0) == comp.tag_b0 && nm == comp.tag
+            return false unless (nm.equal?(comp.tag) || (nm.bytesize == comp.tag_len && nm.getbyte(0) == comp.tag_b0 && nm == comp.tag))
           end
 
           if (mask & MASK_NS) != 0
@@ -1295,7 +1280,7 @@ module Nokogiri
           len = attrs.length
           while i < len
             an = attrs[i]
-            if an.bytesize == 2 && an.getbyte(0) == 105 && an == "id" && attrs[i + 2].nil?
+            if (an.equal?(ID_ATTR_NAME) || (an.bytesize == 2 && an.getbyte(0) == 105 && an == ID_ATTR_NAME)) && attrs[i + 2].nil?
               return attrs[i + 1] == val
             end
             i += 4
@@ -1310,7 +1295,7 @@ module Nokogiri
           len = attrs.length
           while i < len
             an = attrs[i]
-            if an.bytesize == 5 && an.getbyte(0) == 99 && an == "class" && attrs[i + 2].nil?
+            if (an.equal?(CLASS_ATTR_NAME) || (an.bytesize == 5 && an.getbyte(0) == 99 && an == CLASS_ATTR_NAME)) && attrs[i + 2].nil?
               val = attrs[i + 1]
               return false if val.nil?
               return true if val == cls
@@ -1337,7 +1322,7 @@ module Nokogiri
           len = attrs.length
           while i < len
             an = attrs[i]
-            if an.bytesize == name_len && an.getbyte(0) == name_b0 && an == name
+            if (an.equal?(name) || (an.bytesize == name_len && an.getbyte(0) == name_b0 && an == name))
               ns = attrs[i + 2]
               ok = (ns_mode == NS_NONE) ? ns.nil? : (ns ? (ns.href == ns_uri) : false)
               if ok
@@ -1357,20 +1342,19 @@ module Nokogiri
           val = val.downcase if ac.ci
           want = ac.val
 
-          case op
-          when ATTR_EQ
+          if op == ATTR_EQ
             val == want
-          when ATTR_NEQ
+          elsif op == ATTR_NEQ
             val != want
-          when ATTR_INCLUDES
+          elsif op == ATTR_INCLUDES
             XPathEvaluator.css_class_match?(val, want)
-          when ATTR_DASH
+          elsif op == ATTR_DASH
             val == want || (val.start_with?(want) && val.getbyte(want.bytesize) == 45)
-          when ATTR_PREFIX
+          elsif op == ATTR_PREFIX
             !want.empty? && val.start_with?(want)
-          when ATTR_SUFFIX
+          elsif op == ATTR_SUFFIX
             !want.empty? && val.end_with?(want)
-          when ATTR_SUBSTRING
+          elsif op == ATTR_SUBSTRING
             !want.empty? && !val.byteindex(want).nil?
           else
             false
@@ -1378,22 +1362,21 @@ module Nokogiri
         end
 
         def match_pseudo?(el, pc, scope_root, include_self)
-          case pc.kind
-          when PS_FIRST_CHILD
+          if pc.kind == PS_FIRST_CHILD
             s = el._prev_sibling
             while s
               return false if s._node_type == ELEMENT_NODE
               s = s._prev_sibling
             end
             true
-          when PS_LAST_CHILD
+          elsif pc.kind == PS_LAST_CHILD
             s = el._next_sibling
             while s
               return false if s._node_type == ELEMENT_NODE
               s = s._next_sibling
             end
             true
-          when PS_ONLY_CHILD
+          elsif pc.kind == PS_ONLY_CHILD
             s = el._prev_sibling
             while s
               return false if s._node_type == ELEMENT_NODE
@@ -1405,14 +1388,14 @@ module Nokogiri
               s = s._next_sibling
             end
             true
-          when PS_EMPTY
+          elsif pc.kind == PS_EMPTY
             el._first_child.nil?
-          when PS_PARENT
+          elsif pc.kind == PS_PARENT
             !el._first_child.nil?
-          when PS_ROOT
+          elsif pc.kind == PS_ROOT
             p = el._parent
             p.nil? || p._node_type != ELEMENT_NODE
-          when PS_NTH_CHILD
+          elsif pc.kind == PS_NTH_CHILD
             of_subs = pc.sub
             if of_subs
               return false unless match_any_selector?(el, of_subs, scope_root, include_self)
@@ -1431,7 +1414,7 @@ module Nokogiri
               end
             end
             _nth_match?(pos, pc.a, pc.b)
-          when PS_NTH_LAST_CHILD
+          elsif pc.kind == PS_NTH_LAST_CHILD
             of_subs = pc.sub
             if of_subs
               return false unless match_any_selector?(el, of_subs, scope_root, include_self)
@@ -1450,7 +1433,7 @@ module Nokogiri
               end
             end
             _nth_match?(pos, pc.a, pc.b)
-          when PS_FIRST_OF_TYPE
+          elsif pc.kind == PS_FIRST_OF_TYPE
             t = el._name
             ns_href = el._namespace ? el._namespace.href : nil
             s = el._prev_sibling
@@ -1461,7 +1444,7 @@ module Nokogiri
               s = s._prev_sibling
             end
             true
-          when PS_LAST_OF_TYPE
+          elsif pc.kind == PS_LAST_OF_TYPE
             t = el._name
             ns_href = el._namespace ? el._namespace.href : nil
             s = el._next_sibling
@@ -1472,7 +1455,7 @@ module Nokogiri
               s = s._next_sibling
             end
             true
-          when PS_ONLY_OF_TYPE
+          elsif pc.kind == PS_ONLY_OF_TYPE
             t = el._name
             ns_href = el._namespace ? el._namespace.href : nil
             s = el._prev_sibling
@@ -1486,7 +1469,7 @@ module Nokogiri
               s = s._next_sibling
             end
             true
-          when PS_NTH_OF_TYPE
+          elsif pc.kind == PS_NTH_OF_TYPE
             t = el._name
             ns_href = el._namespace ? el._namespace.href : nil
             pos = 1
@@ -1496,7 +1479,7 @@ module Nokogiri
               s = s._prev_sibling
             end
             _nth_match?(pos, pc.a, pc.b)
-          when PS_NTH_LAST_OF_TYPE
+          elsif pc.kind == PS_NTH_LAST_OF_TYPE
             t = el._name
             ns_href = el._namespace ? el._namespace.href : nil
             pos = 1
@@ -1506,13 +1489,13 @@ module Nokogiri
               s = s._next_sibling
             end
             _nth_match?(pos, pc.a, pc.b)
-          when PS_NOT
+          elsif pc.kind == PS_NOT
             !match_any_selector?(el, pc.sub, scope_root, include_self)
-          when PS_IS
+          elsif pc.kind == PS_IS
             match_any_selector?(el, pc.sub, scope_root, include_self)
-          when PS_HAS
+          elsif pc.kind == PS_HAS
             _match_has?(el, pc.sub)
-          when PS_CONTAINS
+          elsif pc.kind == PS_CONTAINS
             val = pc.val
             val.empty? || !el.content.byteindex(val).nil?
           else

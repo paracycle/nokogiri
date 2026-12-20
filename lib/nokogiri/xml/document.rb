@@ -129,6 +129,7 @@ module Nokogiri
         @node_cache            = []
         @attr_raw_values       = nil
         @source_bytesize       = 0
+        @has_ctrl_attr         = (node_type == HTML_DOCUMENT_NODE)
         self
       end
 
@@ -146,6 +147,10 @@ module Nokogiri
       def _source_bytesize=(v); @source_bytesize = v; end
       def _has_decorators?; !@decorators.nil?; end
       def _has_attr_raw_values?; !@attr_raw_values.nil? && !@attr_raw_values.empty?; end
+      attr_reader :has_ctrl_attr
+      alias_method :_has_ctrl_attr?, :has_ctrl_attr
+      remove_method :has_ctrl_attr
+      def _mark_has_ctrl_attr; @has_ctrl_attr = true; end
 
       def _pin_node_in_cache(node)
         cache = @node_cache
@@ -548,6 +553,8 @@ module Nokogiri
         @url = orig.url ? orig.url.dup : nil
         @errors = orig.errors.dup
         @namespace_inheritance = orig.namespace_inheritance
+        @source_bytesize = orig._source_bytesize
+        @has_ctrl_attr = orig._has_ctrl_attr?
         if (orig_decs = orig.instance_variable_get(:@decorators))
           orig_decs.each do |k, list|
             decorators(k).concat(list)
@@ -555,13 +562,14 @@ module Nokogiri
         end
 
         if level != 0
-          ns_map = {}
+          ns_map = {}.compare_by_identity
+          has_dec = _has_decorators?
           c = orig._first_child
           while c
             child_copy = if c._node_type == DTD_NODE
               c._copy_node(level, self, :dup, ns_map)
             else
-              Object.instance_method(:dup).bind_call(c).initialize_copy_with_args(c, level, self, ns_map)
+              c._copy_node_fast(level, self, ns_map, has_dec)
             end
             _append_child_fast(child_copy)
             @internal_subset = child_copy if c.equal?(orig.internal_subset)

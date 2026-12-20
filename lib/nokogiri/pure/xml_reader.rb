@@ -75,6 +75,7 @@ module Nokogiri
 
         @name_start        = 0
         @name_len          = 0
+        @name_colon        = -1
         @name_str          = nil
         @local_str         = nil
         @prefix_str        = nil
@@ -104,6 +105,7 @@ module Nokogiri
         @attr_str_stack    = []
         @attr_start_stack  = []
         @attr_end_stack    = []
+        # Packed per-depth state: name colon offset in high bits, has-attributes in low bit.
         @attr_any_stack    = []
         @pending_pop_depth = 0
         @scope_top_depth   = 0
@@ -254,7 +256,7 @@ module Nokogiri
           end
           s = @str.byteslice(@val_start, @val_len)
           if @val_has_cr
-            s = s.gsub("\r\n", "\n")
+            s.gsub!("\r\n", "\n")
             s.tr!("\r", "\n") if s.byteindex("\r")
           end
           @val_str = s
@@ -768,6 +770,7 @@ module Nokogiri
         @cur_depth         = 0
         @self_closing      = false
         @name_str          = nil
+        @name_colon        = -1
         @ns_resolved       = false
         @attr_has_any      = false
         @attr_parsed       = nil
@@ -1078,7 +1081,7 @@ module Nokogiri
 
         d = 0
         while d < @elem_depth
-          if @attr_any_stack[d] && @attr_str_stack[d].equal?(@str)
+          if (@attr_any_stack[d] & 1) != 0 && @attr_str_stack[d].equal?(@str)
             s = @attr_start_stack[d]
             e = @attr_end_stack[d]
             @attr_str_stack[d] = @str.byteslice(s, e - s)
@@ -1167,10 +1170,12 @@ module Nokogiri
 
         ns = pos
         key1 = 1
+        name_colon = -1
         ascii = true
         while pos < len
           b = str.getbyte(pos)
           break unless (b >= 97 && b <= 122) || (table[b] & MASK_NAME_CHAR) != 0
+          name_colon = pos - ns if name_colon < 0 && b == 58
           if b >= 128
             ascii = false
           elsif pos - ns < 8
@@ -1204,10 +1209,11 @@ module Nokogiri
           @cur_depth            = d
           @self_closing         = false
           @name_str             = qname
+          @name_colon           = name_colon
           @ns_resolved          = false
           @attr_has_any         = false
-          @qname_stack[d]       = qname
-          @attr_any_stack[d]    = false
+          @qname_stack[d]    = qname
+          @attr_any_stack[d] = (name_colon << 1)
           @elem_depth           = d + 1
           return
         end
@@ -1323,6 +1329,7 @@ module Nokogiri
         @cur_depth         = @elem_depth
         @self_closing      = self_closing
         @name_str          = qname
+        @name_colon        = name_colon
         @ns_resolved       = false
         @attr_src_str      = str
         @attr_start        = attr_start
@@ -1335,8 +1342,8 @@ module Nokogiri
           @pending_pop_depth = new_depth if scope_pushed
         else
           d = @elem_depth
-          @qname_stack[d]      = qname
-          @attr_any_stack[d]   = has_any_attr
+          @qname_stack[d]    = qname
+          @attr_any_stack[d] = (name_colon << 1) | (has_any_attr ? 1 : 0)
           if has_any_attr
             @attr_str_stack[d]   = str
             @attr_start_stack[d] = attr_start
@@ -1409,13 +1416,15 @@ module Nokogiri
             end
             if match
               closing_depth = @elem_depth
-              has_any = @attr_any_stack[top_idx]
+              stack_state = @attr_any_stack[top_idx]
+              has_any = (stack_state & 1) != 0
               @pos          = end_pos + 1
               @tok_end      = end_pos + 1
               @node_type    = 15
               @cur_depth    = top_idx
               @self_closing = false
               @name_str     = expected
+              @name_colon   = stack_state >> 1
               @ns_resolved  = false
               @attr_has_any = has_any
               if has_any
@@ -1472,13 +1481,15 @@ module Nokogiri
         end
 
         closing_depth = @elem_depth
-        has_any = @attr_any_stack[top_idx]
+        stack_state = @attr_any_stack[top_idx]
+        has_any = (stack_state & 1) != 0
         @pos               = pos
         @tok_end           = pos
         @node_type         = 15
         @cur_depth         = top_idx
         @self_closing      = false
         @name_str          = expected
+        @name_colon        = stack_state >> 1
         @ns_resolved       = false
         @attr_has_any      = has_any
         if has_any
@@ -1926,18 +1937,20 @@ module Nokogiri
 
       def resolve_qname_ns
         qn = name
-        pair = @qname_split[qn]
-        if pair
-          @prefix_str = pair[0]
-          @local_str  = pair[1]
+        colon = @name_colon
+        if colon >= 0
+          pair = @qname_split[qn]
+          if pair
+            @prefix_str = pair[0]
+            @local_str  = pair[1]
+          else
+            prefix = -qn.byteslice(0, colon)
+            local = -qn.byteslice(colon + 1, qn.bytesize - colon - 1)
+            @qname_split[qn] = [prefix, local]
+            @prefix_str = prefix
+            @local_str  = local
+          end
           @ns_uri_str = lookup_ns_uri(@prefix_str)
-        elsif (colon = qn.byteindex(":"))
-          p = -qn.byteslice(0, colon)
-          l = -qn.byteslice(colon + 1, qn.bytesize - colon - 1)
-          @qname_split[qn] = [p, l]
-          @prefix_str = p
-          @local_str  = l
-          @ns_uri_str = lookup_ns_uri(p)
         else
           @prefix_str = nil
           @local_str  = qn
@@ -2102,7 +2115,7 @@ module Nokogiri
 
         val = src.byteslice(vs, qend - vs)
         if val.byteindex("\r") || val.byteindex("\n") || val.byteindex("\t")
-          val = val.gsub("\r\n", " ")
+          val.gsub!("\r\n", " ")
           val.tr!("\r\n\t", "   ")
         end
         if val.byteindex("&")
@@ -2114,7 +2127,8 @@ module Nokogiri
       # Single-allocation text entity & CR decoder directly over @str[@val_start, @val_len]!
       def decode_text_value_slow
         if @val_has_cr
-          s = @str.byteslice(@val_start, @val_len).gsub("\r\n", "\n")
+          s = @str.byteslice(@val_start, @val_len)
+          s.gsub!("\r\n", "\n")
           s.tr!("\r", "\n") if s.byteindex("\r")
           @val_has_amp ? decode_entities_span_strict(s, 0, s.bytesize, 0) : s
         else

@@ -355,43 +355,47 @@ module Nokogiri
         end
 
         def in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
-          case tag_id
-          when TAG_HTML
+          if tag_id == TAG_HTML
             parse_error("Unexpected html start tag. #{open_tags_summary}", line, col)
             if !has_open_tag?(TAG_TEMPLATE) && !@open_nodes.empty?
               merge_missing_attributes(@open_nodes[0], attrs, attr_len)
             end
-          when TAG_BASE, TAG_BASEFONT, TAG_BGSOUND, TAG_LINK, TAG_META, TAG_NOFRAMES, TAG_SCRIPT, TAG_STYLE, TAG_TEMPLATE, TAG_TITLE
+          elsif tag_id == TAG_BASE || tag_id == TAG_BASEFONT || tag_id == TAG_BGSOUND || tag_id == TAG_LINK || tag_id == TAG_META ||
+              tag_id == TAG_NOFRAMES || tag_id == TAG_SCRIPT || tag_id == TAG_STYLE || tag_id == TAG_TEMPLATE || tag_id == TAG_TITLE
             process_start_tag_in_mode(MODE_IN_HEAD, tag_id, name, self_closing, attrs, attr_len, line, col)
-          when TAG_BODY
+          elsif tag_id == TAG_BODY
             parse_error("Unexpected body start tag. #{open_tags_summary}", line, col)
             if @open_nodes.length > 1 && !has_open_tag?(TAG_TEMPLATE)
               merge_missing_attributes(@open_nodes[1], attrs, attr_len)
               @frameset_ok = false
             end
-          when TAG_FRAMESET
+          elsif tag_id == TAG_FRAMESET
             parse_error("Start tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
             if @frameset_ok
               in_body_frameset(line, col)
             end
-          when TAG_ADDRESS, TAG_ARTICLE, TAG_ASIDE, TAG_BLOCKQUOTE, TAG_CENTER, TAG_DETAILS, TAG_DIALOG, TAG_DIR,
-               TAG_DIV, TAG_DL, TAG_FIELDSET, TAG_FIGCAPTION, TAG_FIGURE, TAG_FOOTER, TAG_HEADER, TAG_HGROUP,
-               TAG_MAIN, TAG_MENU, TAG_NAV, TAG_OL, TAG_P, TAG_SEARCH, TAG_SECTION, TAG_SUMMARY, TAG_UL
+          elsif tag_id == TAG_ADDRESS || tag_id == TAG_ARTICLE || tag_id == TAG_ASIDE || tag_id == TAG_BLOCKQUOTE ||
+              tag_id == TAG_CENTER || tag_id == TAG_DETAILS || tag_id == TAG_DIALOG || tag_id == TAG_DIR || tag_id == TAG_DIV ||
+              tag_id == TAG_DL || tag_id == TAG_FIELDSET || tag_id == TAG_FIGCAPTION || tag_id == TAG_FIGURE || tag_id == TAG_FOOTER ||
+              tag_id == TAG_HEADER || tag_id == TAG_HGROUP || tag_id == TAG_MAIN || tag_id == TAG_MENU || tag_id == TAG_NAV ||
+              tag_id == TAG_OL || tag_id == TAG_P || tag_id == TAG_SEARCH || tag_id == TAG_SECTION || tag_id == TAG_SUMMARY ||
+              tag_id == TAG_UL
             close_p_element(line, col) if in_button_scope?(TAG_P)
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_H1, TAG_H2, TAG_H3, TAG_H4, TAG_H5, TAG_H6
+          elsif tag_id == TAG_H1 || tag_id == TAG_H2 || tag_id == TAG_H3 || tag_id == TAG_H4 || tag_id == TAG_H5 ||
+              tag_id == TAG_H6
             close_p_element(line, col) if in_button_scope?(TAG_P)
             if current_ns == NS_HTML && current_tag >= TAG_H1 && current_tag <= TAG_H6
               parse_error("Nested heading start tag '#{name}'. #{open_tags_summary}", line, col)
               pop_open_element
             end
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_PRE, TAG_LISTING
+          elsif tag_id == TAG_PRE || tag_id == TAG_LISTING
             close_p_element(line, col) if in_button_scope?(TAG_P)
             insert_html_element(tag_id, name, attrs, attr_len, line)
             @strip_leading_lf = true
             @frameset_ok = false
-          when TAG_FORM
+          elsif tag_id == TAG_FORM
             if @form_element && !has_open_tag?(TAG_TEMPLATE)
               parse_error("Form start tag isn't allowed here. #{open_tags_summary}", line, col)
               return
@@ -399,22 +403,22 @@ module Nokogiri
             close_p_element(line, col) if in_button_scope?(TAG_P)
             form = insert_html_element(tag_id, name, attrs, attr_len, line)
             @form_element = form unless has_open_tag?(TAG_TEMPLATE)
-          when TAG_LI
+          elsif tag_id == TAG_LI
             @frameset_ok = false
             close_list_item_start(TAG_LI, line, col)
             close_p_element(line, col) if in_button_scope?(TAG_P)
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_DD, TAG_DT
+          elsif tag_id == TAG_DD || tag_id == TAG_DT
             @frameset_ok = false
             close_list_item_start(tag_id, line, col)
             close_p_element(line, col) if in_button_scope?(TAG_P)
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_PLAINTEXT
+          elsif tag_id == TAG_PLAINTEXT
             close_p_element(line, col) if in_button_scope?(TAG_P)
             insert_html_element(tag_id, name, attrs, attr_len, line)
             @frameset_ok = false
             @tokenizer.state = Tokenizer::STATE_PLAINTEXT
-          when TAG_BUTTON
+          elsif tag_id == TAG_BUTTON
             if in_scope?(TAG_BUTTON)
               parse_error("Nested button start tag. #{open_tags_summary}", line, col)
               generate_implied_end_tags
@@ -423,7 +427,7 @@ module Nokogiri
             reconstruct_active_formatting_elements unless @afe.empty?
             insert_html_element(tag_id, name, attrs, attr_len, line)
             @frameset_ok = false
-          when TAG_A
+          elsif tag_id == TAG_A
             existing = last_afe_index(TAG_A, "a")
             if existing >= 0
               parse_error("Nested a start tag. #{open_tags_summary}", line, col)
@@ -439,7 +443,9 @@ module Nokogiri
             reconstruct_active_formatting_elements unless @afe.empty?
             node = insert_html_element(tag_id, name, attrs, attr_len, line)
             push_afe(node, tag_id, name, attrs, attr_len)
-          when TAG_B, TAG_BIG, TAG_CODE, TAG_EM, TAG_FONT, TAG_I, TAG_NOBR, TAG_S, TAG_SMALL, TAG_STRIKE, TAG_STRONG, TAG_TT, TAG_U
+          elsif tag_id == TAG_B || tag_id == TAG_BIG || tag_id == TAG_CODE || tag_id == TAG_EM || tag_id == TAG_FONT ||
+              tag_id == TAG_I || tag_id == TAG_NOBR || tag_id == TAG_S || tag_id == TAG_SMALL || tag_id == TAG_STRIKE ||
+              tag_id == TAG_STRONG || tag_id == TAG_TT || tag_id == TAG_U
             if tag_id == TAG_NOBR && in_scope?(TAG_NOBR)
               parse_error("Nested nobr start tag. #{open_tags_summary}", line, col)
               run_adoption_agency(TAG_NOBR, "nobr", line, col)
@@ -447,83 +453,84 @@ module Nokogiri
             reconstruct_active_formatting_elements unless @afe.empty?
             node = insert_html_element(tag_id, name, attrs, attr_len, line)
             push_afe(node, tag_id, name, attrs, attr_len)
-          when TAG_APPLET, TAG_MARQUEE, TAG_OBJECT
+          elsif tag_id == TAG_APPLET || tag_id == TAG_MARQUEE || tag_id == TAG_OBJECT
             reconstruct_active_formatting_elements unless @afe.empty?
             insert_html_element(tag_id, name, attrs, attr_len, line)
             push_afe_marker
             @frameset_ok = false
-          when TAG_TABLE
+          elsif tag_id == TAG_TABLE
             close_p_element(line, col) if @quirks_mode != QUIRKS && in_button_scope?(TAG_P)
             insert_html_element(tag_id, name, attrs, attr_len, line)
             @frameset_ok = false
             @mode = MODE_IN_TABLE
-          when TAG_AREA, TAG_BR, TAG_EMBED, TAG_IMG, TAG_KEYGEN, TAG_WBR
+          elsif tag_id == TAG_AREA || tag_id == TAG_BR || tag_id == TAG_EMBED || tag_id == TAG_IMG || tag_id == TAG_KEYGEN ||
+              tag_id == TAG_WBR
             reconstruct_active_formatting_elements unless @afe.empty?
             insert_html_element(tag_id, name, attrs, attr_len, line)
             pop_open_element
             acknowledge_self_closing!
             @frameset_ok = false
-          when TAG_INPUT
+          elsif tag_id == TAG_INPUT
             reconstruct_active_formatting_elements unless @afe.empty?
             insert_html_element(tag_id, name, attrs, attr_len, line)
             pop_open_element
             acknowledge_self_closing!
             @frameset_ok = false unless input_type_hidden?(attrs, attr_len)
-          when TAG_PARAM, TAG_SOURCE, TAG_TRACK
+          elsif tag_id == TAG_PARAM || tag_id == TAG_SOURCE || tag_id == TAG_TRACK
             insert_html_element(tag_id, name, attrs, attr_len, line)
             pop_open_element
             acknowledge_self_closing!
-          when TAG_HR
+          elsif tag_id == TAG_HR
             close_p_element(line, col) if in_button_scope?(TAG_P)
             insert_html_element(tag_id, name, attrs, attr_len, line)
             pop_open_element
             acknowledge_self_closing!
             @frameset_ok = false
-          when TAG_IMAGE
+          elsif tag_id == TAG_IMAGE
             parse_error("Start tag 'image' is an alias for img", line, col)
             in_body_start_tag(TAG_IMG, "img", self_closing, attrs, attr_len, line, col)
-          when TAG_TEXTAREA
+          elsif tag_id == TAG_TEXTAREA
             insert_html_element(tag_id, name, attrs, attr_len, line)
             @strip_leading_lf = true
             @tokenizer.state = Tokenizer::STATE_RCDATA
             @original_mode = @mode
             @frameset_ok = false
             @mode = MODE_TEXT
-          when TAG_XMP
+          elsif tag_id == TAG_XMP
             close_p_element(line, col) if in_button_scope?(TAG_P)
             reconstruct_active_formatting_elements unless @afe.empty?
             @frameset_ok = false
             parse_generic_rawtext(tag_id, name, attrs, attr_len, line, false)
-          when TAG_IFRAME
+          elsif tag_id == TAG_IFRAME
             @frameset_ok = false
             parse_generic_rawtext(tag_id, name, attrs, attr_len, line, false)
-          when TAG_NOEMBED, TAG_NOFRAMES
+          elsif tag_id == TAG_NOEMBED || tag_id == TAG_NOFRAMES
             parse_generic_rawtext(tag_id, name, attrs, attr_len, line, false)
-          when TAG_NOSCRIPT
+          elsif tag_id == TAG_NOSCRIPT
             if @scripting
               parse_generic_rawtext(tag_id, name, attrs, attr_len, line, false)
             else
               process_any_other_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when TAG_SELECT
+          elsif tag_id == TAG_SELECT
             reconstruct_active_formatting_elements unless @afe.empty?
             insert_html_element(tag_id, name, attrs, attr_len, line)
             @frameset_ok = false
             @mode = select_in_table_context? ? MODE_IN_SELECT_IN_TABLE : MODE_IN_SELECT
-          when TAG_OPTGROUP
+          elsif tag_id == TAG_OPTGROUP
             pop_current_option_group if current_tag == TAG_OPTGROUP && current_ns == NS_HTML
             pop_current_option if current_tag == TAG_OPTION && current_ns == NS_HTML
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_OPTION
+          elsif tag_id == TAG_OPTION
             pop_current_option if current_tag == TAG_OPTION && current_ns == NS_HTML
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_RB, TAG_RTC
+          elsif tag_id == TAG_RB || tag_id == TAG_RTC
             if in_scope?(TAG_RUBY)
               generate_implied_end_tags
               parse_error("Unexpected open element before #{name}. #{open_tags_summary}", line, col) unless current_tag == TAG_RUBY && current_ns == NS_HTML
             end
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_RP, TAG_RT
+          elsif tag_id == TAG_RP || tag_id == TAG_RT
             if in_scope?(TAG_RUBY)
               generate_implied_end_tags(TAG_RTC)
               if current_ns != NS_HTML || (current_tag != TAG_RUBY && current_tag != TAG_RTC)
@@ -531,7 +538,7 @@ module Nokogiri
               end
             end
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_MATH
+          elsif tag_id == TAG_MATH
             reconstruct_active_formatting_elements unless @afe.empty?
             node = create_element_for_token(tag_id, name, attrs, attr_len, NS_MATHML, line)
             insert_element_node(node, tag_id, NS_MATHML)
@@ -539,7 +546,7 @@ module Nokogiri
               acknowledge_self_closing!
               pop_open_element
             end
-          when TAG_SVG
+          elsif tag_id == TAG_SVG
             reconstruct_active_formatting_elements unless @afe.empty?
             node = create_element_for_token(tag_id, name, attrs, attr_len, NS_SVG, line)
             insert_element_node(node, tag_id, NS_SVG)
@@ -547,7 +554,9 @@ module Nokogiri
               acknowledge_self_closing!
               pop_open_element
             end
-          when TAG_CAPTION, TAG_COL, TAG_COLGROUP, TAG_FRAME, TAG_HEAD, TAG_TBODY, TAG_TD, TAG_TFOOT, TAG_TH, TAG_THEAD, TAG_TR
+          elsif tag_id == TAG_CAPTION || tag_id == TAG_COL || tag_id == TAG_COLGROUP || tag_id == TAG_FRAME || tag_id == TAG_HEAD ||
+              tag_id == TAG_TBODY || tag_id == TAG_TD || tag_id == TAG_TFOOT || tag_id == TAG_TH || tag_id == TAG_THEAD ||
+              tag_id == TAG_TR
             parse_error("Start tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
           else
             process_any_other_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
@@ -555,17 +564,16 @@ module Nokogiri
         end
 
         def in_body_end_tag(tag_id, name, line, col)
-          case tag_id
-          when TAG_TEMPLATE
+          if tag_id == TAG_TEMPLATE
             process_end_tag_in_mode(MODE_IN_HEAD, tag_id, name, line, col)
-          when TAG_BODY
+          elsif tag_id == TAG_BODY
             unless in_scope?(TAG_BODY)
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               return
             end
             check_body_end_stack(line, col)
             @mode = MODE_AFTER_BODY
-          when TAG_HTML
+          elsif tag_id == TAG_HTML
             if in_scope?(TAG_BODY)
               check_body_end_stack(line, col)
               @mode = MODE_AFTER_BODY
@@ -573,12 +581,14 @@ module Nokogiri
             else
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
             end
-          when TAG_ADDRESS, TAG_ARTICLE, TAG_ASIDE, TAG_BLOCKQUOTE, TAG_BUTTON, TAG_CENTER, TAG_DETAILS, TAG_DIALOG,
-               TAG_DIR, TAG_DIV, TAG_DL, TAG_FIELDSET, TAG_FIGCAPTION, TAG_FIGURE, TAG_FOOTER, TAG_HEADER,
-               TAG_HGROUP, TAG_LISTING, TAG_MAIN, TAG_MENU, TAG_NAV, TAG_OL, TAG_PRE, TAG_SEARCH, TAG_SECTION,
-               TAG_SUMMARY, TAG_UL
+          elsif tag_id == TAG_ADDRESS || tag_id == TAG_ARTICLE || tag_id == TAG_ASIDE || tag_id == TAG_BLOCKQUOTE ||
+              tag_id == TAG_BUTTON || tag_id == TAG_CENTER || tag_id == TAG_DETAILS || tag_id == TAG_DIALOG || tag_id == TAG_DIR ||
+              tag_id == TAG_DIV || tag_id == TAG_DL || tag_id == TAG_FIELDSET || tag_id == TAG_FIGCAPTION || tag_id == TAG_FIGURE ||
+              tag_id == TAG_FOOTER || tag_id == TAG_HEADER || tag_id == TAG_HGROUP || tag_id == TAG_LISTING || tag_id == TAG_MAIN ||
+              tag_id == TAG_MENU || tag_id == TAG_NAV || tag_id == TAG_OL || tag_id == TAG_PRE || tag_id == TAG_SEARCH ||
+              tag_id == TAG_SECTION || tag_id == TAG_SUMMARY || tag_id == TAG_UL
             end_tag_in_scope(tag_id, name, line, col)
-          when TAG_FORM
+          elsif tag_id == TAG_FORM
             if has_open_tag?(TAG_TEMPLATE)
               end_tag_in_scope(TAG_FORM, name, line, col)
             else
@@ -595,13 +605,13 @@ module Nokogiri
               index = stack_index_for_node(form)
               remove_stack_at(index) if index >= 0
             end
-          when TAG_P
+          elsif tag_id == TAG_P
             unless in_button_scope?(TAG_P)
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               insert_html_element(TAG_P, "p", nil, 0, line)
             end
             close_p_element(line, col)
-          when TAG_LI
+          elsif tag_id == TAG_LI
             unless in_list_item_scope?(TAG_LI)
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               return
@@ -609,7 +619,7 @@ module Nokogiri
             generate_implied_end_tags(TAG_LI)
             parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col) unless current_tag == TAG_LI && current_ns == NS_HTML
             pop_until_tag(TAG_LI)
-          when TAG_DD, TAG_DT
+          elsif tag_id == TAG_DD || tag_id == TAG_DT
             unless in_scope?(tag_id)
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               return
@@ -617,7 +627,8 @@ module Nokogiri
             generate_implied_end_tags(tag_id)
             parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col) unless current_tag == tag_id && current_ns == NS_HTML
             pop_until_tag(tag_id)
-          when TAG_H1, TAG_H2, TAG_H3, TAG_H4, TAG_H5, TAG_H6
+          elsif tag_id == TAG_H1 || tag_id == TAG_H2 || tag_id == TAG_H3 || tag_id == TAG_H4 || tag_id == TAG_H5 ||
+              tag_id == TAG_H6
             unless has_heading_in_scope?
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               return
@@ -627,11 +638,13 @@ module Nokogiri
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
             end
             pop_open_heading
-          when TAG_A, TAG_B, TAG_BIG, TAG_CODE, TAG_EM, TAG_FONT, TAG_I, TAG_NOBR, TAG_S, TAG_SMALL, TAG_STRIKE, TAG_STRONG, TAG_TT, TAG_U
+          elsif tag_id == TAG_A || tag_id == TAG_B || tag_id == TAG_BIG || tag_id == TAG_CODE || tag_id == TAG_EM ||
+              tag_id == TAG_FONT || tag_id == TAG_I || tag_id == TAG_NOBR || tag_id == TAG_S || tag_id == TAG_SMALL ||
+              tag_id == TAG_STRIKE || tag_id == TAG_STRONG || tag_id == TAG_TT || tag_id == TAG_U
             run_adoption_agency(tag_id, name, line, col)
-          when TAG_APPLET, TAG_MARQUEE, TAG_OBJECT
+          elsif tag_id == TAG_APPLET || tag_id == TAG_MARQUEE || tag_id == TAG_OBJECT
             end_tag_with_marker(tag_id, name, line, col)
-          when TAG_BR
+          elsif tag_id == TAG_BR
             parse_error("End tag 'br' is treated as a start tag. #{open_tags_summary}", line, col)
             in_body_start_tag(TAG_BR, "br", false, nil, 0, line, col)
           else

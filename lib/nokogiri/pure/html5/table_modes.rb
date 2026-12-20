@@ -144,44 +144,42 @@ module Nokogiri
             mode = @mode
           end
 
-          case mode
-          when MODE_IN_TABLE
-            case tag_id
-            when TAG_HTML
+          if mode == MODE_IN_TABLE
+            if tag_id == TAG_HTML
               process_start_tag_in_mode(MODE_IN_BODY, tag_id, name, self_closing, attrs, attr_len, line, col)
-            when TAG_CAPTION
+            elsif tag_id == TAG_CAPTION
               clear_stack_back_to_table_context
               push_afe_marker
               insert_html_element(tag_id, name, attrs, attr_len, line)
               @mode = MODE_IN_CAPTION
-            when TAG_COLGROUP
+            elsif tag_id == TAG_COLGROUP
               clear_stack_back_to_table_context
               insert_html_element(tag_id, name, attrs, attr_len, line)
               @mode = MODE_IN_COLGROUP
-            when TAG_COL
+            elsif tag_id == TAG_COL
               clear_stack_back_to_table_context
               insert_html_element(TAG_COLGROUP, "colgroup", nil, 0, line)
               @mode = MODE_IN_COLGROUP
               process_start_tag_in_mode(MODE_IN_COLGROUP, tag_id, name, self_closing, attrs, attr_len, line, col)
-            when TAG_TBODY, TAG_TFOOT, TAG_THEAD
+            elsif tag_id == TAG_TBODY || tag_id == TAG_TFOOT || tag_id == TAG_THEAD
               clear_stack_back_to_table_context
               insert_html_element(tag_id, name, attrs, attr_len, line)
               @mode = MODE_IN_TABLE_BODY
-            when TAG_TD, TAG_TH, TAG_TR
+            elsif tag_id == TAG_TD || tag_id == TAG_TH || tag_id == TAG_TR
               clear_stack_back_to_table_context
               insert_html_element(TAG_TBODY, "tbody", nil, 0, line)
               @mode = MODE_IN_TABLE_BODY
               process_start_tag_in_mode(MODE_IN_TABLE_BODY, tag_id, name, self_closing, attrs, attr_len, line, col)
-            when TAG_TABLE
+            elsif tag_id == TAG_TABLE
               parse_error("Start tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               if in_table_scope?(TAG_TABLE)
                 pop_until_tag(TAG_TABLE)
                 reset_insertion_mode
                 process_start_tag_in_mode(@mode, tag_id, name, self_closing, attrs, attr_len, line, col)
               end
-            when TAG_STYLE, TAG_SCRIPT, TAG_TEMPLATE
+            elsif tag_id == TAG_STYLE || tag_id == TAG_SCRIPT || tag_id == TAG_TEMPLATE
               process_start_tag_in_mode(MODE_IN_HEAD, tag_id, name, self_closing, attrs, attr_len, line, col)
-            when TAG_INPUT
+            elsif tag_id == TAG_INPUT
               if input_type_hidden?(attrs, attr_len)
                 parse_error("Start tag 'input' isn't allowed here. #{open_tags_summary}", line, col)
                 insert_html_element(tag_id, name, attrs, attr_len, line)
@@ -190,7 +188,7 @@ module Nokogiri
               else
                 foster_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
               end
-            when TAG_FORM
+            elsif tag_id == TAG_FORM
               if @form_element || has_open_tag?(TAG_TEMPLATE)
                 parse_error("Start tag 'form' isn't allowed here. #{open_tags_summary}", line, col)
               else
@@ -201,7 +199,7 @@ module Nokogiri
             else
               foster_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_IN_CAPTION
+          elsif mode == MODE_IN_CAPTION
             if table_structure_start?(tag_id)
               if in_table_scope?(TAG_CAPTION)
                 generate_implied_end_tags
@@ -216,15 +214,14 @@ module Nokogiri
             else
               process_start_tag_in_mode(MODE_IN_BODY, tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_IN_COLGROUP
-            case tag_id
-            when TAG_HTML
+          elsif mode == MODE_IN_COLGROUP
+            if tag_id == TAG_HTML
               process_start_tag_in_mode(MODE_IN_BODY, tag_id, name, self_closing, attrs, attr_len, line, col)
-            when TAG_COL
+            elsif tag_id == TAG_COL
               insert_html_element(tag_id, name, attrs, attr_len, line)
               pop_open_element
               acknowledge_self_closing!
-            when TAG_TEMPLATE
+            elsif tag_id == TAG_TEMPLATE
               process_start_tag_in_mode(MODE_IN_HEAD, tag_id, name, self_closing, attrs, attr_len, line, col)
             else
               if current_tag == TAG_COLGROUP && current_ns == NS_HTML
@@ -235,21 +232,21 @@ module Nokogiri
                 parse_error("Start tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
             end
-          when MODE_IN_TABLE_BODY
-            case tag_id
-            when TAG_HTML
+          elsif mode == MODE_IN_TABLE_BODY
+            if tag_id == TAG_HTML
               process_start_tag_in_mode(MODE_IN_BODY, tag_id, name, self_closing, attrs, attr_len, line, col)
-            when TAG_TR
+            elsif tag_id == TAG_TR
               clear_stack_back_to_table_body_context
               insert_html_element(tag_id, name, attrs, attr_len, line)
               @mode = MODE_IN_ROW
-            when TAG_TD, TAG_TH
+            elsif tag_id == TAG_TD || tag_id == TAG_TH
               parse_error("Start tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               clear_stack_back_to_table_body_context
               insert_html_element(TAG_TR, "tr", nil, 0, line)
               @mode = MODE_IN_ROW
               process_start_tag_in_mode(MODE_IN_ROW, tag_id, name, self_closing, attrs, attr_len, line, col)
-            when TAG_CAPTION, TAG_COL, TAG_COLGROUP, TAG_TBODY, TAG_TFOOT, TAG_THEAD
+            elsif tag_id == TAG_CAPTION || tag_id == TAG_COL || tag_id == TAG_COLGROUP || tag_id == TAG_TBODY || tag_id == TAG_TFOOT ||
+                tag_id == TAG_THEAD
               section = section_tag_on_stack
               if section != TAG_UNKNOWN && in_table_scope?(section)
                 clear_stack_back_to_table_body_context
@@ -262,16 +259,16 @@ module Nokogiri
             else
               process_start_tag_in_mode(MODE_IN_TABLE, tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_IN_ROW
-            case tag_id
-            when TAG_HTML
+          elsif mode == MODE_IN_ROW
+            if tag_id == TAG_HTML
               process_start_tag_in_mode(MODE_IN_BODY, tag_id, name, self_closing, attrs, attr_len, line, col)
-            when TAG_TD, TAG_TH
+            elsif tag_id == TAG_TD || tag_id == TAG_TH
               clear_stack_back_to_table_row_context
               insert_html_element(tag_id, name, attrs, attr_len, line)
               push_afe_marker
               @mode = MODE_IN_CELL
-            when TAG_CAPTION, TAG_COL, TAG_COLGROUP, TAG_TBODY, TAG_TFOOT, TAG_THEAD, TAG_TR
+            elsif tag_id == TAG_CAPTION || tag_id == TAG_COL || tag_id == TAG_COLGROUP || tag_id == TAG_TBODY || tag_id == TAG_TFOOT ||
+                tag_id == TAG_THEAD || tag_id == TAG_TR
               if in_table_scope?(TAG_TR)
                 clear_stack_back_to_table_row_context
                 pop_open_element
@@ -283,7 +280,7 @@ module Nokogiri
             else
               process_start_tag_in_mode(MODE_IN_TABLE, tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_IN_CELL
+          elsif mode == MODE_IN_CELL
             if table_structure_start?(tag_id)
               if in_table_scope?(TAG_TD) || in_table_scope?(TAG_TH)
                 close_cell(line, col)
@@ -305,26 +302,25 @@ module Nokogiri
             mode = @mode
           end
 
-          case mode
-          when MODE_IN_TABLE
-            case tag_id
-            when TAG_TABLE
+          if mode == MODE_IN_TABLE
+            if tag_id == TAG_TABLE
               if in_table_scope?(TAG_TABLE)
                 pop_until_tag(TAG_TABLE)
                 reset_insertion_mode
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TEMPLATE
+            elsif tag_id == TAG_TEMPLATE
               process_end_tag_in_mode(MODE_IN_HEAD, tag_id, name, line, col)
-            when TAG_BODY, TAG_CAPTION, TAG_COL, TAG_COLGROUP, TAG_HTML, TAG_TBODY, TAG_TD, TAG_TFOOT, TAG_TH, TAG_THEAD, TAG_TR
+            elsif tag_id == TAG_BODY || tag_id == TAG_CAPTION || tag_id == TAG_COL || tag_id == TAG_COLGROUP || tag_id == TAG_HTML ||
+                tag_id == TAG_TBODY || tag_id == TAG_TD || tag_id == TAG_TFOOT || tag_id == TAG_TH || tag_id == TAG_THEAD ||
+                tag_id == TAG_TR
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
             else
               foster_end_tag(tag_id, name, line, col)
             end
-          when MODE_IN_CAPTION
-            case tag_id
-            when TAG_CAPTION
+          elsif mode == MODE_IN_CAPTION
+            if tag_id == TAG_CAPTION
               if in_table_scope?(TAG_CAPTION)
                 generate_implied_end_tags
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col) unless current_tag == TAG_CAPTION && current_ns == NS_HTML
@@ -334,7 +330,7 @@ module Nokogiri
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TABLE
+            elsif tag_id == TAG_TABLE
               if in_table_scope?(TAG_CAPTION)
                 generate_implied_end_tags
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col) unless current_tag == TAG_CAPTION && current_ns == NS_HTML
@@ -345,25 +341,25 @@ module Nokogiri
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TEMPLATE
+            elsif tag_id == TAG_TEMPLATE
               process_end_tag_in_mode(MODE_IN_HEAD, tag_id, name, line, col)
-            when TAG_BODY, TAG_COL, TAG_COLGROUP, TAG_HTML, TAG_TBODY, TAG_TD, TAG_TFOOT, TAG_TH, TAG_THEAD, TAG_TR
+            elsif tag_id == TAG_BODY || tag_id == TAG_COL || tag_id == TAG_COLGROUP || tag_id == TAG_HTML || tag_id == TAG_TBODY ||
+                tag_id == TAG_TD || tag_id == TAG_TFOOT || tag_id == TAG_TH || tag_id == TAG_THEAD || tag_id == TAG_TR
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
             else
               process_end_tag_in_mode(MODE_IN_BODY, tag_id, name, line, col)
             end
-          when MODE_IN_COLGROUP
-            case tag_id
-            when TAG_COLGROUP
+          elsif mode == MODE_IN_COLGROUP
+            if tag_id == TAG_COLGROUP
               if current_tag == TAG_COLGROUP && current_ns == NS_HTML
                 pop_open_element
                 @mode = MODE_IN_TABLE
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_COL
+            elsif tag_id == TAG_COL
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
-            when TAG_TEMPLATE
+            elsif tag_id == TAG_TEMPLATE
               process_end_tag_in_mode(MODE_IN_HEAD, tag_id, name, line, col)
             else
               if current_tag == TAG_COLGROUP && current_ns == NS_HTML
@@ -374,9 +370,8 @@ module Nokogiri
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
             end
-          when MODE_IN_TABLE_BODY
-            case tag_id
-            when TAG_TBODY, TAG_TFOOT, TAG_THEAD
+          elsif mode == MODE_IN_TABLE_BODY
+            if tag_id == TAG_TBODY || tag_id == TAG_TFOOT || tag_id == TAG_THEAD
               if in_table_scope?(tag_id)
                 clear_stack_back_to_table_body_context
                 pop_open_element
@@ -384,7 +379,7 @@ module Nokogiri
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TABLE
+            elsif tag_id == TAG_TABLE
               section = section_tag_on_stack
               if section != TAG_UNKNOWN && in_table_scope?(section)
                 clear_stack_back_to_table_body_context
@@ -394,16 +389,16 @@ module Nokogiri
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TEMPLATE
+            elsif tag_id == TAG_TEMPLATE
               process_end_tag_in_mode(MODE_IN_HEAD, tag_id, name, line, col)
-            when TAG_BODY, TAG_CAPTION, TAG_COL, TAG_COLGROUP, TAG_HTML, TAG_TD, TAG_TH, TAG_TR
+            elsif tag_id == TAG_BODY || tag_id == TAG_CAPTION || tag_id == TAG_COL || tag_id == TAG_COLGROUP || tag_id == TAG_HTML ||
+                tag_id == TAG_TD || tag_id == TAG_TH || tag_id == TAG_TR
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
             else
               process_end_tag_in_mode(MODE_IN_TABLE, tag_id, name, line, col)
             end
-          when MODE_IN_ROW
-            case tag_id
-            when TAG_TR
+          elsif mode == MODE_IN_ROW
+            if tag_id == TAG_TR
               if in_table_scope?(TAG_TR)
                 clear_stack_back_to_table_row_context
                 pop_open_element
@@ -411,7 +406,7 @@ module Nokogiri
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TABLE
+            elsif tag_id == TAG_TABLE
               if in_table_scope?(TAG_TR)
                 clear_stack_back_to_table_row_context
                 pop_open_element
@@ -420,7 +415,7 @@ module Nokogiri
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TBODY, TAG_TFOOT, TAG_THEAD
+            elsif tag_id == TAG_TBODY || tag_id == TAG_TFOOT || tag_id == TAG_THEAD
               if in_table_scope?(tag_id)
                 if in_table_scope?(TAG_TR)
                   clear_stack_back_to_table_row_context
@@ -433,16 +428,16 @@ module Nokogiri
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TEMPLATE
+            elsif tag_id == TAG_TEMPLATE
               process_end_tag_in_mode(MODE_IN_HEAD, tag_id, name, line, col)
-            when TAG_BODY, TAG_CAPTION, TAG_COL, TAG_COLGROUP, TAG_HTML, TAG_TD, TAG_TH
+            elsif tag_id == TAG_BODY || tag_id == TAG_CAPTION || tag_id == TAG_COL || tag_id == TAG_COLGROUP || tag_id == TAG_HTML ||
+                tag_id == TAG_TD || tag_id == TAG_TH
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
             else
               process_end_tag_in_mode(MODE_IN_TABLE, tag_id, name, line, col)
             end
-          when MODE_IN_CELL
-            case tag_id
-            when TAG_TD, TAG_TH
+          elsif mode == MODE_IN_CELL
+            if tag_id == TAG_TD || tag_id == TAG_TH
               if in_table_scope?(tag_id)
                 generate_implied_end_tags
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col) unless current_tag == tag_id && current_ns == NS_HTML
@@ -452,16 +447,16 @@ module Nokogiri
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TABLE, TAG_TBODY, TAG_TFOOT, TAG_THEAD, TAG_TR
+            elsif tag_id == TAG_TABLE || tag_id == TAG_TBODY || tag_id == TAG_TFOOT || tag_id == TAG_THEAD || tag_id == TAG_TR
               if in_table_scope?(tag_id)
                 close_cell(line, col)
                 process_end_tag_in_mode(MODE_IN_ROW, tag_id, name, line, col)
               else
                 parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
               end
-            when TAG_TEMPLATE
+            elsif tag_id == TAG_TEMPLATE
               process_end_tag_in_mode(MODE_IN_HEAD, tag_id, name, line, col)
-            when TAG_BODY, TAG_CAPTION, TAG_COL, TAG_COLGROUP, TAG_HTML
+            elsif tag_id == TAG_BODY || tag_id == TAG_CAPTION || tag_id == TAG_COL || tag_id == TAG_COLGROUP || tag_id == TAG_HTML
               parse_error("End tag '#{name}' isn't allowed here. #{open_tags_summary}", line, col)
             else
               process_end_tag_in_mode(MODE_IN_BODY, tag_id, name, line, col)

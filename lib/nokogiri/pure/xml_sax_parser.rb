@@ -192,7 +192,9 @@ module Nokogiri
         fire_start_document unless @doc_started
 
         unless @stopped
-          scan_loop_memory
+          while @pos < @len && !@stopped
+            scan_loop_memory
+          end
         end
 
         finish_document
@@ -292,7 +294,9 @@ module Nokogiri
         end
 
         unless @stopped
-          scan_loop_stream(last_chunk)
+          while @pos < @len && !@stopped
+            break if scan_loop_stream(last_chunk) != 1
+          end
         end
 
         if @pos > 0
@@ -673,9 +677,12 @@ module Nokogiri
         str = @str
         len = @len
         table = CHAR_CLASS
+        budget = 256
 
         while @pos < len
-          return if @stopped
+          return nil if @stopped
+          budget -= 1
+          return nil if budget < 0
 
           pos = @pos
           b = str.getbyte(pos)
@@ -765,7 +772,8 @@ module Nokogiri
                   @next_cr = str.byteindex("\r", pos) || len
                 end
                 if @next_cr < text_end
-                  raw = str.byteslice(pos, text_end - pos).gsub("\r\n", "\n")
+                  raw = str.byteslice(pos, text_end - pos)
+                  raw.gsub!("\r\n", "\n")
                   raw.tr!("\r", "\n") if raw.byteindex("\r")
                   @handler.characters(raw)
                 else
@@ -782,9 +790,12 @@ module Nokogiri
         str = @str
         len = @len
         table = CHAR_CLASS
+        budget = 256
 
         while @pos < len
-          return if @stopped
+          return 0 if @stopped
+          budget -= 1
+          return 1 if budget < 0
 
           pos = @pos
           b = str.getbyte(pos)
@@ -908,7 +919,8 @@ module Nokogiri
                 emit_text_span_with_entities(pos, text_end, @next_cr < text_end)
               elsif @cb_chars
                 if @next_cr < text_end
-                  raw = str.byteslice(pos, text_end - pos).gsub("\r\n", "\n")
+                  raw = str.byteslice(pos, text_end - pos)
+                  raw.gsub!("\r\n", "\n")
                   raw.tr!("\r", "\n") if raw.byteindex("\r")
                   @handler.characters(raw)
                 else
@@ -1064,10 +1076,12 @@ module Nokogiri
         # Inlined element name scan + 7-bit Fixnum packing (0 method calls, 0 @pos stores!)
         ns = pos
         key1 = 1
+        qname_colon = -1
         ascii = true
         while pos < len
           nb = str.getbyte(pos)
           break unless (nb >= 97 && nb <= 122) || (table[nb] & MASK_NAME_CHAR) != 0
+          qname_colon = pos - ns if qname_colon < 0 && nb == 58
           if nb >= 128
             ascii = false
           elsif pos - ns < 8
@@ -1161,10 +1175,12 @@ module Nokogiri
           # Inlined attribute name scan + 7-bit Fixnum packing!
           ans = pos
           akey1 = 1
+          attr_colon = -1
           aascii = true
           while pos < len
             ab = str.getbyte(pos)
             break unless (ab >= 97 && ab <= 122) || (table[ab] & MASK_NAME_CHAR) != 0
+            attr_colon = pos - ans if attr_colon < 0 && ab == 58
             if ab >= 128
               aascii = false
             elsif pos - ans < 8
@@ -1285,7 +1301,7 @@ module Nokogiri
           elsif fast_v1
             (v1_attrs ||= []) << [attr_qname, val]
           elsif @cb_start_ns
-            pending_attrs << attr_qname << val
+            pending_attrs << attr_qname << val << attr_colon
           end
         end
 
@@ -1314,24 +1330,21 @@ module Nokogiri
           return
         end
 
-        dispatch_start_tag_ns(qname, pending_attrs, pending_ns, ns_pushed, self_closing, new_depth)
+        dispatch_start_tag_ns(qname, qname_colon, pending_attrs, pending_ns, ns_pushed, self_closing, new_depth)
       end
 
-      def dispatch_start_tag_ns(qname, pending_attrs, pending_ns, ns_pushed, self_closing, new_depth)
+      def dispatch_start_tag_ns(qname, qname_colon, pending_attrs, pending_ns, ns_pushed, self_closing, new_depth)
         if @cb_start_ns || @cb_end_ns
-          pair = @qname_split[qname]
-          if pair
-            elem_prefix = pair[0]
-            elem_local  = pair[1]
-            elem_uri    = lookup_ns_uri(elem_prefix)
-            if elem_uri.nil?
-              record_error("Namespace prefix #{elem_prefix} on #{elem_local} is not defined")
-              return if @stopped
+          if qname_colon >= 0
+            pair = @qname_split[qname]
+            if pair
+              elem_prefix = pair[0]
+              elem_local  = pair[1]
+            else
+              elem_prefix = -qname.byteslice(0, qname_colon)
+              elem_local  = -qname.byteslice(qname_colon + 1, qname.bytesize - qname_colon - 1)
+              @qname_split[qname] = [elem_prefix, elem_local]
             end
-          elsif (colon = qname.byteindex(":"))
-            elem_prefix = -qname.byteslice(0, colon)
-            elem_local  = -qname.byteslice(colon + 1, qname.bytesize - colon - 1)
-            @qname_split[qname] = [elem_prefix, elem_local]
             elem_uri = lookup_ns_uri(elem_prefix)
             if elem_uri.nil?
               record_error("Namespace prefix #{elem_prefix} on #{elem_local} is not defined")
@@ -1368,29 +1381,30 @@ module Nokogiri
           attr_arr = if alen == 0
             EMPTY_ARR
           else
-            arr = Array.new(alen >> 1)
+            arr = Array.new(alen / 3)
             qsplit = @qname_split
             pi = 0
             ai = 0
             while pi < alen
               aq = pending_attrs[pi]
               av = pending_attrs[pi + 1]
-              apair = qsplit[aq]
-              if apair
-                ap = apair[0]
-                al = apair[1]
-                au = lookup_ns_uri(ap)
-                arr[ai] = ATTR_STRUCT.new(al, ap, au, av)
-              elsif (acolon = aq.byteindex(":"))
-                ap = -aq.byteslice(0, acolon)
-                al = -aq.byteslice(acolon + 1, aq.bytesize - acolon - 1)
-                qsplit[aq] = [ap, al]
+              acolon = pending_attrs[pi + 2]
+              if acolon >= 0
+                apair = qsplit[aq]
+                if apair
+                  ap = apair[0]
+                  al = apair[1]
+                else
+                  ap = -aq.byteslice(0, acolon)
+                  al = -aq.byteslice(acolon + 1, aq.bytesize - acolon - 1)
+                  qsplit[aq] = [ap, al]
+                end
                 au = lookup_ns_uri(ap)
                 arr[ai] = ATTR_STRUCT.new(al, ap, au, av)
               else
                 arr[ai] = ATTR_STRUCT.new(aq, nil, nil, av)
               end
-              pi += 2
+              pi += 3
               ai += 1
             end
             arr
@@ -1422,7 +1436,7 @@ module Nokogiri
         return val if val.empty?
 
         if val.byteindex("\r") || val.byteindex("\n") || val.byteindex("\t")
-          val = val.gsub("\r\n", " ")
+          val.gsub!("\r\n", " ")
           val.tr!("\r\n\t", "   ")
         end
 
@@ -1654,7 +1668,8 @@ module Nokogiri
       # --- Zero-Extra-Alloc Entities in Text (decodes directly from @str[span_start...span_end]!) ---
       def emit_text_span_with_entities(span_start, span_end, has_cr)
         if has_cr
-          raw = @str.byteslice(span_start, span_end - span_start).gsub("\r\n", "\n")
+          raw = @str.byteslice(span_start, span_end - span_start)
+          raw.gsub!("\r\n", "\n")
           raw.tr!("\r", "\n") if raw.byteindex("\r")
           emit_entities_from_buf(raw, 0, raw.bytesize)
         else
@@ -1823,7 +1838,7 @@ module Nokogiri
 
         if @cb_comment && content
           if @next_cr < close && content.byteindex("\r")
-            content = content.gsub("\r\n", "\n")
+            content.gsub!("\r\n", "\n")
             content.tr!("\r", "\n") if content.byteindex("\r")
           end
           @handler.comment(content)
@@ -1845,7 +1860,7 @@ module Nokogiri
 
         if @cb_cdata && content
           if @next_cr < close && content.byteindex("\r")
-            content = content.gsub("\r\n", "\n")
+            content.gsub!("\r\n", "\n")
             content.tr!("\r", "\n") if content.byteindex("\r")
           end
           @handler.cdata_block(content)

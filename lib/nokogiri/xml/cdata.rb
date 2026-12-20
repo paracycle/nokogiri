@@ -18,7 +18,7 @@ module Nokogiri
             end
             content = content.to_str
           end
-          node = allocate
+          node = equal?(CDATA) ? CDATA.allocate : allocate
           node._init_node(doc, Node::CDATA_SECTION_NODE, "#cdata-section", content, 0)
           node.send(:initialize, doc, content, *rest)
           doc.decorate(node) if doc._has_decorators?
@@ -27,7 +27,7 @@ module Nokogiri
         end
 
         def _fast_new(doc, content, line)
-          node = allocate
+          node = CDATA.allocate
           node._init_node(doc, Node::CDATA_SECTION_NODE, "#cdata-section", content, line)
           node
         end

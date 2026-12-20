@@ -11,7 +11,7 @@ module Nokogiri
       attr_accessor :document
 
       def self._from_array(document, arr)
-        ns = allocate
+        ns = equal?(NodeSet) ? NodeSet.allocate : allocate
         ns._init_from_array(document, arr)
         document.decorate(ns) if document && document._has_decorators?
         ns

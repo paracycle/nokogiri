@@ -310,17 +310,26 @@ module Nokogiri
           if ns == NS_HTML
             node = ElementClass._fast_new(@doc, name, line)
             if attr_len > 0
-              dst = Array.new(attr_len * 4)
-              i = 0
-              j = 0
-              limit = attr_len * 2
-              while i < limit
-                dst[j] = attrs[i]
-                dst[j + 1] = attrs[i + 1]
-                i += 2
-                j += 4
+              if attr_len == 1
+                node._attrs = [attrs[0], attrs[1], nil, nil]
+              elsif attr_len == 2
+                node._attrs = [attrs[0], attrs[1], nil, nil, attrs[2], attrs[3], nil, nil]
+              elsif attr_len == 3
+                node._attrs = [attrs[0], attrs[1], nil, nil, attrs[2], attrs[3], nil, nil,
+                  attrs[4], attrs[5], nil, nil]
+              else
+                dst = Array.new(attr_len * 4)
+                i = 0
+                j = 0
+                limit = attr_len * 2
+                while i < limit
+                  dst[j] = attrs[i]
+                  dst[j + 1] = attrs[i + 1]
+                  i += 2
+                  j += 4
+                end
+                node._attrs = dst
               end
-              node._attrs = dst
             end
             return node
           end
@@ -383,17 +392,26 @@ module Nokogiri
           end
           node = ElementClass._fast_new(@doc, name, line)
           if attr_len > 0
-            dst = Array.new(attr_len * 4)
-            i = 0
-            j = 0
-            limit = attr_len * 2
-            while i < limit
-              dst[j] = attrs[i]
-              dst[j + 1] = attrs[i + 1]
-              i += 2
-              j += 4
+            if attr_len == 1
+              node._attrs = [attrs[0], attrs[1], nil, nil]
+            elsif attr_len == 2
+              node._attrs = [attrs[0], attrs[1], nil, nil, attrs[2], attrs[3], nil, nil]
+            elsif attr_len == 3
+              node._attrs = [attrs[0], attrs[1], nil, nil, attrs[2], attrs[3], nil, nil,
+                attrs[4], attrs[5], nil, nil]
+            else
+              dst = Array.new(attr_len * 4)
+              i = 0
+              j = 0
+              limit = attr_len * 2
+              while i < limit
+                dst[j] = attrs[i]
+                dst[j + 1] = attrs[i + 1]
+                i += 2
+                j += 4
+              end
+              node._attrs = dst
             end
-            node._attrs = dst
           end
           if depth == 0
             @doc._append_child_fast(node)
@@ -702,13 +720,12 @@ module Nokogiri
         protected
 
         def process_start_tag_in_mode(mode, tag_id, name, self_closing, attrs, attr_len, line, col = 1)
-          case mode
-          when MODE_INITIAL
+          if mode == MODE_INITIAL
             parse_error("missing-doctype", line, col)
             @quirks_mode = QUIRKS
             @mode = MODE_BEFORE_HTML
             process_start_tag_in_mode(@mode, tag_id, name, self_closing, attrs, attr_len, line, col)
-          when MODE_BEFORE_HTML
+          elsif mode == MODE_BEFORE_HTML
             if tag_id == TAG_HTML
               @root_html = insert_html_element(tag_id, name, attrs, attr_len, line)
               @mode = MODE_BEFORE_HEAD
@@ -717,7 +734,7 @@ module Nokogiri
               @mode = MODE_BEFORE_HEAD
               process_start_tag_in_mode(@mode, tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_BEFORE_HEAD
+          elsif mode == MODE_BEFORE_HEAD
             if tag_id == TAG_HTML
               in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
             elsif tag_id == TAG_HEAD
@@ -728,11 +745,11 @@ module Nokogiri
               @mode = MODE_IN_HEAD
               process_start_tag_in_mode(@mode, tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_IN_HEAD
+          elsif mode == MODE_IN_HEAD
             process_in_head_start(tag_id, name, attrs, attr_len, self_closing, line)
-          when MODE_IN_HEAD_NOSCRIPT
+          elsif mode == MODE_IN_HEAD_NOSCRIPT
             process_in_head_noscript_start(tag_id, name, attrs, attr_len, self_closing, line)
-          when MODE_AFTER_HEAD
+          elsif mode == MODE_AFTER_HEAD
             if tag_id == TAG_HTML
               in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
             elsif tag_id == TAG_BODY
@@ -765,16 +782,17 @@ module Nokogiri
               @mode = MODE_IN_BODY
               process_start_tag_in_mode(@mode, tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_IN_BODY
+          elsif mode == MODE_IN_BODY
             in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
-          when MODE_TEXT
+          elsif mode == MODE_TEXT
             parse_error("unexpected-token-in-text-mode", line, col)
             insert_character_str("<#{name}>", line)
-          when MODE_IN_TABLE, MODE_IN_TABLE_TEXT, MODE_IN_CAPTION, MODE_IN_COLGROUP, MODE_IN_TABLE_BODY, MODE_IN_ROW, MODE_IN_CELL
+          elsif mode == MODE_IN_TABLE || mode == MODE_IN_TABLE_TEXT || mode == MODE_IN_CAPTION || mode == MODE_IN_COLGROUP ||
+              mode == MODE_IN_TABLE_BODY || mode == MODE_IN_ROW || mode == MODE_IN_CELL
             table_start_tag(mode, tag_id, name, self_closing, attrs, attr_len, line, col)
-          when MODE_IN_SELECT
+          elsif mode == MODE_IN_SELECT
             process_select_start(tag_id, name, attrs, attr_len, self_closing, line)
-          when MODE_IN_SELECT_IN_TABLE
+          elsif mode == MODE_IN_SELECT_IN_TABLE
             if table_related_tag?(tag_id)
               parse_error("unexpected-table-element-in-select", line, col)
               pop_until_tag(TAG_SELECT)
@@ -783,9 +801,9 @@ module Nokogiri
             else
               process_select_start(tag_id, name, attrs, attr_len, self_closing, line)
             end
-          when MODE_IN_TEMPLATE
+          elsif mode == MODE_IN_TEMPLATE
             process_template_start(tag_id, name, attrs, attr_len, self_closing, line)
-          when MODE_AFTER_BODY
+          elsif mode == MODE_AFTER_BODY
             if tag_id == TAG_HTML
               in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
             else
@@ -793,9 +811,9 @@ module Nokogiri
               @mode = MODE_IN_BODY
               process_start_tag_in_mode(@mode, tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_IN_FRAMESET
+          elsif mode == MODE_IN_FRAMESET
             process_frameset_start(tag_id, name, attrs, attr_len, self_closing, line)
-          when MODE_AFTER_FRAMESET
+          elsif mode == MODE_AFTER_FRAMESET
             if tag_id == TAG_HTML
               in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
             elsif tag_id == TAG_NOFRAMES
@@ -803,7 +821,7 @@ module Nokogiri
             else
               parse_error("unexpected-token-after-frameset", line, col)
             end
-          when MODE_AFTER_AFTER_BODY
+          elsif mode == MODE_AFTER_AFTER_BODY
             if tag_id == TAG_HTML
               in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
             else
@@ -811,7 +829,7 @@ module Nokogiri
               @mode = MODE_IN_BODY
               process_start_tag_in_mode(@mode, tag_id, name, self_closing, attrs, attr_len, line, col)
             end
-          when MODE_AFTER_AFTER_FRAMESET
+          elsif mode == MODE_AFTER_AFTER_FRAMESET
             if tag_id == TAG_HTML
               in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, col)
             elsif tag_id == TAG_NOFRAMES
@@ -823,13 +841,12 @@ module Nokogiri
         end
 
         def process_end_tag_in_mode(mode, tag_id, name, line, col = 1)
-          case mode
-          when MODE_INITIAL
+          if mode == MODE_INITIAL
             parse_error("missing-doctype", line, col)
             @quirks_mode = QUIRKS
             @mode = MODE_BEFORE_HTML
             process_end_tag_in_mode(@mode, tag_id, name, line, col)
-          when MODE_BEFORE_HTML
+          elsif mode == MODE_BEFORE_HTML
             if tag_id == TAG_HEAD || tag_id == TAG_BODY || tag_id == TAG_HTML || tag_id == TAG_BR
               @root_html = insert_html_element(TAG_HTML, "html", nil, 0, line)
               @mode = MODE_BEFORE_HEAD
@@ -837,7 +854,7 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-before-html", line, col)
             end
-          when MODE_BEFORE_HEAD
+          elsif mode == MODE_BEFORE_HEAD
             if tag_id == TAG_HEAD
               @head_element = insert_html_element(TAG_HEAD, "head", nil, 0, line)
               @mode = MODE_IN_HEAD
@@ -852,7 +869,7 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-before-head", line, col)
             end
-          when MODE_IN_HEAD
+          elsif mode == MODE_IN_HEAD
             if tag_id == TAG_HEAD
               pop_open_element
               @mode = MODE_AFTER_HEAD
@@ -865,7 +882,7 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-in-head", line, col)
             end
-          when MODE_IN_HEAD_NOSCRIPT
+          elsif mode == MODE_IN_HEAD_NOSCRIPT
             if tag_id == TAG_NOSCRIPT
               pop_open_element
               @mode = MODE_IN_HEAD
@@ -877,7 +894,7 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-in-head-noscript", line, col)
             end
-          when MODE_AFTER_HEAD
+          elsif mode == MODE_AFTER_HEAD
             if tag_id == TAG_TEMPLATE
               close_template(line)
             elsif tag_id == TAG_BODY || tag_id == TAG_HTML || tag_id == TAG_BR
@@ -887,9 +904,9 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-after-head", line, col)
             end
-          when MODE_IN_BODY
+          elsif mode == MODE_IN_BODY
             in_body_end_tag(tag_id, name, line, col)
-          when MODE_TEXT
+          elsif mode == MODE_TEXT
             if current_tag == tag_id
               pop_open_element
               @mode = @original_mode
@@ -897,11 +914,12 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-in-text-mode", line, col)
             end
-          when MODE_IN_TABLE, MODE_IN_TABLE_TEXT, MODE_IN_CAPTION, MODE_IN_COLGROUP, MODE_IN_TABLE_BODY, MODE_IN_ROW, MODE_IN_CELL
+          elsif mode == MODE_IN_TABLE || mode == MODE_IN_TABLE_TEXT || mode == MODE_IN_CAPTION || mode == MODE_IN_COLGROUP ||
+              mode == MODE_IN_TABLE_BODY || mode == MODE_IN_ROW || mode == MODE_IN_CELL
             table_end_tag(mode, tag_id, name, line, col)
-          when MODE_IN_SELECT
+          elsif mode == MODE_IN_SELECT
             process_select_end(tag_id, name, line)
-          when MODE_IN_SELECT_IN_TABLE
+          elsif mode == MODE_IN_SELECT_IN_TABLE
             if table_related_tag?(tag_id)
               parse_error("unexpected-table-end-tag-in-select", line, col)
               pop_until_tag(TAG_SELECT)
@@ -910,13 +928,13 @@ module Nokogiri
             else
               process_select_end(tag_id, name, line)
             end
-          when MODE_IN_TEMPLATE
+          elsif mode == MODE_IN_TEMPLATE
             if tag_id == TAG_TEMPLATE
               close_template(line)
             else
               parse_error("unexpected-end-tag-in-template", line, col)
             end
-          when MODE_AFTER_BODY
+          elsif mode == MODE_AFTER_BODY
             if tag_id == TAG_HTML
               if @in_fragment
                 parse_error("unexpected-end-tag-after-body", line, col)
@@ -928,7 +946,7 @@ module Nokogiri
               @mode = MODE_IN_BODY
               process_end_tag_in_mode(@mode, tag_id, name, line)
             end
-          when MODE_IN_FRAMESET
+          elsif mode == MODE_IN_FRAMESET
             if tag_id == TAG_FRAMESET && current_tag != TAG_HTML
               pop_open_element
               @mode = MODE_AFTER_FRAMESET if current_tag == TAG_HTML && !@in_fragment
@@ -937,7 +955,7 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-in-frameset", line, col)
             end
-          when MODE_AFTER_FRAMESET
+          elsif mode == MODE_AFTER_FRAMESET
             if tag_id == TAG_HTML
               @mode = MODE_AFTER_AFTER_FRAMESET
             elsif tag_id == TAG_FRAMESET
@@ -948,7 +966,7 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-after-frameset", line, col)
             end
-          when MODE_AFTER_AFTER_BODY
+          elsif mode == MODE_AFTER_AFTER_BODY
             if tag_id == TAG_HTML
               process_end_tag_in_mode(MODE_IN_BODY, tag_id, name, line)
             else
@@ -956,7 +974,7 @@ module Nokogiri
               @mode = MODE_IN_BODY
               process_end_tag_in_mode(@mode, tag_id, name, line)
             end
-          when MODE_AFTER_AFTER_FRAMESET
+          elsif mode == MODE_AFTER_AFTER_FRAMESET
             parse_error("unexpected-end-tag-after-after-frameset", line, col)
           end
         end
@@ -966,8 +984,7 @@ module Nokogiri
         end
 
         def process_characters_in_mode(mode, str, line, col = 1, all_ws = nil)
-          case mode
-          when MODE_INITIAL
+          if mode == MODE_INITIAL
             return if all_ws
             leading, rest = split_leading_ws(str)
             unless rest.empty?
@@ -977,7 +994,7 @@ module Nokogiri
               @mode = MODE_BEFORE_HTML
               process_characters_in_mode(@mode, rest, rest_line, col, false)
             end
-          when MODE_BEFORE_HTML
+          elsif mode == MODE_BEFORE_HTML
             return if all_ws
             leading, rest = split_leading_ws(str)
             unless rest.empty?
@@ -986,7 +1003,7 @@ module Nokogiri
               @mode = MODE_BEFORE_HEAD
               process_characters_in_mode(@mode, rest, rest_line, col, false)
             end
-          when MODE_BEFORE_HEAD
+          elsif mode == MODE_BEFORE_HEAD
             return if all_ws
             leading, rest = split_leading_ws(str)
             unless rest.empty?
@@ -997,7 +1014,7 @@ module Nokogiri
               @mode = MODE_AFTER_HEAD
               process_characters_in_mode(@mode, rest, rest_line, col, false)
             end
-          when MODE_IN_HEAD
+          elsif mode == MODE_IN_HEAD
             if all_ws
               insert_character_str(str, line)
               return
@@ -1010,7 +1027,7 @@ module Nokogiri
               @mode = MODE_AFTER_HEAD
               process_characters_in_mode(@mode, rest, rest_line, col, false)
             end
-          when MODE_IN_HEAD_NOSCRIPT
+          elsif mode == MODE_IN_HEAD_NOSCRIPT
             if all_ws
               insert_character_str(str, line)
               return
@@ -1024,7 +1041,7 @@ module Nokogiri
               @mode = MODE_IN_HEAD
               process_characters_in_mode(@mode, rest, rest_line, col, false)
             end
-          when MODE_AFTER_HEAD
+          elsif mode == MODE_AFTER_HEAD
             if all_ws
               insert_character_str(str, line)
               return
@@ -1037,17 +1054,18 @@ module Nokogiri
               @mode = MODE_IN_BODY
               process_characters_in_mode(@mode, rest, rest_line, col, false)
             end
-          when MODE_IN_BODY
+          elsif mode == MODE_IN_BODY
             in_body_chars(str, all_ws.nil? ? ascii_whitespace?(str) : all_ws, line, col)
-          when MODE_TEXT
+          elsif mode == MODE_TEXT
             insert_character_str(str, line)
-          when MODE_IN_TABLE, MODE_IN_TABLE_TEXT, MODE_IN_CAPTION, MODE_IN_COLGROUP, MODE_IN_TABLE_BODY, MODE_IN_ROW, MODE_IN_CELL
+          elsif mode == MODE_IN_TABLE || mode == MODE_IN_TABLE_TEXT || mode == MODE_IN_CAPTION || mode == MODE_IN_COLGROUP ||
+              mode == MODE_IN_TABLE_BODY || mode == MODE_IN_ROW || mode == MODE_IN_CELL
             table_chars(mode, str, all_ws.nil? ? ascii_whitespace?(str) : all_ws, line, col)
-          when MODE_IN_SELECT, MODE_IN_SELECT_IN_TABLE
+          elsif mode == MODE_IN_SELECT || mode == MODE_IN_SELECT_IN_TABLE
             insert_character_str(str, line)
-          when MODE_IN_TEMPLATE
+          elsif mode == MODE_IN_TEMPLATE
             in_body_chars(str, all_ws.nil? ? ascii_whitespace?(str) : all_ws, line, col)
-          when MODE_AFTER_BODY
+          elsif mode == MODE_AFTER_BODY
             if ascii_whitespace?(str)
               process_characters_in_mode(MODE_IN_BODY, str, line)
             else
@@ -1055,7 +1073,7 @@ module Nokogiri
               @mode = MODE_IN_BODY
               process_characters_in_mode(@mode, str, line)
             end
-          when MODE_IN_FRAMESET, MODE_AFTER_FRAMESET, MODE_AFTER_AFTER_FRAMESET
+          elsif mode == MODE_IN_FRAMESET || mode == MODE_AFTER_FRAMESET || mode == MODE_AFTER_AFTER_FRAMESET
             if all_ws || ascii_whitespace?(str)
               insert_character_str(str, line)
             else
@@ -1082,7 +1100,7 @@ module Nokogiri
               end
               insert_character_str(ws, line) unless ws.empty?
             end
-          when MODE_AFTER_AFTER_BODY
+          elsif mode == MODE_AFTER_AFTER_BODY
             if ascii_whitespace?(str)
               process_characters_in_mode(MODE_IN_BODY, str, line)
             else
@@ -1094,40 +1112,40 @@ module Nokogiri
         end
 
         def process_null_in_mode(mode, line, col = 1)
-          case mode
-          when MODE_INITIAL
+          if mode == MODE_INITIAL
             parse_error("missing-doctype", line, col)
             @quirks_mode = QUIRKS
             @mode = MODE_BEFORE_HTML
             process_null_in_mode(@mode, line, col)
-          when MODE_BEFORE_HTML
+          elsif mode == MODE_BEFORE_HTML
             @root_html = insert_html_element(TAG_HTML, "html", nil, 0, line)
             @mode = MODE_BEFORE_HEAD
             process_null_in_mode(@mode, line, col)
-          when MODE_BEFORE_HEAD
+          elsif mode == MODE_BEFORE_HEAD
             @head_element = insert_html_element(TAG_HEAD, "head", nil, 0, line)
             @mode = MODE_IN_HEAD
             process_null_in_mode(@mode, line, col)
-          when MODE_IN_HEAD
+          elsif mode == MODE_IN_HEAD
             pop_open_element if current_tag == TAG_HEAD
             @mode = MODE_AFTER_HEAD
             process_null_in_mode(@mode, line, col)
-          when MODE_IN_HEAD_NOSCRIPT
+          elsif mode == MODE_IN_HEAD_NOSCRIPT
             parse_error("unexpected-null-character", line, col)
             pop_open_element if current_tag == TAG_NOSCRIPT
             @mode = MODE_IN_HEAD
             process_null_in_mode(@mode, line, col)
-          when MODE_AFTER_HEAD
+          elsif mode == MODE_AFTER_HEAD
             insert_html_element(TAG_BODY, "body", nil, 0, line)
             @mode = MODE_IN_BODY
             process_null_in_mode(@mode, line, col)
-          when MODE_IN_BODY
+          elsif mode == MODE_IN_BODY
             in_body_null(line, col)
-          when MODE_IN_TABLE, MODE_IN_TABLE_TEXT, MODE_IN_CAPTION, MODE_IN_COLGROUP, MODE_IN_TABLE_BODY, MODE_IN_ROW, MODE_IN_CELL
+          elsif mode == MODE_IN_TABLE || mode == MODE_IN_TABLE_TEXT || mode == MODE_IN_CAPTION || mode == MODE_IN_COLGROUP ||
+              mode == MODE_IN_TABLE_BODY || mode == MODE_IN_ROW || mode == MODE_IN_CELL
             table_null(line, col)
-          when MODE_IN_SELECT, MODE_IN_SELECT_IN_TABLE, MODE_IN_FRAMESET, MODE_AFTER_FRAMESET
+          elsif mode == MODE_IN_SELECT || mode == MODE_IN_SELECT_IN_TABLE || mode == MODE_IN_FRAMESET || mode == MODE_AFTER_FRAMESET
             parse_error("unexpected-null-character", line, col)
-          when MODE_TEXT
+          elsif mode == MODE_TEXT
             insert_character_str("\uFFFD", line)
           else
             parse_error("unexpected-null-character", line, col)
@@ -1135,13 +1153,12 @@ module Nokogiri
         end
 
         def process_eof_in_mode(mode, line, col)
-          case mode
-          when MODE_INITIAL
+          if mode == MODE_INITIAL
             parse_error("missing-doctype", line, col)
             @quirks_mode = QUIRKS
             @mode = MODE_BEFORE_HTML
             process_eof_in_mode(@mode, line, col)
-          when MODE_BEFORE_HTML, MODE_BEFORE_HEAD
+          elsif mode == MODE_BEFORE_HTML || mode == MODE_BEFORE_HEAD
             if mode == MODE_BEFORE_HTML
               @root_html = insert_html_element(TAG_HTML, "html", nil, 0, line)
               @mode = MODE_BEFORE_HEAD
@@ -1151,7 +1168,7 @@ module Nokogiri
               @mode = MODE_IN_HEAD
               process_eof_in_mode(@mode, line, col)
             end
-          when MODE_IN_HEAD
+          elsif mode == MODE_IN_HEAD
             if @open_tags.include?(TAG_TEMPLATE)
               in_body_eof(line, 1)
             else
@@ -1159,31 +1176,32 @@ module Nokogiri
               @mode = MODE_AFTER_HEAD
               process_eof_in_mode(@mode, line, col)
             end
-          when MODE_IN_HEAD_NOSCRIPT
+          elsif mode == MODE_IN_HEAD_NOSCRIPT
             parse_error("eof-in-head-noscript", line, col)
             pop_open_element if current_tag == TAG_NOSCRIPT
             @mode = MODE_IN_HEAD
             process_eof_in_mode(@mode, line, col)
-          when MODE_AFTER_HEAD
+          elsif mode == MODE_AFTER_HEAD
             insert_html_element(TAG_BODY, "body", nil, 0, line)
             @mode = MODE_IN_BODY
             process_eof_in_mode(@mode, line, col)
-          when MODE_IN_BODY
+          elsif mode == MODE_IN_BODY
             in_body_eof(line, 1)
-          when MODE_TEXT
+          elsif mode == MODE_TEXT
             parse_error("eof-in-text-mode", line, col)
             pop_open_element unless @open_nodes.empty?
             @mode = @original_mode
             process_eof_in_mode(@mode, line, col)
-          when MODE_IN_TABLE, MODE_IN_TABLE_TEXT, MODE_IN_CAPTION, MODE_IN_COLGROUP, MODE_IN_TABLE_BODY, MODE_IN_ROW, MODE_IN_CELL
+          elsif mode == MODE_IN_TABLE || mode == MODE_IN_TABLE_TEXT || mode == MODE_IN_CAPTION || mode == MODE_IN_COLGROUP ||
+              mode == MODE_IN_TABLE_BODY || mode == MODE_IN_ROW || mode == MODE_IN_CELL
             table_eof(line, col)
-          when MODE_IN_SELECT, MODE_IN_SELECT_IN_TABLE
+          elsif mode == MODE_IN_SELECT || mode == MODE_IN_SELECT_IN_TABLE
             if @open_tags.include?(TAG_TEMPLATE)
               process_eof_in_mode(MODE_IN_TEMPLATE, line, col)
             else
               in_body_eof(line, col)
             end
-          when MODE_IN_TEMPLATE
+          elsif mode == MODE_IN_TEMPLATE
             if @open_tags.include?(TAG_TEMPLATE)
               parse_error("eof-in-template", line, col)
               pop_until_tag(TAG_TEMPLATE)
@@ -1194,12 +1212,12 @@ module Nokogiri
             else
               @stopped = true
             end
-          when MODE_AFTER_BODY
+          elsif mode == MODE_AFTER_BODY
             @stopped = true
-          when MODE_IN_FRAMESET
+          elsif mode == MODE_IN_FRAMESET
             parse_error("eof-in-frameset", line, col) if current_tag != TAG_HTML
             @stopped = true
-          when MODE_AFTER_FRAMESET, MODE_AFTER_AFTER_BODY, MODE_AFTER_AFTER_FRAMESET
+          elsif mode == MODE_AFTER_FRAMESET || mode == MODE_AFTER_AFTER_BODY || mode == MODE_AFTER_AFTER_FRAMESET
             @stopped = true
           else
             @stopped = true
@@ -1274,36 +1292,35 @@ module Nokogiri
         end
 
         def process_select_start(tag_id, name, attrs, attr_len, self_closing, line)
-          case tag_id
-          when TAG_HTML
+          if tag_id == TAG_HTML
             in_body_start_tag(tag_id, name, self_closing, attrs, attr_len, line, 1)
-          when TAG_OPTION
+          elsif tag_id == TAG_OPTION
             pop_open_element if current_tag == TAG_OPTION
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_OPTGROUP
+          elsif tag_id == TAG_OPTGROUP
             if current_tag == TAG_OPTION
               pop_open_element
             end
             pop_open_element if current_tag == TAG_OPTGROUP
             insert_html_element(tag_id, name, attrs, attr_len, line)
-          when TAG_HR
+          elsif tag_id == TAG_HR
             pop_open_element if current_tag == TAG_OPTION
             pop_open_element if current_tag == TAG_OPTGROUP
             insert_html_element(tag_id, name, attrs, attr_len, line)
             pop_open_element
             acknowledge_self_closing! if self_closing
-          when TAG_SELECT
+          elsif tag_id == TAG_SELECT
             parse_error("nested-select", line, 1)
             pop_until_tag(TAG_SELECT)
             reset_insertion_mode
-          when TAG_INPUT, TAG_KEYGEN, TAG_TEXTAREA
+          elsif tag_id == TAG_INPUT || tag_id == TAG_KEYGEN || tag_id == TAG_TEXTAREA
             parse_error("input-in-select", line, 1)
             if @open_tags.include?(TAG_SELECT)
               pop_until_tag(TAG_SELECT)
               reset_insertion_mode
               process_start_tag_in_mode(@mode, tag_id, name, self_closing, attrs, attr_len, line, 1)
             end
-          when TAG_SCRIPT, TAG_TEMPLATE
+          elsif tag_id == TAG_SCRIPT || tag_id == TAG_TEMPLATE
             process_start_tag_in_mode(MODE_IN_HEAD, tag_id, name, self_closing, attrs, attr_len, line, 1)
           else
             parse_error("unexpected-start-tag-in-select", line, 1)
@@ -1311,8 +1328,7 @@ module Nokogiri
         end
 
         def process_select_end(tag_id, name, line)
-          case tag_id
-          when TAG_OPTGROUP
+          if tag_id == TAG_OPTGROUP
             if current_tag == TAG_OPTION && @open_tags.length > 1 && @open_tags[-2] == TAG_OPTGROUP
               pop_open_element
             end
@@ -1321,20 +1337,20 @@ module Nokogiri
             else
               parse_error("unexpected-end-tag-in-select", line, 1)
             end
-          when TAG_OPTION
+          elsif tag_id == TAG_OPTION
             if current_tag == TAG_OPTION
               pop_open_element
             else
               parse_error("unexpected-end-tag-in-select", line, 1)
             end
-          when TAG_SELECT
+          elsif tag_id == TAG_SELECT
             if @open_tags.include?(TAG_SELECT)
               pop_until_tag(TAG_SELECT)
               reset_insertion_mode
             else
               parse_error("unexpected-end-tag-in-select", line, 1)
             end
-          when TAG_TEMPLATE
+          elsif tag_id == TAG_TEMPLATE
             close_template(line)
           else
             parse_error("unexpected-end-tag-in-select", line, 1)
@@ -1466,13 +1482,20 @@ module Nokogiri
           return unless @tokenizer
           return unless @in_fragment
 
-          state = case @context_ns == NS_HTML ? @context_tag_id : TAG_UNKNOWN
-          when TAG_TITLE, TAG_TEXTAREA then Tokenizer::STATE_RCDATA
-          when TAG_STYLE, TAG_XMP, TAG_IFRAME, TAG_NOEMBED, TAG_NOFRAMES then Tokenizer::STATE_RAWTEXT
-          when TAG_SCRIPT then Tokenizer::STATE_SCRIPT_DATA
-          when TAG_NOSCRIPT then @scripting ? Tokenizer::STATE_RAWTEXT : Tokenizer::STATE_DATA
-          when TAG_PLAINTEXT then Tokenizer::STATE_PLAINTEXT
-          else Tokenizer::STATE_DATA
+          context_tag_id = @context_ns == NS_HTML ? @context_tag_id : TAG_UNKNOWN
+          state = if context_tag_id == TAG_TITLE || context_tag_id == TAG_TEXTAREA
+            Tokenizer::STATE_RCDATA
+          elsif context_tag_id == TAG_STYLE || context_tag_id == TAG_XMP || context_tag_id == TAG_IFRAME ||
+              context_tag_id == TAG_NOEMBED || context_tag_id == TAG_NOFRAMES
+            Tokenizer::STATE_RAWTEXT
+          elsif context_tag_id == TAG_SCRIPT
+            Tokenizer::STATE_SCRIPT_DATA
+          elsif context_tag_id == TAG_NOSCRIPT
+            @scripting ? Tokenizer::STATE_RAWTEXT : Tokenizer::STATE_DATA
+          elsif context_tag_id == TAG_PLAINTEXT
+            Tokenizer::STATE_PLAINTEXT
+          else
+            Tokenizer::STATE_DATA
           end
           @tokenizer.state = state
         end

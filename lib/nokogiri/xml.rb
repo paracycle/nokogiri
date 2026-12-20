@@ -28,6 +28,7 @@ module Nokogiri
   end
 end
 
+require_relative "pure/binary_buffer"
 require_relative "xml/pp"
 require_relative "xml/parse_options"
 require_relative "xml/sax"
@@ -79,3 +80,5 @@ Nokogiri::XML::Comment.allocate._init_node(nil, 8, nil, nil, 0)
 Nokogiri::XML::CDATA.allocate._init_node(nil, 4, nil, nil, 0)
 Nokogiri::XML::ProcessingInstruction.allocate._init_node(nil, 7, nil, nil, 0)
 Nokogiri::XML::Attr.allocate._init_node(nil, 2, nil, nil, 0)
+Nokogiri::XML::EntityReference.allocate._init_node(nil, 5, nil, nil, 0)
+Nokogiri::XML::NodeSet.allocate._init_from_array(nil, [])

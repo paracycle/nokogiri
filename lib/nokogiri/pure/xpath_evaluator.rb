@@ -285,48 +285,47 @@ module Nokogiri
 
       def eval_expr(expr, ctx_node, pos, size)
         op = expr.op
-        case op
-        when OP_PATH
+        if op == OP_PATH
           eval_location_path(expr.a, expr.b, ctx_node)
-        when OP_LITERAL
-          expr.a
-        when OP_NUMBER
-          expr.a
-        when OP_EQ
+        elsif op == OP_FUNC
+          eval_function(expr, ctx_node, pos, size)
+        elsif op == OP_EQ
           eval_equality(expr.a, expr.b, ctx_node, pos, size, false)
-        when OP_NEQ
+        elsif op == OP_NEQ
           eval_equality(expr.a, expr.b, ctx_node, pos, size, true)
-        when OP_AND
+        elsif op == OP_AND
           to_boolean(eval_expr(expr.a, ctx_node, pos, size)) &&
             to_boolean(eval_expr(expr.b, ctx_node, pos, size))
-        when OP_OR
+        elsif op == OP_OR
           to_boolean(eval_expr(expr.a, ctx_node, pos, size)) ||
             to_boolean(eval_expr(expr.b, ctx_node, pos, size))
-        when OP_LT
-          eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_LT)
-        when OP_LE
-          eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_LE)
-        when OP_GT
-          eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_GT)
-        when OP_GE
-          eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_GE)
-        when OP_FUNC
-          eval_function(expr, ctx_node, pos, size)
-        when OP_UNION
+        elsif op == OP_UNION
           eval_union(expr.a, expr.b, ctx_node, pos, size)
-        when OP_ADD
+        elsif op == OP_LITERAL
+          expr.a
+        elsif op == OP_NUMBER
+          expr.a
+        elsif op == OP_LT
+          eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_LT)
+        elsif op == OP_LE
+          eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_LE)
+        elsif op == OP_GT
+          eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_GT)
+        elsif op == OP_GE
+          eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_GE)
+        elsif op == OP_ADD
           to_number(eval_expr(expr.a, ctx_node, pos, size)) +
             to_number(eval_expr(expr.b, ctx_node, pos, size))
-        when OP_SUB
+        elsif op == OP_SUB
           to_number(eval_expr(expr.a, ctx_node, pos, size)) -
             to_number(eval_expr(expr.b, ctx_node, pos, size))
-        when OP_MUL
+        elsif op == OP_MUL
           to_number(eval_expr(expr.a, ctx_node, pos, size)) *
             to_number(eval_expr(expr.b, ctx_node, pos, size))
-        when OP_DIV
+        elsif op == OP_DIV
           to_number(eval_expr(expr.a, ctx_node, pos, size)) /
             to_number(eval_expr(expr.b, ctx_node, pos, size))
-        when OP_MOD
+        elsif op == OP_MOD
           a = to_number(eval_expr(expr.a, ctx_node, pos, size))
           b = to_number(eval_expr(expr.b, ctx_node, pos, size))
           if b == 0.0 || b.nan? || a.nan? || a.infinite?
@@ -334,11 +333,11 @@ module Nokogiri
           else
             a.remainder(b)
           end
-        when OP_NEG
+        elsif op == OP_NEG
           -to_number(eval_expr(expr.a, ctx_node, pos, size))
-        when OP_VAR
+        elsif op == OP_VAR
           eval_var(expr.a, expr.b)
-        when OP_FILTER_PATH
+        elsif op == OP_FILTER_PATH
           eval_filter_path(expr, ctx_node, pos, size)
         else
           raise XML::XPath::SyntaxError, "Unknown XPath opcode: #{op}"
@@ -551,10 +550,10 @@ module Nokogiri
             while anc && !anc.equal?(doc)
               if anc._node_type == ELEMENT_NODE
                 nm = anc._name
-                if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local
+                if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local))
                   ns_ok = if target_uri
                     ns = anc._namespace
-                    ns ? (ns == target_ns || ns.href == target_uri) : false
+                    ns ? (ns.equal?(target_ns) || ns.href == target_uri) : false
                   else
                     anc._namespace.nil?
                   end
@@ -584,10 +583,10 @@ module Nokogiri
           if tt == TEST_NAME
             if c._node_type == ELEMENT_NODE
               nm = c._name
-              if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local
+              if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local))
                 if target_uri
                   ns = c._namespace
-                  return c if ns && (ns == target_ns || ns.href == target_uri)
+                  return c if ns && (ns.equal?(target_ns) || ns.href == target_uri)
                 else
                   return c if c._namespace.nil?
                 end
@@ -657,44 +656,43 @@ module Nokogiri
 
       def eval_step_single(step, base, _unused)
         axis = step.axis
-        case axis
-        when AXIS_DESCENDANT
-          eval_descendant_step(step, base, 0)
-        when AXIS_CHILD
+        if axis == AXIS_CHILD
           out = []
           append_child_step(step, base, out)
           out
-        when AXIS_ATTRIBUTE
+        elsif axis == AXIS_DESCENDANT
+          eval_descendant_step(step, base, 0)
+        elsif axis == AXIS_ATTRIBUTE
           out = []
           append_attribute_step(step, base, out)
           out
-        when AXIS_SELF
+        elsif axis == AXIS_SELF
           out = []
           append_self_step(step, base, out)
           out
-        when AXIS_DESCENDANT_CHILD
+        elsif axis == AXIS_DESCENDANT_CHILD
           eval_descendant_child_step(step, base)
-        when AXIS_FOLLOWING_SIBLING
+        elsif axis == AXIS_FOLLOWING_SIBLING
           eval_following_sibling_step(step, base)
-        when AXIS_PRECEDING_SIBLING
+        elsif axis == AXIS_PRECEDING_SIBLING
           eval_preceding_sibling_step(step, base)
-        when AXIS_PARENT
+        elsif axis == AXIS_PARENT
           eval_parent_step(step, base)
-        when AXIS_ANCESTOR
+        elsif axis == AXIS_ANCESTOR
           eval_ancestor_step(step, base, false)
-        when AXIS_ANCESTOR_OR_SELF
+        elsif axis == AXIS_ANCESTOR_OR_SELF
           eval_ancestor_step(step, base, true)
-        when AXIS_DESCENDANT_OR_SELF
+        elsif axis == AXIS_DESCENDANT_OR_SELF
           eval_descendant_or_self_step(step, base)
-        when AXIS_FOLLOWING
+        elsif axis == AXIS_FOLLOWING
           eval_following_step(step, base)
-        when AXIS_PRECEDING
+        elsif axis == AXIS_PRECEDING
           eval_preceding_step(step, base)
-        when AXIS_NAMESPACE
+        elsif axis == AXIS_NAMESPACE
           eval_namespace_step(step, base)
-        when AXIS_DESCENDANT_SELF_ATTR
+        elsif axis == AXIS_DESCENDANT_SELF_ATTR
           eval_descendant_self_attr_step(step, base)
-        when AXIS_DESCENDANT_SELF_NS
+        elsif axis == AXIS_DESCENDANT_SELF_NS
           eval_descendant_self_ns_step(step, base)
         else
           []
@@ -823,16 +821,16 @@ module Nokogiri
         while cur
           if cur._node_type == ELEMENT_NODE
             nm = cur._name
-            if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local
+            if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local))
               ns = cur._namespace
-              if ns && (ns == target_ns || ns.href == target_uri)
+              if ns && (ns.equal?(target_ns) || ns.href == target_uri)
                 attrs = cur._attrs
                 if attrs
                   i = 0
                   alen = attrs.length
                   while i < alen
                     an = attrs[i]
-                    if an.bytesize == flen && an.getbyte(0) == fb0 && an == fname && attrs[i + 2].nil?
+                    if (an.equal?(fname) || (an.bytesize == flen && an.getbyte(0) == fb0 && an == fname)) && attrs[i + 2].nil?
                       if attrs[i + 1] == fval
                         if track != 0
                           if matched_depth >= 0
@@ -886,9 +884,9 @@ module Nokogiri
         while cur
           if cur._node_type == ELEMENT_NODE
             nm = cur._name
-            if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local
+            if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local))
               ns = cur._namespace
-              if ns && (ns == target_ns || ns.href == target_uri)
+              if ns && (ns.equal?(target_ns) || ns.href == target_uri)
                 if track != 0
                   if matched_depth >= 0
                     @step_nested = true
@@ -935,14 +933,14 @@ module Nokogiri
         while cur
           if cur._node_type == ELEMENT_NODE
             nm = cur._name
-            if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local && cur._namespace.nil?
+            if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local)) && cur._namespace.nil?
               attrs = cur._attrs
               if attrs
                 i = 0
                 alen = attrs.length
                 while i < alen
                   an = attrs[i]
-                  if an.bytesize == flen && an.getbyte(0) == fb0 && an == fname && attrs[i + 2].nil?
+                  if (an.equal?(fname) || (an.bytesize == flen && an.getbyte(0) == fb0 && an == fname)) && attrs[i + 2].nil?
                     if attrs[i + 1] == fval
                       if track != 0
                         if matched_depth >= 0
@@ -995,7 +993,7 @@ module Nokogiri
         while cur
           if cur._node_type == ELEMENT_NODE
             nm = cur._name
-            if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local && cur._namespace.nil?
+            if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local)) && cur._namespace.nil?
               if track != 0
                 if matched_depth >= 0
                   @step_nested = true
@@ -1049,24 +1047,23 @@ module Nokogiri
         while cur
           if cur._node_type == ELEMENT_NODE
             matched = if test_type == TEST_NAME
-              cur._name == local && _match_elem_ns?(cur, target_uri)
+              (cur._name.equal?(local) || cur._name == local) && _match_elem_ns?(cur, target_uri)
             elsif test_type == TEST_ANY_PRINCIPAL
               true
             elsif test_type == TEST_PREFIX_WILDCARD
               (ns = cur._namespace) ? (ns.href == target_uri) : false
             else
-              cur._name == local
+              cur._name.equal?(local) || cur._name == local
             end
 
             if matched
-              pass = case fast_kind
-              when FAST_NONE
+              pass = if fast_kind == FAST_NONE
                 true
-              when FAST_ATTR_EQ
+              elsif fast_kind == FAST_ATTR_EQ
                 _attr_unprefixed_eq?(cur, fname, fval)
-              when FAST_ATTR_NEQ
+              elsif fast_kind == FAST_ATTR_NEQ
                 _attr_unprefixed_neq?(cur, fname, fval)
-              when FAST_ATTR_EXISTS
+              elsif fast_kind == FAST_ATTR_EXISTS
                 _attr_unprefixed_exists?(cur, fname)
               else
                 true
@@ -1170,8 +1167,8 @@ module Nokogiri
               if nt == ELEMENT_NODE
                 if test_type == TEST_NAME
                   nm = c._name
-                  nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local &&
-                    (target_uri ? ((ns = c._namespace) ? (ns == target_ns || ns.href == target_uri) : false) : c._namespace.nil?)
+                  (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local)) &&
+                    (target_uri ? ((ns = c._namespace) ? (ns.equal?(target_ns) || ns.href == target_uri) : false) : c._namespace.nil?)
                 else
                   match_elem_test?(c, test_type, local, target_uri)
                 end
@@ -1217,14 +1214,14 @@ module Nokogiri
               if nt == ELEMENT_NODE
                 if test_type == TEST_NAME
                   nm = c._name
-                  nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local &&
-                    (target_uri ? ((ns = c._namespace) ? (ns == target_ns || ns.href == target_uri) : false) : c._namespace.nil?)
+                  (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local)) &&
+                    (target_uri ? ((ns = c._namespace) ? (ns.equal?(target_ns) || ns.href == target_uri) : false) : c._namespace.nil?)
                 elsif test_type == TEST_ANY_PRINCIPAL
                   true
                 elsif test_type == TEST_PREFIX_WILDCARD
                   (ns = c._namespace) ? (ns.href == target_uri) : false
                 else
-                  c._name == local
+                  c._name.equal?(local) || c._name == local
                 end
               else
                 false
@@ -1234,12 +1231,11 @@ module Nokogiri
             end
 
             if matched
-              pass = case fast_kind
-              when FAST_NONE
+              pass = if fast_kind == FAST_NONE
                 true
-              when FAST_ATTR_EQ
+              elsif fast_kind == FAST_ATTR_EQ
                 _attr_unprefixed_eq?(c, fname, fval)
-              when FAST_ATTR_NEQ
+              elsif fast_kind == FAST_ATTR_NEQ
                 _attr_unprefixed_neq?(c, fname, fval)
               else
                 _attr_unprefixed_exists?(c, fname)
@@ -1322,9 +1318,9 @@ module Nokogiri
         while c
           if c._node_type == ELEMENT_NODE
             nm = c._name
-            if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local
+            if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local))
               ns = c._namespace
-              out << c if ns && (ns == target_ns || ns.href == target_uri)
+              out << c if ns && (ns.equal?(target_ns) || ns.href == target_uri)
             end
           end
           c = c._next_sibling
@@ -1336,7 +1332,7 @@ module Nokogiri
         while c
           if c._node_type == ELEMENT_NODE
             nm = c._name
-            out << c if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local && c._namespace.nil?
+            out << c if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local)) && c._namespace.nil?
           end
           c = c._next_sibling
         end
@@ -1348,9 +1344,9 @@ module Nokogiri
         while c
           if c._node_type == ELEMENT_NODE
             nm = c._name
-            if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local
+            if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local))
               ns = c._namespace
-              if ns && (ns == target_ns || ns.href == target_uri)
+              if ns && (ns.equal?(target_ns) || ns.href == target_uri)
                 pos += 1
                 val = eval_expr(pred0, c, pos, 0)
                 keep = if val.equal?(true)
@@ -1426,25 +1422,19 @@ module Nokogiri
 
         i = 0
         while i < len
-          matched = case test_type
-          when TEST_NAME
-            an = attrs[i]
-            if an.bytesize == llen && an.getbyte(0) == lb0 && an == local
-              ns = attrs[i + 2]
-              target_uri ? (ns && ns.href == target_uri) : ns.nil?
-            else
-              false
-            end
-          when TEST_ANY_PRINCIPAL, TEST_ANY_NODE
-            true
-          when TEST_PREFIX_WILDCARD
-            ns = attrs[i + 2]
-            ns && ns.href == target_uri
-          when TEST_WILDCARD_LOCAL
-            an = attrs[i]
-            an.bytesize == llen && an.getbyte(0) == lb0 && an == local
+          an = attrs[i]
+          ns = attrs[i + 2]
+          if test_type == TEST_NAME
+            matched = (an.equal?(local) || (an.bytesize == llen && an.getbyte(0) == lb0 && an == local)) &&
+              (target_uri ? (ns && ns.href == target_uri) : ns.nil?)
+          elsif test_type == TEST_ANY_PRINCIPAL || test_type == TEST_ANY_NODE
+            matched = true
+          elsif test_type == TEST_PREFIX_WILDCARD
+            matched = ns && ns.href == target_uri
+          elsif test_type == TEST_WILDCARD_LOCAL
+            matched = an.equal?(local) || (an.bytesize == llen && an.getbyte(0) == lb0 && an == local)
           else
-            false
+            matched = false
           end
 
           if matched
@@ -1823,30 +1813,28 @@ module Nokogiri
       end
 
       def match_elem_test?(el, test_type, local, target_uri)
-        case test_type
-        when TEST_NAME
-          el._name == local && _match_elem_ns?(el, target_uri)
-        when TEST_ANY_PRINCIPAL
+        if test_type == TEST_NAME
+          (el._name.equal?(local) || el._name == local) && _match_elem_ns?(el, target_uri)
+        elsif test_type == TEST_ANY_PRINCIPAL
           true
-        when TEST_PREFIX_WILDCARD
+        elsif test_type == TEST_PREFIX_WILDCARD
           (ns = el._namespace) ? (ns.href == target_uri) : false
-        when TEST_WILDCARD_LOCAL
-          el._name == local
+        elsif test_type == TEST_WILDCARD_LOCAL
+          el._name.equal?(local) || el._name == local
         else
           false
         end
       end
 
       def match_non_element_test?(node, nt, test_type, local)
-        case test_type
-        when TEST_ANY_NODE
+        if test_type == TEST_ANY_NODE
           true
-        when TEST_TEXT
+        elsif test_type == TEST_TEXT
           nt == TEXT_NODE || nt == CDATA_SECTION_NODE
-        when TEST_COMMENT
+        elsif test_type == TEST_COMMENT
           nt == COMMENT_NODE
-        when TEST_PI
-          nt == PI_NODE && (local.nil? || node._name == local)
+        elsif test_type == TEST_PI
+          nt == PI_NODE && (local.nil? || node._name.equal?(local) || node._name == local)
         else
           false
         end
@@ -1866,19 +1854,19 @@ module Nokogiri
         elsif test_type == TEST_COMMENT
           return nt == COMMENT_NODE
         elsif test_type == TEST_PI
-          return nt == PI_NODE && (local.nil? || node._name == local)
+          return nt == PI_NODE && (local.nil? || (node._name.equal?(local) || node._name == local))
         end
 
         # Principal node type: Attribute for attribute axis, Element for all others
         if axis == AXIS_ATTRIBUTE
           return false unless nt == ATTRIBUTE_NODE
           return true if test_type == TEST_ANY_PRINCIPAL
-          return node._name == local if test_type == TEST_WILDCARD_LOCAL
+          return (node._name.equal?(local) || node._name == local) if test_type == TEST_WILDCARD_LOCAL
           ns = node._namespace
           if test_type == TEST_PREFIX_WILDCARD
             return ns ? (ns.href == target_uri) : false
           end
-          node._name == local && (target_uri ? (ns ? ns.href == target_uri : false) : ns.nil?)
+          (node._name.equal?(local) || node._name == local) && (target_uri ? (ns ? ns.href == target_uri : false) : ns.nil?)
         else
           return false unless nt == ELEMENT_NODE
           match_elem_test?(node, test_type, local, target_uri)
@@ -1893,7 +1881,7 @@ module Nokogiri
         i = 0
         len = attrs.length
         while i < len
-          if attrs[i] == name && attrs[i + 2].nil?
+          if (attrs[i].equal?(name) || attrs[i] == name) && attrs[i + 2].nil?
             return attrs[i + 1] == val
           end
           i += 4
@@ -1907,7 +1895,7 @@ module Nokogiri
         i = 0
         len = attrs.length
         while i < len
-          if attrs[i] == name && attrs[i + 2].nil?
+          if (attrs[i].equal?(name) || attrs[i] == name) && attrs[i + 2].nil?
             return attrs[i + 1] != val
           end
           i += 4
@@ -1921,7 +1909,7 @@ module Nokogiri
         i = 0
         len = attrs.length
         while i < len
-          return true if attrs[i] == name && attrs[i + 2].nil?
+          return true if (attrs[i].equal?(name) || attrs[i] == name) && attrs[i + 2].nil?
           i += 4
         end
         false
@@ -1936,7 +1924,7 @@ module Nokogiri
         i = 0
         len = attrs.length
         while i < len
-          if attrs[i] == local
+          if attrs[i].equal?(local) || attrs[i] == local
             ns = attrs[i + 2]
             if target_uri
               return attrs[i + 1] if ns && ns.href == target_uri
@@ -2062,19 +2050,91 @@ module Nokogiri
       # --- Comparison Operators (Exact W3C XPath 1.0 Section 3.4) ---
 
       def eval_equality(lhs_expr, rhs_expr, ctx_node, pos, size, negate)
-        # Fast path: @attr = 'lit' or 'lit' = @attr without allocating Attr/Array
-        if lhs_expr.op == OP_PATH && !lhs_expr.b && lhs_expr.a.length == 1 && rhs_expr.op == OP_LITERAL
-          st = lhs_expr.a[0]
-          if st.axis == AXIS_ATTRIBUTE && st.test_type == TEST_NAME && st.fast_kind == FAST_NONE
-            av = _get_attr_value_fast(ctx_node, st.prefix, st.local)
-            return false if av.nil?
-            return negate ? (av != rhs_expr.a) : (av == rhs_expr.a)
-          end
+        left_step = _simple_relative_step(lhs_expr)
+        if left_step && rhs_expr.op == OP_LITERAL
+          return _relative_step_eq?(left_step, ctx_node, rhs_expr.a, negate)
+        end
+        right_step = _simple_relative_step(rhs_expr)
+        if right_step && lhs_expr.op == OP_LITERAL
+          return _relative_step_eq?(right_step, ctx_node, lhs_expr.a, negate)
+        end
+
+        # Fast path for a named attribute against a non-literal scalar.
+        if left_step && left_step.axis == AXIS_ATTRIBUTE && left_step.test_type == TEST_NAME &&
+            !_expr_may_return_nodeset?(rhs_expr)
+          value = _first_attribute_value(left_step, ctx_node)
+          return false if value.nil?
+          scalar = eval_expr(rhs_expr, ctx_node, pos, size)
+          return _compare_attribute_scalar_eq(value, scalar, negate)
         end
 
         a = eval_expr(lhs_expr, ctx_node, pos, size)
         b = eval_expr(rhs_expr, ctx_node, pos, size)
         _compare_eq(a, b, negate)
+      end
+
+      def _simple_relative_step(expr)
+        return nil unless expr.op == OP_PATH && !expr.b && expr.a.length == 1
+
+        step = expr.a[0]
+        return nil unless step.fast_kind == FAST_NONE
+        return nil unless step.axis == AXIS_CHILD || step.axis == AXIS_ATTRIBUTE
+
+        step
+      end
+
+      def _expr_may_return_nodeset?(expr)
+        op = expr.op
+        op == OP_PATH || op == OP_FILTER_PATH || op == OP_UNION || op == OP_VAR ||
+          (op == OP_FUNC && (expr.a == FN_ID || expr.a == FN_CUSTOM))
+      end
+
+      def _relative_step_eq?(step, base, value, negate)
+        target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+        if step.axis == AXIS_CHILD
+          return false unless base.is_a?(XML::Node)
+          node = base._first_child
+          while node
+            if match_node_test?(node, step.test_type, step.local, target_uri, AXIS_CHILD)
+              node_value = node_string_value(node)
+              return true if negate ? (node_value != value) : (node_value == value)
+            end
+            node = node._next_sibling
+          end
+        elsif base.is_a?(XML::Node) && base._node_type == ELEMENT_NODE
+          attrs = base._attrs
+          if attrs
+            i = 0
+            len = attrs.length
+            while i < len
+              if _matches_attribute_step?(step, attrs, i, target_uri)
+                node_value = attrs[i + 1] || EMPTY_STR
+                return true if negate ? (node_value != value) : (node_value == value)
+              end
+              i += 4
+            end
+          end
+        end
+        false
+      end
+
+      def _matches_attribute_step?(step, attrs, i, target_uri)
+        name = attrs[i]
+        ns = attrs[i + 2]
+        if step.test_type == TEST_NAME
+          (name.equal?(step.local) || (name.bytesize == step.local_len &&
+            name.getbyte(0) == step.local_b0 && name == step.local)) &&
+            (target_uri ? (ns && ns.href == target_uri) : ns.nil?)
+        elsif step.test_type == TEST_ANY_PRINCIPAL || step.test_type == TEST_ANY_NODE
+          true
+        elsif step.test_type == TEST_PREFIX_WILDCARD
+          ns && ns.href == target_uri
+        elsif step.test_type == TEST_WILDCARD_LOCAL
+          name.equal?(step.local) || (name.bytesize == step.local_len &&
+            name.getbyte(0) == step.local_b0 && name == step.local)
+        else
+          false
+        end
       end
 
       def _compare_eq(a, b, negate)
@@ -2119,6 +2179,20 @@ module Nokogiri
         end
       end
 
+      def _compare_attribute_scalar_eq(value, scalar, negate)
+        if scalar.equal?(true) || scalar.equal?(false)
+          eq = scalar.equal?(true)
+          negate ? !eq : eq
+        elsif scalar.is_a?(Float) || scalar.is_a?(Integer)
+          num = string_to_number(value)
+          want = scalar.to_f
+          negate ? (num != want) : (num == want)
+        else
+          str = to_string(scalar)
+          negate ? (value != str) : (value == str)
+        end
+      end
+
       def _compare_set_scalar_eq(set, scalar, negate)
         if scalar.equal?(true) || scalar.equal?(false)
           eq = (!set.empty?) == scalar
@@ -2154,6 +2228,17 @@ module Nokogiri
       end
 
       def eval_relational(lhs_expr, rhs_expr, ctx_node, pos, size, op)
+        left_step = _simple_relative_step(lhs_expr)
+        if left_step && !_expr_may_return_nodeset?(rhs_expr)
+          scalar = eval_expr(rhs_expr, ctx_node, pos, size)
+          return _relative_step_relational?(left_step, ctx_node, scalar, op, true)
+        end
+        right_step = _simple_relative_step(rhs_expr)
+        if right_step && !_expr_may_return_nodeset?(lhs_expr)
+          scalar = eval_expr(lhs_expr, ctx_node, pos, size)
+          return _relative_step_relational?(right_step, ctx_node, scalar, op, false)
+        end
+
         a = eval_expr(lhs_expr, ctx_node, pos, size)
         b = eval_expr(rhs_expr, ctx_node, pos, size)
 
@@ -2205,12 +2290,56 @@ module Nokogiri
         _rel_num(to_number(a), to_number(b), op)
       end
 
+      def _relative_step_relational?(step, base, scalar, op, step_left)
+        if scalar.equal?(true) || scalar.equal?(false)
+          has_node = if step.axis == AXIS_CHILD
+            !_first_matching_child(step, base).nil?
+          else
+            !_first_attribute_value(step, base).nil?
+          end
+          set_num = has_node ? 1.0 : 0.0
+          scalar_num = scalar.equal?(true) ? 1.0 : 0.0
+          return step_left ? _rel_num(set_num, scalar_num, op) : _rel_num(scalar_num, set_num, op)
+        end
+
+        scalar_num = to_number(scalar)
+        target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+        if step.axis == AXIS_CHILD
+          return false unless base.is_a?(XML::Node)
+          node = base._first_child
+          while node
+            if match_node_test?(node, step.test_type, step.local, target_uri, AXIS_CHILD)
+              node_num = string_to_number(node_string_value(node))
+              return true if step_left ? _rel_num(node_num, scalar_num, op) : _rel_num(scalar_num, node_num, op)
+            end
+            node = node._next_sibling
+          end
+        elsif base.is_a?(XML::Node) && base._node_type == ELEMENT_NODE
+          attrs = base._attrs
+          if attrs
+            i = 0
+            len = attrs.length
+            while i < len
+              if _matches_attribute_step?(step, attrs, i, target_uri)
+                node_num = string_to_number(attrs[i + 1] || EMPTY_STR)
+                return true if step_left ? _rel_num(node_num, scalar_num, op) : _rel_num(scalar_num, node_num, op)
+              end
+              i += 4
+            end
+          end
+        end
+        false
+      end
+
       def _rel_num(a, b, op)
-        case op
-        when OP_LT then a < b
-        when OP_LE then a <= b
-        when OP_GT then a > b
-        else a >= b
+        if op == OP_LT
+          a < b
+        elsif op == OP_LE
+          a <= b
+        elsif op == OP_GT
+          a > b
+        else
+          a >= b
         end
       end
 
@@ -2225,13 +2354,71 @@ module Nokogiri
           if st.fast_kind == FAST_NONE
             if st.axis == AXIS_SELF && st.test_type == TEST_ANY_NODE
               return node_string_value(ctx_node)
-            elsif st.axis == AXIS_ATTRIBUTE && st.test_type == TEST_NAME
-              av = _get_attr_value_fast(ctx_node, st.prefix, st.local)
-              return av || EMPTY_STR
+            elsif st.axis == AXIS_ATTRIBUTE
+              val = _first_attribute_value(st, ctx_node)
+              return val || EMPTY_STR
+            elsif st.axis == AXIS_CHILD
+              node = _first_matching_child(st, ctx_node)
+              return node ? node_string_value(node) : EMPTY_STR
             end
           end
         end
         to_string(eval_expr(expr, ctx_node, pos, size))
+      end
+
+      def eval_to_number(expr, ctx_node, pos, size)
+        if expr.op == OP_PATH && !expr.b && expr.a.length == 1
+          step = expr.a[0]
+          if step.fast_kind == FAST_NONE && (step.axis == AXIS_CHILD || step.axis == AXIS_ATTRIBUTE)
+            return string_to_number(eval_to_string(expr, ctx_node, pos, size))
+          end
+        end
+        to_number(eval_expr(expr, ctx_node, pos, size))
+      end
+
+      def _first_matching_child(step, base)
+        return nil unless base.is_a?(XML::Node)
+
+        target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+        child = base._first_child
+        while child
+          return child if match_node_test?(child, step.test_type, step.local, target_uri, AXIS_CHILD)
+          child = child._next_sibling
+        end
+        nil
+      end
+
+      def _first_attribute_value(step, base)
+        return nil unless base.is_a?(XML::Node) && base._node_type == ELEMENT_NODE
+
+        attrs = base._attrs
+        return nil unless attrs
+
+        target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+        local = step.local
+        llen = step.local_len
+        lb0 = step.local_b0
+        i = 0
+        len = attrs.length
+        while i < len
+          name = attrs[i]
+          ns = attrs[i + 2]
+          matched = if step.test_type == TEST_NAME
+            (name.equal?(local) || (name.bytesize == llen && name.getbyte(0) == lb0 && name == local)) &&
+              (target_uri ? (ns && ns.href == target_uri) : ns.nil?)
+          elsif step.test_type == TEST_ANY_PRINCIPAL || step.test_type == TEST_ANY_NODE
+            true
+          elsif step.test_type == TEST_PREFIX_WILDCARD
+            ns && ns.href == target_uri
+          elsif step.test_type == TEST_WILDCARD_LOCAL
+            name.equal?(local) || (name.bytesize == llen && name.getbyte(0) == lb0 && name == local)
+          else
+            false
+          end
+          return attrs[i + 1] || EMPTY_STR if matched
+          i += 4
+        end
+        nil
       end
 
       # --- XPath 1.0 Functions (All 27 Core + Builtins + Custom Ruby Handlers) ---
@@ -2241,42 +2428,41 @@ module Nokogiri
         args = expr.b
         argc = args.length
 
-        case fid
-        when FN_POSITION
+        if fid == FN_POSITION
           _check_arity!(argc, 0, 0, "position")
           pos.to_f
-        when FN_LAST
+        elsif fid == FN_LAST
           _check_arity!(argc, 0, 0, "last")
           size.to_f
-        when FN_COUNT
+        elsif fid == FN_COUNT
           _check_arity!(argc, 1, 1, "count")
           eval_count_fast(args[0], ctx_node, pos, size)
-        when FN_CONTAINS
+        elsif fid == FN_CONTAINS
           _check_arity!(argc, 2, 2, "contains")
           s1 = eval_to_string(args[0], ctx_node, pos, size)
           s2 = eval_to_string(args[1], ctx_node, pos, size)
           s2.empty? || !s1.byteindex(s2).nil?
-        when FN_STARTS_WITH
+        elsif fid == FN_STARTS_WITH
           _check_arity!(argc, 2, 2, "starts-with")
           s1 = eval_to_string(args[0], ctx_node, pos, size)
           s2 = eval_to_string(args[1], ctx_node, pos, size)
           s1.start_with?(s2)
-        when FN_NOT
+        elsif fid == FN_NOT
           _check_arity!(argc, 1, 1, "not")
           !to_boolean(eval_expr(args[0], ctx_node, pos, size))
-        when FN_TRUE
+        elsif fid == FN_TRUE
           _check_arity!(argc, 0, 0, "true")
           true
-        when FN_FALSE
+        elsif fid == FN_FALSE
           _check_arity!(argc, 0, 0, "false")
           false
-        when FN_BOOLEAN
+        elsif fid == FN_BOOLEAN
           _check_arity!(argc, 1, 1, "boolean")
           to_boolean(eval_expr(args[0], ctx_node, pos, size))
-        when FN_STRING
+        elsif fid == FN_STRING
           _check_arity!(argc, 0, 1, "string")
           argc == 0 ? node_string_value(ctx_node) : eval_to_string(args[0], ctx_node, pos, size)
-        when FN_CONCAT
+        elsif fid == FN_CONCAT
           _check_arity!(argc, 2, 999_999, "concat")
           buf = String.new(capacity: 32)
           i = 0
@@ -2285,59 +2471,59 @@ module Nokogiri
             i += 1
           end
           buf
-        when FN_NORMALIZE_SPACE
+        elsif fid == FN_NORMALIZE_SPACE
           _check_arity!(argc, 0, 1, "normalize-space")
           s = (argc == 0) ? node_string_value(ctx_node) : eval_to_string(args[0], ctx_node, pos, size)
           _normalize_space(s)
-        when FN_STRING_LENGTH
+        elsif fid == FN_STRING_LENGTH
           _check_arity!(argc, 0, 1, "string-length")
           s = (argc == 0) ? node_string_value(ctx_node) : eval_to_string(args[0], ctx_node, pos, size)
           s.length.to_f
-        when FN_SUBSTRING
+        elsif fid == FN_SUBSTRING
           _check_arity!(argc, 2, 3, "substring")
           s = eval_to_string(args[0], ctx_node, pos, size)
           start = _xpath_round(to_number(eval_expr(args[1], ctx_node, pos, size)))
           len = (argc == 3) ? _xpath_round(to_number(eval_expr(args[2], ctx_node, pos, size))) : nil
           _xpath_substring(s, start, len)
-        when FN_SUBSTRING_BEFORE
+        elsif fid == FN_SUBSTRING_BEFORE
           _check_arity!(argc, 2, 2, "substring-before")
           s1 = eval_to_string(args[0], ctx_node, pos, size)
           s2 = eval_to_string(args[1], ctx_node, pos, size)
           return EMPTY_STR if s2.empty?
           idx = s1.byteindex(s2)
           idx ? s1.byteslice(0, idx) : EMPTY_STR
-        when FN_SUBSTRING_AFTER
+        elsif fid == FN_SUBSTRING_AFTER
           _check_arity!(argc, 2, 2, "substring-after")
           s1 = eval_to_string(args[0], ctx_node, pos, size)
           s2 = eval_to_string(args[1], ctx_node, pos, size)
           return s1 if s2.empty?
           idx = s1.byteindex(s2)
           idx ? s1.byteslice(idx + s2.bytesize, s1.bytesize - idx - s2.bytesize) : EMPTY_STR
-        when FN_TRANSLATE
+        elsif fid == FN_TRANSLATE
           _check_arity!(argc, 3, 3, "translate")
           s    = eval_to_string(args[0], ctx_node, pos, size)
           from = eval_to_string(args[1], ctx_node, pos, size)
           to   = eval_to_string(args[2], ctx_node, pos, size)
           _xpath_translate(s, from, to)
-        when FN_LOCAL_NAME
+        elsif fid == FN_LOCAL_NAME
           _check_arity!(argc, 0, 1, "local-name")
           n = _first_arg_or_ctx(args, argc, ctx_node, pos, size)
           return EMPTY_STR unless n
           _node_local_name(n)
-        when FN_NAMESPACE_URI
+        elsif fid == FN_NAMESPACE_URI
           _check_arity!(argc, 0, 1, "namespace-uri")
           n = _first_arg_or_ctx(args, argc, ctx_node, pos, size)
           return EMPTY_STR unless n
           _node_namespace_uri(n)
-        when FN_NAME
+        elsif fid == FN_NAME
           _check_arity!(argc, 0, 1, "name")
           n = _first_arg_or_ctx(args, argc, ctx_node, pos, size)
           return EMPTY_STR unless n
           _node_qname(n)
-        when FN_NUMBER
+        elsif fid == FN_NUMBER
           _check_arity!(argc, 0, 1, "number")
-          argc == 0 ? string_to_number(node_string_value(ctx_node)) : to_number(eval_expr(args[0], ctx_node, pos, size))
-        when FN_SUM
+          argc == 0 ? string_to_number(node_string_value(ctx_node)) : eval_to_number(args[0], ctx_node, pos, size)
+        elsif fid == FN_SUM
           _check_arity!(argc, 1, 1, "sum")
           v = eval_expr(args[0], ctx_node, pos, size)
           raise XML::XPath::SyntaxError, "sum() requires a node-set" unless v.is_a?(Array)
@@ -2349,11 +2535,11 @@ module Nokogiri
             i += 1
           end
           total
-        when FN_FLOOR
+        elsif fid == FN_FLOOR
           _check_arity!(argc, 1, 1, "floor")
           n = to_number(eval_expr(args[0], ctx_node, pos, size))
           (n.nan? || n.infinite?) ? n : n.floor.to_f
-        when FN_CEILING
+        elsif fid == FN_CEILING
           _check_arity!(argc, 1, 1, "ceiling")
           n = to_number(eval_expr(args[0], ctx_node, pos, size))
           if n.nan? || n.infinite?
@@ -2362,22 +2548,22 @@ module Nokogiri
             c = n.ceil.to_f
             (c == 0.0 && n < 0.0) ? -0.0 : c
           end
-        when FN_ROUND
+        elsif fid == FN_ROUND
           _check_arity!(argc, 1, 1, "round")
           _xpath_round(to_number(eval_expr(args[0], ctx_node, pos, size)))
-        when FN_LANG
+        elsif fid == FN_LANG
           _check_arity!(argc, 1, 1, "lang")
           target = eval_to_string(args[0], ctx_node, pos, size)
           _xpath_lang(ctx_node, target)
-        when FN_ID
+        elsif fid == FN_ID
           _check_arity!(argc, 1, 1, "id")
           _xpath_id(eval_expr(args[0], ctx_node, pos, size))
-        when FN_NOKOGIRI_CSS_CLASS
+        elsif fid == FN_NOKOGIRI_CSS_CLASS
           _check_arity!(argc, 2, 2, "nokogiri-builtin:css-class")
           hay = eval_to_string(args[0], ctx_node, pos, size)
           needle = eval_to_string(args[1], ctx_node, pos, size)
           XPathEvaluator.css_class_match?(hay, needle)
-        when FN_NOKOGIRI_LOCAL_IS
+        elsif fid == FN_NOKOGIRI_LOCAL_IS
           _check_arity!(argc, 1, 1, "nokogiri-builtin:local-name-is")
           want = eval_to_string(args[0], ctx_node, pos, size)
           ctx_node.is_a?(XML::Node) && ctx_node._name == want
@@ -2427,13 +2613,17 @@ module Nokogiri
               c = start._first_child
               while c
                 if c._node_type == ELEMENT_NODE
-                  m = (tt == TEST_ANY_PRINCIPAL) || (c._name == local && _match_elem_ns?(c, target_uri))
+                  m = (tt == TEST_ANY_PRINCIPAL) ||
+                    ((c._name.equal?(local) || c._name == local) && _match_elem_ns?(c, target_uri))
                   if m
-                    p = case fk
-                    when FAST_NONE then true
-                    when FAST_ATTR_EQ then _attr_unprefixed_eq?(c, fname, fval)
-                    when FAST_ATTR_NEQ then _attr_unprefixed_neq?(c, fname, fval)
-                    else _attr_unprefixed_exists?(c, fname)
+                    p = if fk == FAST_NONE
+                      true
+                    elsif fk == FAST_ATTR_EQ
+                      _attr_unprefixed_eq?(c, fname, fval)
+                    elsif fk == FAST_ATTR_NEQ
+                      _attr_unprefixed_neq?(c, fname, fval)
+                    else
+                      _attr_unprefixed_exists?(c, fname)
                     end
                     cnt += 1 if p
                   end
@@ -2473,21 +2663,24 @@ module Nokogiri
         while cur
           if cur._node_type == ELEMENT_NODE
             m = if tt == TEST_NAME
-              cur._name == local && _match_elem_ns?(cur, target_uri)
+              (cur._name.equal?(local) || cur._name == local) && _match_elem_ns?(cur, target_uri)
             elsif tt == TEST_ANY_PRINCIPAL
               true
             elsif tt == TEST_PREFIX_WILDCARD
               (ns = cur._namespace) ? (ns.href == target_uri) : false
             else
-              cur._name == local
+              cur._name.equal?(local) || cur._name == local
             end
 
             if m
-              p = case fk
-              when FAST_NONE then true
-              when FAST_ATTR_EQ then _attr_unprefixed_eq?(cur, fname, fval)
-              when FAST_ATTR_NEQ then _attr_unprefixed_neq?(cur, fname, fval)
-              else _attr_unprefixed_exists?(cur, fname)
+              p = if fk == FAST_NONE
+                true
+              elsif fk == FAST_ATTR_EQ
+                _attr_unprefixed_eq?(cur, fname, fval)
+              elsif fk == FAST_ATTR_NEQ
+                _attr_unprefixed_neq?(cur, fname, fval)
+              else
+                _attr_unprefixed_exists?(cur, fname)
               end
               cnt += 1 if p
             end
@@ -2525,16 +2718,16 @@ module Nokogiri
         while cur
           if cur._node_type == ELEMENT_NODE
             nm = cur._name
-            if nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local
+            if (nm.equal?(local) || (nm.bytesize == llen && nm.getbyte(0) == lb0 && nm == local))
               ns = cur._namespace
-              if ns && (ns == target_ns || ns.href == target_uri)
+              if ns && (ns.equal?(target_ns) || ns.href == target_uri)
                 attrs = cur._attrs
                 if attrs
                   i = 0
                   alen = attrs.length
                   while i < alen
                     an = attrs[i]
-                    if an.bytesize == flen && an.getbyte(0) == fb0 && an == fname && attrs[i + 2].nil?
+                    if (an.equal?(fname) || (an.bytesize == flen && an.getbyte(0) == fb0 && an == fname)) && attrs[i + 2].nil?
                       cnt += 1 if attrs[i + 1] == fval
                       break
                     end

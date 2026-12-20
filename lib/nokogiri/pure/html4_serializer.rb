@@ -52,17 +52,48 @@ module Nokogiri
         "footer" => true, "main" => true, "aside" => true,
       }.freeze
 
+      TAG_VOID = 1
+      TAG_RAW = 2
+      TAG_BLOCK = 4
+      TAG_META = begin
+        tags = {}
+        VOID_ELEMENTS.each_key { |name| tags[name] = (tags[name] || 0) | TAG_VOID }
+        RAW_TEXT_ELEMENTS.each_key { |name| tags[name] = (tags[name] || 0) | TAG_RAW }
+        BLOCK_ELEMENTS.each_key { |name| tags[name] = (tags[name] || 0) | TAG_BLOCK }
+        tags.freeze
+      end
+
+      class NameCache
+        attr_reader :keys, :tag_flags, :attr_flags, :open_strs, :attr_open_strs, :close_strs, :empty_strs, :tag_map
+
+        def initialize
+          @keys           = Array.new(256)
+          @tag_flags      = Array.new(256, 0)
+          @attr_flags     = Array.new(256, 0)
+          @open_strs      = Array.new(256)
+          @attr_open_strs = Array.new(256)
+          @close_strs     = Array.new(256)
+          @empty_strs     = Array.new(256)
+          @tag_map        = {}
+        end
+      end
+
       class << self
         def serialize_to_string(node, encoding, indentation, save_options)
           t = node._node_type
           is_doc = (t == XML::Node::DOCUMENT_NODE || t == XML::Node::HTML_DOCUMENT_NODE)
-          cap = is_doc ? 32768 : 256
+          cap = if is_doc
+            src_sz = node._source_bytesize
+            src_sz > 0 ? (src_sz > 16_777_216 ? 16_777_216 : src_sz + (src_sz >> 3) + 64) : 32_768
+          else
+            256
+          end
           writer = Writer.new(encoding, indentation, save_options, cap)
           if is_doc
             writer.serialize_document(node)
           else
             writer.serialize_node(node, 0)
-            writer.buf
+            writer.finalize_buf
           end
         end
       end
@@ -71,7 +102,7 @@ module Nokogiri
         attr_reader :buf
 
         def initialize(encoding, indentation, save_options, cap)
-          @buf           = String.new(capacity: cap, encoding: Encoding::UTF_8)
+          @buf           = Pure::BinaryBuffer.new(cap)
           @encoding      = encoding
           @indentation   = indentation
           @format        = (save_options & SO::FORMAT) != 0
@@ -80,6 +111,19 @@ module Nokogiri
           @as_html       = (save_options & SO::AS_HTML) != 0
           @as_xhtml      = (save_options & SO::AS_XHTML) != 0
           @in_doc        = false
+          cache = Thread.current[:nokogiri_html4_name_cache] || (Thread.current[:nokogiri_html4_name_cache] = NameCache.new)
+          @cache             = cache
+          @name_keys         = cache.keys
+          @cached_tag_flags  = cache.tag_flags
+          @cached_attr_flags = cache.attr_flags
+          @open_strs         = cache.open_strs
+          @attr_open_strs    = cache.attr_open_strs
+          @close_strs        = cache.close_strs
+          @empty_strs        = cache.empty_strs
+        end
+
+        def finalize_buf
+          Pure::BinaryBuffer.to_utf8_string(@buf)
         end
 
         def serialize_document(doc)
@@ -87,35 +131,32 @@ module Nokogiri
           buf = @buf
 
           if @as_xhtml && !@no_decl
-            buf << '<?xml version="'
-            buf << (doc.version || "1.0")
-            buf << '"'
             if @encoding && !@encoding.empty?
-              buf << ' encoding="'
-              buf << @encoding
-              buf << '"'
+              buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" encoding="', @encoding, "\"?>\n")
+            else
+              buf.append_as_bytes('<?xml version="', doc.version || "1.0", "\"?>\n")
             end
-            buf << "?>\n"
           end
 
           c = doc._first_child
           while c
-            serialize_node(c, 0)
+            serialize_node(c, 0, false)
             buf << "\n"
             c = c._next_sibling
           end
-          buf
+          Pure::BinaryBuffer.to_utf8_string(buf)
         end
 
-        def serialize_node(node, depth)
+        def serialize_node(node, depth, in_raw = nil)
           t = node._node_type
           if t == XML::Node::ELEMENT_NODE
             serialize_element(node, depth)
           elsif t == XML::Node::TEXT_NODE
             s = node._content
             if s && !s.empty?
-              if @as_html && raw_text_parent?(node)
-                @buf << s
+              raw = in_raw.nil? ? (@as_html && raw_text_parent?(node)) : in_raw
+              if raw
+                @buf.append_as_bytes(s)
               else
                 append_html_text(s)
               end
@@ -123,30 +164,28 @@ module Nokogiri
           elsif t == XML::Node::CDATA_SECTION_NODE
             s = node._content
             if @as_html
-              @buf << s if s
+              @buf.append_as_bytes(s) if s
+            elsif s
+              @buf.append_as_bytes("<![CDATA[", s, "]]>")
             else
-              @buf << "<![CDATA["
-              @buf << s if s
-              @buf << "]]>"
+              @buf << "<![CDATA[]]>"
             end
           elsif t == XML::Node::COMMENT_NODE
-            @buf << "<!--"
             s = node._content
-            @buf << s if s
-            @buf << "-->"
+            if s
+              @buf.append_as_bytes("<!--", s, "-->")
+            else
+              @buf << "<!---->"
+            end
           elsif t == XML::Node::PI_NODE
-            @buf << "<?"
-            @buf << node._name
             s = node._content
             if s && !s.empty?
-              @buf << " "
-              @buf << s
+              @buf.append_as_bytes("<?", node._name, " ", s, @as_html ? ">" : "?>")
+            else
+              @buf.append_as_bytes("<?", node._name, @as_html ? ">" : "?>")
             end
-            @buf << (@as_html ? ">" : "?>")
           elsif t == XML::Node::ENTITY_REF_NODE
-            @buf << "&"
-            @buf << node._name
-            @buf << ";"
+            @buf.append_as_bytes("&", node._name, ";")
           elsif t == XML::Node::DTD_NODE
             serialize_dtd(node)
           elsif t == XML::Node::ATTRIBUTE_NODE
@@ -154,7 +193,7 @@ module Nokogiri
           elsif t == XML::Node::DOCUMENT_FRAG_NODE
             c = node._first_child
             while c
-              serialize_node(c, depth)
+              serialize_node(c, depth, false)
               c = c._next_sibling
             end
           end
@@ -162,35 +201,116 @@ module Nokogiri
 
         private
 
+        def cached_name_slot(name)
+          nlen = name.bytesize
+          return -1 if nlen == 0
+          slot = ((name.getbyte(0) * 33) ^ (name.getbyte(nlen - 1) * 7) ^ nlen) & 255
+          return slot if @name_keys[slot].equal?(name)
+
+          populate_name_slot(slot, name)
+        end
+
+        def populate_name_slot(slot, name)
+          map = @cache.tag_map
+          entry = map[name]
+          unless entry
+            return -1 if map.size >= 4096
+            tf = TAG_META[name] || 0
+            af = BOOLEAN_ATTRS[name] ? 1 : 0
+            entry = [tf, af, -"<#{name}>", -"<#{name}", -"</#{name}>", -"<#{name}></#{name}>"].freeze
+            map[-name] = entry
+          end
+          if name.frozen?
+            @name_keys[slot]         = name
+            @cached_tag_flags[slot]  = entry[0]
+            @cached_attr_flags[slot] = entry[1]
+            @open_strs[slot]         = entry[2]
+            @attr_open_strs[slot]    = entry[3]
+            @close_strs[slot]        = entry[4]
+            @empty_strs[slot]        = entry[5]
+            return slot
+          end
+          -1
+        end
+
+        def tag_flag?(name, flag)
+          slot = cached_name_slot(name)
+          if slot >= 0
+            (@cached_tag_flags[slot] & flag) != 0
+          else
+            ((TAG_META[name] || 0) & flag) != 0
+          end
+        end
+
+        def boolean_attr?(name)
+          slot = cached_name_slot(name)
+          if slot >= 0
+            @cached_attr_flags[slot] != 0
+          else
+            BOOLEAN_ATTRS.key?(name)
+          end
+        end
+
         def raw_text_parent?(node)
           p = node._parent
-          !p.nil? && p._node_type == XML::Node::ELEMENT_NODE && RAW_TEXT_ELEMENTS[p._name]
+          !p.nil? && p._node_type == XML::Node::ELEMENT_NODE && tag_flag?(p._name, TAG_RAW)
+        end
+
+        def escape_html_text_val(s)
+          len = s.bytesize
+          if Serializer::HAS_ERB_ESCAPE && len > 16
+            if s.byteindex("&").nil? && s.byteindex("<").nil? && s.byteindex(">").nil?
+              return s
+            elsif s.byteindex('"').nil? && s.byteindex("'").nil?
+              return Serializer::ERB_ESCAPE.html_escape(s)
+            end
+          end
+
+          i = 0
+          while i < len
+            b = s.getbyte(i)
+            if b <= 62 && (b == 38 || b == 60 || b == 62)
+              out = Pure::BinaryBuffer.new(len + 16)
+              append_html_text_slow_into(out, s, i, len)
+              return out
+            end
+            i += 1
+          end
+          s
         end
 
         def append_html_text(s)
           len = s.bytesize
-          tbl = HTML_TEXT_ESCAPE_BYTE
+          if Serializer::HAS_ERB_ESCAPE && len > 16
+            if s.byteindex("&").nil? && s.byteindex("<").nil? && s.byteindex(">").nil?
+              @buf.append_as_bytes(s)
+              return
+            elsif s.byteindex('"').nil? && s.byteindex("'").nil?
+              @buf.append_as_bytes(Serializer::ERB_ESCAPE.html_escape(s))
+              return
+            end
+          end
+
           i = 0
           while i < len
-            if tbl[s.getbyte(i)]
-              append_html_text_slow(s, i, len)
+            b = s.getbyte(i)
+            if b <= 62 && (b == 38 || b == 60 || b == 62)
+              append_html_text_slow_into(@buf, s, i, len)
               return
             end
             i += 1
           end
-          @buf << s
+          @buf.append_as_bytes(s)
         end
 
-        def append_html_text_slow(s, first_esc, len)
-          buf = @buf
-          tbl = HTML_TEXT_ESCAPE_BYTE
-          buf << s.byteslice(0, first_esc) if first_esc > 0
+        def append_html_text_slow_into(buf, s, first_esc, len)
+          buf.append_as_bytes(s.byteslice(0, first_esc)) if first_esc > 0
           seg_start = first_esc
           i = first_esc
           while i < len
             b = s.getbyte(i)
-            if tbl[b]
-              buf << s.byteslice(seg_start, i - seg_start) if i > seg_start
+            if b <= 62 && (b == 38 || b == 60 || b == 62)
+              buf.append_as_bytes(s.byteslice(seg_start, i - seg_start)) if i > seg_start
               if b == 38 # &
                 buf << "&amp;"
               elsif b == 60 # <
@@ -202,41 +322,53 @@ module Nokogiri
             end
             i += 1
           end
-          buf << s.byteslice(seg_start, len - seg_start) if seg_start < len
+          buf.append_as_bytes(s.byteslice(seg_start, len - seg_start)) if seg_start < len
         end
 
-        def append_attr_value(s)
+        def escape_attr_val(s)
           len = s.bytesize
-          return if len == 0
+          return "" if len == 0
 
           if @as_html
-            # Escape &, <, >, " (and neutralize quotes inside SSI '<!--' sequences as %22)
-            has_ssi = s.byteindex("<!--")
-            tbl = HTML_ATTR_ESCAPE_BYTE
+            if Serializer::HAS_ERB_ESCAPE && len > 12
+              escaped = Serializer::ERB_ESCAPE.html_escape(s)
+              if escaped.equal?(s) || (s.byteindex("'").nil? && (s.byteindex('"').nil? || s.byteindex("<!--").nil?))
+                return escaped
+              end
+            end
+
             i = 0
             while i < len
-              if tbl[s.getbyte(i)]
-                append_html_attr_slow(s, i, len, !has_ssi.nil?)
-                return
+              b = s.getbyte(i)
+              if b <= 62 && (b == 38 || b == 34 || b == 60 || b == 62)
+                has_ssi = s.byteindex('"') && s.byteindex("<!--")
+                out = Pure::BinaryBuffer.new(len + 16)
+                append_html_attr_slow_into(out, s, i, len, !has_ssi.nil?)
+                return out
               end
               i += 1
             end
-            @buf << s
+            s
           else
-            Serializer.escape_attr_into(@buf, s)
+            out = String.new("", capacity: len + 16)
+            Serializer.escape_attr_into(out, s)
+            out
           end
         end
 
-        def append_html_attr_slow(s, first_esc, len, escape_ssi_quote)
-          buf = @buf
-          tbl = HTML_ATTR_ESCAPE_BYTE
-          buf << s.byteslice(0, first_esc) if first_esc > 0
+        def append_attr_value(s)
+          return if s.bytesize == 0
+          @buf.append_as_bytes(escape_attr_val(s))
+        end
+
+        def append_html_attr_slow_into(buf, s, first_esc, len, escape_ssi_quote)
+          buf.append_as_bytes(s.byteslice(0, first_esc)) if first_esc > 0
           seg_start = first_esc
           i = first_esc
           while i < len
             b = s.getbyte(i)
-            if tbl[b]
-              buf << s.byteslice(seg_start, i - seg_start) if i > seg_start
+            if b <= 62 && (b == 38 || b == 34 || b == 60 || b == 62)
+              buf.append_as_bytes(s.byteslice(seg_start, i - seg_start)) if i > seg_start
               if b == 38 # &
                 buf << "&amp;"
               elsif b == 60 # <
@@ -250,24 +382,28 @@ module Nokogiri
             end
             i += 1
           end
-          buf << s.byteslice(seg_start, len - seg_start) if seg_start < len
+          buf.append_as_bytes(s.byteslice(seg_start, len - seg_start)) if seg_start < len
         end
 
         def serialize_standalone_attr(node)
           buf = @buf
-          buf << " "
           ns = node._namespace
+          prefix = ns && ns.prefix
           aname = node._name
-          if ns && ns.prefix
-            buf << ns.prefix
-            buf << ":"
-          end
-          buf << aname
           av = node._content
-          if @as_html && (av.nil? || (BOOLEAN_ATTRS[aname] && (av.empty? || av.casecmp?(aname))))
+          if @as_html && (av.nil? || (boolean_attr?(aname) && (av.empty? || av.casecmp?(aname))))
+            if prefix
+              buf.append_as_bytes(" ", prefix, ":", aname)
+            else
+              buf.append_as_bytes(" ", aname)
+            end
             return
           end
-          buf << '="'
+          if prefix
+            buf.append_as_bytes(" ", prefix, ":", aname, '="')
+          else
+            buf.append_as_bytes(" ", aname, '="')
+          end
           append_attr_value(av) if av && !av.empty?
           buf << '"'
         end
@@ -289,9 +425,7 @@ module Nokogiri
               end
             end
             if dp
-              buf << " xmlns:"
-              buf << dp
-              buf << '="'
+              buf.append_as_bytes(" xmlns:", dp, '="')
             else
               buf << ' xmlns="'
             end
@@ -332,62 +466,101 @@ module Nokogiri
               end
             end
 
-            buf << " "
-            if ans && (ap = ans.prefix)
-              buf << ap
-              buf << ":"
-            end
-            buf << aname
-            if @as_html && (av.nil? || (BOOLEAN_ATTRS[aname] && (av.empty? || av.casecmp?(aname))))
+            ap = ans && ans.prefix
+            if @as_html && (av.nil? || (boolean_attr?(aname) && (av.empty? || av.casecmp?(aname))))
+              if ap
+                buf.append_as_bytes(" ", ap, ":", aname)
+              else
+                buf.append_as_bytes(" ", aname)
+              end
               i += 4
               next
             end
-            buf << '="'
-            append_attr_value(av) if av && !av.empty?
-            buf << '"'
+            eav = (av && !av.empty?) ? escape_attr_val(av) : ""
+            if ap
+              buf.append_as_bytes(" ", ap, ":", aname, '="', eav, '"')
+            else
+              buf.append_as_bytes(" ", aname, '="', eav, '"')
+            end
             i += 4
           end
         end
 
         def serialize_element(elem, depth)
           buf = @buf
-          buf << "<"
           ns = elem._namespace
           prefix = ns ? ns.prefix : nil
           name = elem._name
-          if prefix
-            buf << prefix
-            buf << ":"
-          end
-          buf << name
-
-          if (defs = elem._ns_defs)
-            serialize_ns_defs(elem, defs)
-          end
-
-          if (attrs = elem._attrs)
-            serialize_attrs(name, attrs)
-          end
-
-          is_void = prefix.nil? && VOID_ELEMENTS[name]
+          defs = elem._ns_defs
+          attrs = elem._attrs
           first = elem._first_child
 
-          if first.nil?
-            if is_void
-              buf << (@as_xhtml ? " />" : ">")
-            else
-              buf << "></"
-              if prefix
-                buf << prefix
-                buf << ":"
+          if prefix.nil?
+            slot = cached_name_slot(name)
+            tflags = slot >= 0 ? @cached_tag_flags[slot] : (TAG_META[name] || 0)
+            is_void = (tflags & TAG_VOID) != 0
+            in_raw  = @as_html && (tflags & TAG_RAW) != 0
+
+            if first.nil? && defs.nil? && attrs.nil?
+              if is_void
+                if slot >= 0
+                  buf.append_as_bytes(@attr_open_strs[slot], @as_xhtml ? " />" : ">")
+                else
+                  buf.append_as_bytes("<", name, @as_xhtml ? " />" : ">")
+                end
+              elsif slot >= 0
+                buf.append_as_bytes(@empty_strs[slot])
+              else
+                buf.append_as_bytes("<", name, "></", name, ">")
               end
-              buf << name
+              return
+            end
+
+            if defs.nil? && attrs.nil?
+              if first && first._node_type == XML::Node::TEXT_NODE && first._next_sibling.nil? && !is_void
+                s = first._content
+                open_s = slot >= 0 ? @open_strs[slot] : "<#{name}>"
+                close_s = slot >= 0 ? @close_strs[slot] : "</#{name}>"
+                if s && !s.empty?
+                  txt = in_raw ? s : escape_html_text_val(s)
+                  buf.append_as_bytes(open_s, txt, close_s)
+                else
+                  buf.append_as_bytes(open_s, close_s)
+                end
+                return
+              end
+              buf.append_as_bytes(slot >= 0 ? @open_strs[slot] : "<#{name}>")
+            else
+              buf.append_as_bytes(slot >= 0 ? @attr_open_strs[slot] : "<#{name}")
+              serialize_ns_defs(elem, defs) if defs
+              serialize_attrs(name, attrs) if attrs
+              if first.nil?
+                if is_void
+                  buf << (@as_xhtml ? " />" : ">")
+                elsif slot >= 0
+                  buf.append_as_bytes(">", @close_strs[slot])
+                else
+                  buf.append_as_bytes("></", name, ">")
+                end
+                return
+              end
               buf << ">"
             end
-            return
-          end
 
-          buf << ">"
+            close_s = slot >= 0 ? @close_strs[slot] : nil
+          else
+            tflags = 0
+            in_raw = false
+            buf.append_as_bytes("<", prefix, ":", name)
+            serialize_ns_defs(elem, defs) if defs
+            serialize_attrs(name, attrs) if attrs
+            if first.nil?
+              buf.append_as_bytes("></", prefix, ":", name, ">")
+              return
+            end
+            buf << ">"
+            close_s = nil
+          end
 
           if @as_xhtml && @indent_active
             should_indent = true
@@ -408,26 +581,26 @@ module Nokogiri
                 buf << "\n"
                 k = 0
                 while k < next_depth
-                  buf << @indentation
+                  buf.append_as_bytes(@indentation)
                   k += 1
                 end
-                serialize_node(c, next_depth)
+                serialize_node(c, next_depth, in_raw)
                 c = c._next_sibling
               end
               buf << "\n"
               k = 0
               while k < depth
-                buf << @indentation
+                buf.append_as_bytes(@indentation)
                 k += 1
               end
             else
               c = first
               while c
-                serialize_node(c, next_depth)
+                serialize_node(c, next_depth, in_raw)
                 c = c._next_sibling
               end
             end
-          elsif @as_html && @format && BLOCK_ELEMENTS[name]
+          elsif @as_html && @format && (tflags & TAG_BLOCK) != 0
             # HTML4 formatting: only separate block element siblings with newlines (never indent inline elements!)
             should_break = false
             if first._next_sibling
@@ -438,7 +611,7 @@ module Nokogiri
                 if ct == XML::Node::TEXT_NODE || ct == XML::Node::CDATA_SECTION_NODE || ct == XML::Node::ENTITY_REF_NODE
                   should_break = false
                   break
-                elsif ct == XML::Node::ELEMENT_NODE && !BLOCK_ELEMENTS[c._name]
+                elsif ct == XML::Node::ELEMENT_NODE && !tag_flag?(c._name, TAG_BLOCK)
                   should_break = false
                   break
                 end
@@ -451,14 +624,14 @@ module Nokogiri
               c = first
               while c
                 buf << "\n"
-                serialize_node(c, next_depth)
+                serialize_node(c, next_depth, in_raw)
                 c = c._next_sibling
               end
               buf << "\n"
             else
               c = first
               while c
-                serialize_node(c, next_depth)
+                serialize_node(c, next_depth, in_raw)
                 c = c._next_sibling
               end
             end
@@ -466,39 +639,33 @@ module Nokogiri
             next_depth = depth + 1
             c = first
             while c
-              serialize_node(c, next_depth)
+              serialize_node(c, next_depth, in_raw)
               c = c._next_sibling
             end
           end
 
-          buf << "</"
-          if prefix
-            buf << prefix
-            buf << ":"
+          if close_s
+            buf.append_as_bytes(close_s)
+          elsif prefix
+            buf.append_as_bytes("</", prefix, ":", name, ">")
+          else
+            buf.append_as_bytes("</", name, ">")
           end
-          buf << name
-          buf << ">"
         end
 
         def serialize_dtd(dtd)
           buf = @buf
-          buf << "<!DOCTYPE "
-          buf << dtd._name
+          buf.append_as_bytes("<!DOCTYPE ", dtd._name)
           ext = dtd.external_id
           sys = dtd.system_id
           if ext
-            buf << ' PUBLIC "'
-            buf << ext
-            buf << '"'
             if sys
-              buf << ' "'
-              buf << sys
-              buf << '"'
+              buf.append_as_bytes(' PUBLIC "', ext, '" "', sys, '"')
+            else
+              buf.append_as_bytes(' PUBLIC "', ext, '"')
             end
           elsif sys
-            buf << ' SYSTEM "'
-            buf << sys
-            buf << '"'
+            buf.append_as_bytes(' SYSTEM "', sys, '"')
           end
           buf << ">"
         end

@@ -172,10 +172,9 @@ module Nokogiri
 
           def write_node(node, depth, in_cdata_elem)
             nt = node._node_type
-            case nt
-            when ELEMENT_NODE
+            if nt == ELEMENT_NODE
               write_element(node, depth)
-            when TEXT_NODE
+            elsif nt == TEXT_NODE
               s = node._content
               return if s.nil? || s.empty?
               if node._name.equal?(TEXTNOENC_NAME)
@@ -185,15 +184,15 @@ module Nokogiri
               else
                 Pure::Serializer.escape_text_into(@buf, s)
               end
-            when CDATA_SECTION_NODE
+            elsif nt == CDATA_SECTION_NODE
               s = node._content
               write_cdata(s) if s && !s.empty?
-            when COMMENT_NODE
+            elsif nt == COMMENT_NODE
               @buf << "<!--"
               s = node._content
               @buf << s if s
               @buf << "-->"
-            when PI_NODE
+            elsif nt == PI_NODE
               @buf << "<?"
               @buf << node._name
               s = node._content
@@ -396,10 +395,9 @@ module Nokogiri
 
           def write_node(node, depth, raw_text)
             nt = node._node_type
-            case nt
-            when ELEMENT_NODE
+            if nt == ELEMENT_NODE
               write_element(node, depth)
-            when TEXT_NODE, CDATA_SECTION_NODE
+            elsif nt == TEXT_NODE || nt == CDATA_SECTION_NODE
               s = node._content
               return if s.nil? || s.empty?
               if raw_text || node._name.equal?(TEXTNOENC_NAME)
@@ -407,12 +405,12 @@ module Nokogiri
               else
                 Pure::Serializer.escape_text_into(@buf, s)
               end
-            when COMMENT_NODE
+            elsif nt == COMMENT_NODE
               @buf << "<!--"
               s = node._content
               @buf << s if s
               @buf << "-->"
-            when PI_NODE
+            elsif nt == PI_NODE
               @buf << "<?"
               @buf << node._name
               s = node._content

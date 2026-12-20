@@ -539,73 +539,73 @@ module Nokogiri
             begin
               while i < len
                 inst = list[i]
-                case inst.op
-                when Compiler::INS_TEXT
+                op = inst.op
+                if op == Compiler::INS_TEXT
                   append_text(out, inst.a, inst.b)
 
-                when Compiler::INS_VALUE_OF
+                elsif op == Compiler::INS_VALUE_OF
                   str = @ev.eval_to_string_in_xslt(inst.a, @current_node, @current_pos, @current_size, inst.ns_map)
                   append_text(out, str, inst.b) unless str.empty?
 
-                when Compiler::INS_LITERAL_ELEM
+                elsif op == Compiler::INS_LITERAL_ELEM
                   exec_literal_element(inst, out)
 
-                when Compiler::INS_FOR_EACH
+                elsif op == Compiler::INS_FOR_EACH
                   exec_for_each(inst, out)
 
-                when Compiler::INS_APPLY_TEMPLATES
+                elsif op == Compiler::INS_APPLY_TEMPLATES
                   exec_apply_templates(inst, out)
 
-                when Compiler::INS_IF
+                elsif op == Compiler::INS_IF
                   val = @ev.eval_in_xslt(inst.a, @current_node, @current_pos, @current_size, inst.ns_map)
                   execute_instructions(inst.b, out) if @ev.to_boolean(val)
 
-                when Compiler::INS_CHOOSE
+                elsif op == Compiler::INS_CHOOSE
                   exec_choose(inst, out)
 
-                when Compiler::INS_COPY_OF
+                elsif op == Compiler::INS_COPY_OF
                   val = @ev.eval_in_xslt(inst.a, @current_node, @current_pos, @current_size, inst.ns_map)
                   exec_copy_of(val, out)
 
-                when Compiler::INS_COPY
+                elsif op == Compiler::INS_COPY
                   exec_copy(inst, out)
 
-                when Compiler::INS_VARIABLE
+                elsif op == Compiler::INS_VARIABLE
                   unless pushed_frame
                     frames.push({})
                     pushed_frame = true
                   end
                   frames[-1][inst.a] = eval_var_binding(inst.b, inst.c, inst.ns_map)
 
-                when Compiler::INS_CALL_TEMPLATE
+                elsif op == Compiler::INS_CALL_TEMPLATE
                   exec_call_template(inst, out)
 
-                when Compiler::INS_APPLY_IMPORTS
+                elsif op == Compiler::INS_APPLY_IMPORTS
                   exec_apply_imports(out)
 
-                when Compiler::INS_ELEMENT
+                elsif op == Compiler::INS_ELEMENT
                   exec_element(inst, out)
 
-                when Compiler::INS_ATTRIBUTE
+                elsif op == Compiler::INS_ATTRIBUTE
                   exec_attribute(inst, out)
 
-                when Compiler::INS_COMMENT
+                elsif op == Compiler::INS_COMMENT
                   txt = eval_body_to_string(inst.a)
                   txt = txt.gsub("--", "- -")
                   txt = "#{txt} " if txt.end_with?("-")
                   out._append_child_fast(XML::Comment._fast_new(out.document, txt, 0))
 
-                when Compiler::INS_PI
+                elsif op == Compiler::INS_PI
                   pi_name = eval_avt(inst.a).strip
                   raise RuntimeError, "Invalid processing-instruction name '#{pi_name}'" if pi_name.empty? || pi_name.casecmp?("xml") || pi_name.include?(":")
                   txt = eval_body_to_string(inst.b).gsub("?>", "? >")
                   out._append_child_fast(XML::ProcessingInstruction._fast_new(out.document, pi_name, txt, 0))
 
-                when Compiler::INS_NUMBER
+                elsif op == Compiler::INS_NUMBER
                   str = exec_number(inst)
                   append_text(out, str, false) unless str.empty?
 
-                when Compiler::INS_MESSAGE
+                elsif op == Compiler::INS_MESSAGE
                   msg = eval_body_to_string(inst.b)
                   if inst.a
                     raise RuntimeError, msg
@@ -613,11 +613,11 @@ module Nokogiri
                     $stderr.puts(msg) unless msg.empty?
                   end
 
-                when Compiler::INS_FUNC_RESULT
+                elsif op == Compiler::INS_FUNC_RESULT
                   val = eval_var_binding(inst.a, inst.b, inst.ns_map)
                   throw(:xslt_func_result, val)
 
-                when Compiler::INS_EXTENSION_ELEM
+                elsif op == Compiler::INS_EXTENSION_ELEM
                   if inst.b && !inst.b.empty?
                     execute_instructions(inst.b, out)
                   else
@@ -759,11 +759,10 @@ module Nokogiri
             nt = node._node_type
             doc = out.document
 
-            case nt
-            when DOCUMENT_NODE, HTML_DOCUMENT_NODE
+            if nt == DOCUMENT_NODE || nt == HTML_DOCUMENT_NODE
               execute_instructions(inst.b, out)
 
-            when ELEMENT_NODE
+            elsif nt == ELEMENT_NODE
               elem = XML::Element._fast_new(doc, node._name, 0)
               out._append_child_fast(elem)
 
@@ -782,20 +781,20 @@ module Nokogiri
               apply_attribute_sets(inst.a, elem) if inst.a
               execute_instructions(inst.b, elem)
 
-            when ATTRIBUTE_NODE
+            elsif nt == ATTRIBUTE_NODE
               if out._node_type == ELEMENT_NODE && out._first_child.nil?
                 ns = node._namespace
                 set_element_attr(out, node._name, ns&.prefix, ns&.href, node._content || "")
               end
 
-            when TEXT_NODE, CDATA_SECTION_NODE
+            elsif nt == TEXT_NODE || nt == CDATA_SECTION_NODE
               s = node._content
               append_text(out, s, false) if s && !s.empty?
 
-            when COMMENT_NODE
+            elsif nt == COMMENT_NODE
               out._append_child_fast(XML::Comment._fast_new(doc, node._content || "", 0))
 
-            when PI_NODE
+            elsif nt == PI_NODE
               out._append_child_fast(XML::ProcessingInstruction._fast_new(doc, node._name, node._content || "", 0))
             end
           end
@@ -830,15 +829,14 @@ module Nokogiri
 
             nt = node._node_type
             doc = out.document
-            case nt
-            when DOCUMENT_NODE, HTML_DOCUMENT_NODE
+            if nt == DOCUMENT_NODE || nt == HTML_DOCUMENT_NODE
               c = node._first_child
               while c
                 deep_copy_node_into(c, out)
                 c = c._next_sibling
               end
 
-            when ELEMENT_NODE
+            elsif nt == ELEMENT_NODE
               elem = XML::Element._fast_new(doc, node._name, 0)
               out._append_child_fast(elem)
 
@@ -868,21 +866,21 @@ module Nokogiri
                 c = c._next_sibling
               end
 
-            when ATTRIBUTE_NODE
+            elsif nt == ATTRIBUTE_NODE
               if out._node_type == ELEMENT_NODE && out._first_child.nil?
                 ns = node._namespace
                 set_element_attr(out, node._name, ns&.prefix, ns&.href, node._content || "")
               end
 
-            when TEXT_NODE, CDATA_SECTION_NODE
+            elsif nt == TEXT_NODE || nt == CDATA_SECTION_NODE
               s = node._content
               doe = node._name.equal?(TEXTNOENC_NAME)
               append_text(out, s, doe) if s && !s.empty?
 
-            when COMMENT_NODE
+            elsif nt == COMMENT_NODE
               out._append_child_fast(XML::Comment._fast_new(doc, node._content || "", 0))
 
-            when PI_NODE
+            elsif nt == PI_NODE
               out._append_child_fast(XML::ProcessingInstruction._fast_new(doc, node._name, node._content || "", 0))
             end
           end
@@ -983,14 +981,18 @@ module Nokogiri
             return nodes if nodes.length <= 1
 
             # Evaluate AVT parameters of each xsl:sort in the CALLER's context!
-            specs = sort_specs.map do |sp|
-              {
-                ast: sp.select_ast,
-                ns_map: sp.ns_map,
-                numeric: eval_avt(sp.data_type_avt) == "number",
-                desc: eval_avt(sp.order_avt) == "descending",
-                case_order: sp.case_order_avt ? eval_avt(sp.case_order_avt) : nil,
-              }
+            specs = Array.new(sort_specs.length)
+            si = 0
+            while si < sort_specs.length
+              sp = sort_specs[si]
+              specs[si] = [
+                sp.select_ast,
+                sp.ns_map,
+                eval_avt(sp.data_type_avt) == "number",
+                eval_avt(sp.order_avt) == "descending",
+                sp.case_order_avt ? eval_avt(sp.case_order_avt) : nil,
+              ]
+              si += 1
             end
 
             saved_node = @current_node
@@ -998,7 +1000,7 @@ module Nokogiri
             saved_size = @current_size
             len = nodes.length
 
-            # Precompute sort keys for every node (Schwartzian transform + index for stability)
+            # Store each node and its keys in one tuple (stable tie-breaking index included).
             keyed = Array.new(len)
             begin
               @current_size = len
@@ -1007,15 +1009,15 @@ module Nokogiri
                 n = nodes[i]
                 @current_node = n
                 @current_pos  = i + 1
-                keys = specs.map do |sp|
-                  v = @ev.eval_in_xslt(sp[:ast], n, i + 1, len, sp[:ns_map])
-                  if sp[:numeric]
-                    @ev.to_number(v)
-                  else
-                    @ev.to_string(v)
-                  end
+                entry = [n, i]
+                si = 0
+                while si < specs.length
+                  sp = specs[si]
+                  v = @ev.eval_in_xslt(sp[0], n, i + 1, len, sp[1])
+                  entry << (sp[2] ? @ev.to_number(v) : @ev.to_string(v))
+                  si += 1
                 end
-                keyed[i] = [n, i, keys]
+                keyed[i] = entry
                 i += 1
               end
             ensure
@@ -1025,16 +1027,14 @@ module Nokogiri
             end
 
             keyed.sort! do |a, b|
-              ka = a[2]
-              kb = b[2]
               cmp = 0
               si = 0
               slen = specs.length
               while si < slen
                 sp = specs[si]
-                va = ka[si]
-                vb = kb[si]
-                if sp[:numeric]
+                va = a[si + 2]
+                vb = b[si + 2]
+                if sp[2]
                   a_nan = va.nan?
                   b_nan = vb.nan?
                   if a_nan && b_nan
@@ -1047,10 +1047,10 @@ module Nokogiri
                     c = va <=> vb
                   end
                 else
-                  c = compare_sort_strings(va, vb, sp[:case_order])
+                  c = compare_sort_strings(va, vb, sp[4])
                 end
                 if c != 0
-                  cmp = sp[:desc] ? -c : c
+                  cmp = sp[3] ? -c : c
                   break
                 end
                 si += 1
@@ -1058,11 +1058,16 @@ module Nokogiri
               cmp == 0 ? (a[1] <=> b[1]) : cmp
             end
 
-            keyed.map { |entry| entry[0] }
+            i = 0
+            while i < keyed.length
+              keyed[i] = keyed[i][0]
+              i += 1
+            end
+            keyed
           end
 
           def compare_sort_strings(a, b, case_order)
-            return 0 if a == b
+            return 0 if a.equal?(b) || a == b
             if case_order == "upper-first" || case_order == "lower-first"
               da = a.downcase
               db = b.downcase
@@ -1401,8 +1406,11 @@ module Nokogiri
                 cur << str
               end
             else
-              klass = doe ? Pure::Serializer::TextNoEnc : XML::Text
-              txt = klass.allocate._init_node(out.document, TEXT_NODE, name, str.dup, 0)
+              txt = if doe
+                Pure::Serializer::TextNoEnc.allocate._init_node(out.document, TEXT_NODE, name, str.dup, 0)
+              else
+                XML::Text.allocate._init_node(out.document, TEXT_NODE, name, str.dup, 0)
+              end
               out._append_child_fast(txt)
             end
           end
@@ -1502,6 +1510,10 @@ module Nokogiri
             end
 
             # Overwrite existing attribute with same (local, ns_uri) or append
+            doc = elem._document
+            if doc && !doc._has_ctrl_attr? && val && (!val.frozen? || val.byteindex("\n") || val.byteindex("\t") || val.byteindex("\r"))
+              doc._mark_has_ctrl_attr
+            end
             attrs = elem._attrs
             if attrs
               i = 0

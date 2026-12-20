@@ -8,7 +8,7 @@ module Nokogiri
           unless doc_or_node.is_a?(Document)
             raise ArgumentError, "Expected a Nokogiri::XML::Document, got #{doc_or_node.class}"
           end
-          node = allocate
+          node = equal?(Attr) ? Attr.allocate : allocate
           node._init_node(doc_or_node, Node::ATTRIBUTE_NODE, name.to_s, "", 0)
           node.send(:initialize, doc_or_node, name, *rest)
           doc_or_node.decorate(node) if doc_or_node._has_decorators?
@@ -17,11 +17,12 @@ module Nokogiri
         end
 
         def _from_element(element, name, value, ns)
-          node = allocate
-          node._init_node(element._document, Node::ATTRIBUTE_NODE, name, value, element._line)
+          node = Attr.allocate
+          doc = element._document
+          node._init_node(doc, Node::ATTRIBUTE_NODE, name, value, element._line)
           node._parent = element
           node._namespace = ns
-          element._document.decorate(node) if element._document._has_decorators?
+          doc.decorate(node) if doc._has_decorators?
           node
         end
       end
@@ -38,7 +39,11 @@ module Nokogiri
 
         _unlink_all_children
         @document._clear_attr_raw_value(@parent, @name, @namespace) if @parent
-        @content = val.nil? ? nil : val.to_s
+        s = val.nil? ? nil : val.to_s
+        if s && (!s.frozen? || s.byteindex("\n") || s.byteindex("\t") || s.byteindex("\r"))
+          @document._mark_has_ctrl_attr
+        end
+        @content = s
         _sync_attr_to_parent
         val
       end

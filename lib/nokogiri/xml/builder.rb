@@ -24,10 +24,12 @@ module Nokogiri
           @parent = @doc = related_class("Document").new
         end
 
-        @context        = nil
-        @arity          = nil
-        @ns_prefix      = nil
-        @tag_name_cache = Thread.current[:nokogiri_builder_tag_cache] || (Thread.current[:nokogiri_builder_tag_cache] = {})
+        @context              = nil
+        @arity                = nil
+        @ns_prefix            = nil
+        @last_needs_reconcile = false
+        @tag_name_cache       = Thread.current[:nokogiri_builder_tag_cache] || (Thread.current[:nokogiri_builder_tag_cache] = {})
+        @plain_attr_cache     = Thread.current[:nokogiri_builder_attr_cache] || (Thread.current[:nokogiri_builder_attr_cache] = {})
 
         if options.empty?
           @doc.namespace_inheritance = true
@@ -97,29 +99,67 @@ module Nokogiri
       private
 
       def _create_element_fast(tag, args)
+        @last_needs_reconcile = false
         elm = Element._fast_new(@doc, tag, 0)
         @doc.decorate(elm) if @doc._has_decorators?
 
+        attrs_arr = nil
+        attr_cache = @plain_attr_cache
+        doc = @doc
         i = 0
         alen = args.length
         while i < alen
           arg = args[i]
-          if arg.is_a?(Hash)
+          if Hash === arg
             arg.each do |k, v|
-              key = k.is_a?(Symbol) ? k.name : k.to_s
-              if key.getbyte(0) == 120 && (key == "xmlns" || key.start_with?("xmlns:"))
-                ns_name = key.bytesize == 5 ? nil : key.byteslice(6, key.bytesize - 6)
-                elm.add_namespace_definition(ns_name, v)
+              plain_key = Symbol === k ? attr_cache[k] : nil
+              unless plain_key
+                key = Symbol === k ? k.name : k.to_s
+                if key.getbyte(0) == 120 && (key == "xmlns" || key.start_with?("xmlns:"))
+                  elm._attrs = attrs_arr if attrs_arr
+                  attrs_arr = nil
+                  ns_name = key.bytesize == 5 ? nil : key.byteslice(6, key.bytesize - 6)
+                  elm.add_namespace_definition(ns_name, v)
+                  next
+                elsif (Symbol === k || String === k) && key.byteindex(":").nil?
+                  attr_cache[k] = key if Symbol === k && attr_cache.size < 4096
+                  plain_key = key
+                else
+                  elm._attrs = attrs_arr if attrs_arr
+                  attrs_arr = nil
+                  @last_needs_reconcile = true
+                  elm[key] = v.to_s
+                  next
+                end
+              end
+              attrs_arr ||= elm._attrs
+              attr_value = String === v ? v : v.to_s
+              if !doc._has_ctrl_attr? && (!attr_value.frozen? || attr_value.byteindex("\n") || attr_value.byteindex("\t") || attr_value.byteindex("\r"))
+                doc._mark_has_ctrl_attr
+              end
+              if attrs_arr
+                attr_idx = 0
+                attr_len = attrs_arr.length
+                while attr_idx < attr_len
+                  ak = attrs_arr[attr_idx]
+                  if (ak.equal?(plain_key) || ak == plain_key) && attrs_arr[attr_idx + 2].nil?
+                    attrs_arr[attr_idx + 1] = attr_value
+                    break
+                  end
+                  attr_idx += 4
+                end
+                attrs_arr.push(plain_key, attr_value, nil, nil) if attr_idx == attr_len
               else
-                elm[key] = v.to_s
+                attrs_arr = [plain_key, attr_value, nil, nil]
               end
             end
           else
-            s = arg.to_s
-            elm._append_child_fast(Text._fast_new(@doc, s, 0)) unless s.empty?
+            s = String === arg ? arg : arg.to_s
+            elm._append_child_fast(Text._fast_new(doc, s, 0)) unless s.empty?
           end
           i += 1
         end
+        elm._attrs = attrs_arr if attrs_arr
 
         if (defs = elm._ns_defs)
           j = 0
@@ -163,7 +203,35 @@ module Nokogiri
       end
 
       def insert(node, &block)
-        node = @parent.add_child(node)
+        parent = @parent
+        needs_reconcile = @last_needs_reconcile
+        @last_needs_reconcile = false if needs_reconcile
+        fast_attach = !needs_reconcile && node._parent.nil? && node._document.equal?(@doc)
+        if fast_attach
+          if node._node_type == Node::TEXT_NODE && parent._last_child && parent._last_child._node_type == Node::TEXT_NODE
+            fast_attach = false
+          else
+            parent_type = parent._node_type
+            if parent_type == Node::ELEMENT_NODE
+              if node._node_type == Node::ELEMENT_NODE
+                fast_attach = node._ns_defs.nil? && node._namespace.nil? && !node._name.include?(":")
+                if fast_attach
+                  parent_ns = parent._lookup_namespace(nil)
+                  if parent_ns && !parent_ns.href.empty?
+                    node._namespace = parent_ns
+                  elsif @doc.namespace_inheritance && parent._namespace
+                    node._namespace = parent._namespace
+                  end
+                end
+              end
+            elsif parent_type == Node::DOCUMENT_NODE
+              fast_attach = parent.root.nil?
+            else
+              fast_attach = false
+            end
+          end
+        end
+        node = fast_attach ? parent._append_child_fast(node) : parent.add_child(node)
         if block
           begin
             old_parent = @parent

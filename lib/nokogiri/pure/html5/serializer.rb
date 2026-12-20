@@ -100,7 +100,6 @@ module Nokogiri
             is_doc = node_type == DOCUMENT_NODE || node_type == HTML_DOCUMENT_NODE || node_type == DOCUMENT_FRAG_NODE
             writer = Writer.new(is_doc ? 32_768 : 256, preserve_newline, noscript_as_text)
             writer.serialize(node)
-            writer.buf
           end
 
           def prepend_newline?(node)
@@ -119,13 +118,27 @@ module Nokogiri
         end
 
         # Shape-stable writer: all state is created here, in a fixed order.
+        class Cache
+          attr_reader :tag_keys, :tag_metas
+
+          def initialize
+            @tag_keys  = Array.new(128)
+            @tag_metas = Array.new(128)
+          end
+        end
+
         class Writer
           attr_reader :buf
 
           def initialize(capacity, preserve_newline, noscript_as_text)
-            @buf = String.new(capacity: capacity, encoding: Encoding::UTF_8)
+            @buf  = Pure::BinaryBuffer.new(capacity)
+            @esc  = Pure::BinaryBuffer.new(256)
+            @aesc = Pure::BinaryBuffer.new(256)
             @preserve_newline = preserve_newline
             @noscript_as_text = noscript_as_text
+            c = Thread.current[:nokogiri_html5_serializer_cache] || (Thread.current[:nokogiri_html5_serializer_cache] = Cache.new)
+            @tag_keys  = c.tag_keys
+            @tag_metas = c.tag_metas
           end
 
           def serialize(node)
@@ -141,8 +154,8 @@ module Nokogiri
                 if parent && parent._node_type == ELEMENT_NODE && parent._namespace.nil?
                   kind = HTML_TAG_KIND[parent._name]
                   if kind == KIND_RAWTEXT || (kind == KIND_NOSCRIPT && @noscript_as_text)
-                    @buf << content
-                    return @buf
+                    @buf.append_as_bytes(content)
+                    return Pure::BinaryBuffer.to_utf8_string(@buf)
                   end
                 end
                 append_text(content)
@@ -150,7 +163,7 @@ module Nokogiri
             else
               serialize_other(node, node_type)
             end
-            @buf
+            Pure::BinaryBuffer.to_utf8_string(@buf)
           end
 
           private
@@ -165,7 +178,7 @@ module Nokogiri
                 content = child._content
                 if content && !content.empty?
                   if rawtext
-                    buf << content
+                    buf.append_as_bytes(content)
                   else
                     append_text(content)
                   end
@@ -180,14 +193,14 @@ module Nokogiri
           def serialize_other(node, node_type)
             buf = @buf
             if node_type == COMMENT_NODE
-              buf << "<!--"
               content = node._content
-              buf << content if content
-              buf << "-->"
+              if content
+                buf.append_as_bytes("<!--", content, "-->")
+              else
+                buf << "<!---->"
+              end
             elsif node_type == DTD_NODE
-              buf << "<!DOCTYPE "
-              buf << node._name
-              buf << ">"
+              buf.append_as_bytes("<!DOCTYPE ", node._name, ">")
             elsif node_type == ATTRIBUTE_NODE
               append_attribute_name(node._name, node._namespace)
               buf << '="'
@@ -195,19 +208,19 @@ module Nokogiri
               append_attr(content) if content && !content.empty?
               buf << '"'
             elsif node_type == CDATA_SECTION_NODE
-              buf << "<![CDATA["
               content = node._content
-              buf << content if content
-              buf << "]]>"
+              if content
+                buf.append_as_bytes("<![CDATA[", content, "]]>")
+              else
+                buf << "<![CDATA[]]>"
+              end
             elsif node_type == PI_NODE
-              buf << "<?"
-              buf << node._name
               content = node._content
               if content && !content.empty?
-                buf << " "
-                buf << content
+                buf.append_as_bytes("<?", node._name, " ", content, ">")
+              else
+                buf.append_as_bytes("<?", node._name, ">")
               end
-              buf << ">"
             elsif node_type == DOCUMENT_NODE || node_type == HTML_DOCUMENT_NODE || node_type == DOCUMENT_FRAG_NODE
               serialize_children(node._first_child, false)
             end
@@ -218,37 +231,83 @@ module Nokogiri
             namespace = elem._namespace
             buf = @buf
             attrs = elem._attrs
-            meta = TAG_META[name]
-            if meta
-              if attrs
-                buf << meta[2]
-                append_attrs(attrs)
-                buf << ">"
+            nlen = name.bytesize
+            meta = if nlen > 0
+              slot = ((name.getbyte(0) * 33) ^ (name.getbyte(nlen - 1) * 7) ^ nlen) & 127
+              if @tag_keys[slot].equal?(name)
+                @tag_metas[slot]
               else
-                buf << meta[1]
+                m = TAG_META[name]
+                if m && name.frozen?
+                  @tag_keys[slot]  = name
+                  @tag_metas[slot] = m
+                end
+                m
               end
-              if namespace.nil?
-                kind = meta[0]
-                if kind != 0
-                  serialize_special_body(elem, meta[3], kind)
+            end
+
+            if meta
+              first_child = elem._first_child
+              if namespace.nil? && meta[0] != 0
+                if attrs
+                  buf << meta[2]
+                  append_attrs(attrs)
+                  buf << ">"
+                else
+                  buf << meta[1]
+                end
+                serialize_special_body(elem, meta[3], meta[0])
+                return
+              end
+
+              if attrs.nil?
+                if first_child.nil?
+                  buf.append_as_bytes(meta[1], meta[3])
+                  return
+                elsif first_child._node_type == TEXT_NODE && first_child._next_sibling.nil?
+                  content = first_child._content
+                  if content && !content.empty?
+                    buf.append_as_bytes(meta[1], escape_text_val(content), meta[3])
+                  else
+                    buf.append_as_bytes(meta[1], meta[3])
+                  end
                   return
                 end
+                buf << meta[1]
+                serialize_children(first_child, false)
+                buf << meta[3]
+              else
+                if attrs.length == 4 && attrs[2].nil?
+                  av0 = attrs[1]
+                  eav0 = (av0 && !av0.empty?) ? escape_attr_val(av0) : ""
+                  if first_child.nil?
+                    buf.append_as_bytes(meta[2], " ", attrs[0], '="', eav0, '">', meta[3])
+                    return
+                  elsif first_child._node_type == TEXT_NODE && first_child._next_sibling.nil?
+                    content = first_child._content
+                    if content && !content.empty?
+                      buf.append_as_bytes(meta[2], " ", attrs[0], '="', eav0, '">', escape_text_val(content), meta[3])
+                    else
+                      buf.append_as_bytes(meta[2], " ", attrs[0], '="', eav0, '">', meta[3])
+                    end
+                    return
+                  end
+                  buf.append_as_bytes(meta[2], " ", attrs[0], '="', eav0, '">')
+                else
+                  buf << meta[2]
+                  append_attrs(attrs)
+                  buf << ">"
+                end
+                serialize_children(first_child, false) if first_child
+                buf << meta[3]
               end
-              first_child = elem._first_child
-              serialize_children(first_child, false) if first_child
-              buf << meta[3]
             else
-              buf << "<"
-              buf << name
-              if attrs
-                append_attrs(attrs)
-              end
+              buf.append_as_bytes("<", name)
+              append_attrs(attrs) if attrs
               buf << ">"
               first_child = elem._first_child
               serialize_children(first_child, false) if first_child
-              buf << "</"
-              buf << name
-              buf << ">"
+              buf.append_as_bytes("</", name, ">")
             end
           end
 
@@ -257,17 +316,18 @@ module Nokogiri
             index = 0
             attrs_length = attrs.length
             while index < attrs_length
-              buf << " "
               ans = attrs[index + 2]
-              if ans.nil?
-                buf << attrs[index]
-              else
-                append_attribute_name(attrs[index], ans)
-              end
-              buf << '="'
               value = attrs[index + 1]
-              append_attr(value) if value && !value.empty?
-              buf << '"'
+              if ans.nil?
+                eav = (value && !value.empty?) ? escape_attr_val(value) : ""
+                buf.append_as_bytes(" ", attrs[index], '="', eav, '"')
+              else
+                buf << " "
+                append_attribute_name(attrs[index], ans)
+                buf << '="'
+                append_attr(value) if value && !value.empty?
+                buf << '"'
+              end
               index += 4
             end
           end
@@ -297,7 +357,7 @@ module Nokogiri
           def append_attribute_name(name, namespace)
             buf = @buf
             unless namespace
-              buf << name
+              buf.append_as_bytes(name)
               return
             end
 
@@ -308,67 +368,80 @@ module Nokogiri
               if name == "xmlns"
                 buf << "xmlns"
               else
-                buf << "xmlns:"
-                buf << name
+                buf.append_as_bytes("xmlns:", name)
               end
             elsif href == XLINK_NS_URI
               append_fixed_prefix_local("xlink", name)
             else
               prefix = namespace.prefix
               if prefix
-                buf << prefix
-                buf << ":"
+                buf.append_as_bytes(prefix, ":", name)
+              else
+                buf.append_as_bytes(name)
               end
-              buf << name
             end
           end
 
           def append_fixed_prefix_local(prefix, name)
             buf = @buf
             colon = name.byteindex(":")
-            buf << prefix
-            buf << ":"
             if colon
-              buf << name.byteslice(colon + 1, name.bytesize - colon - 1)
+              buf.append_as_bytes(prefix, ":", name.byteslice(colon + 1, name.bytesize - colon - 1))
             else
-              buf << name
+              buf.append_as_bytes(prefix, ":", name)
             end
+          end
+
+          def escape_text_val(str)
+            length = str.bytesize
+            index = 0
+            while index < length
+              byte = str.getbyte(index)
+              if byte <= 62
+                return escape_text_slow_str(str, index, length) if byte == 38 || byte == 60 || byte == 62
+              elsif byte == 194 && index + 1 < length && str.getbyte(index + 1) == 160
+                return escape_text_slow_str(str, index, length)
+              end
+              index += 1
+            end
+            str
+          end
+
+          def escape_text_slow_str(str, first_escape, length)
+            out = @esc
+            out.clear
+            append_text_escaped_into(out, str, first_escape, length)
+            out
           end
 
           def append_text(str)
             length = str.bytesize
-            table = TEXT_ESCAPE_BYTE
             index = 0
             while index < length
               byte = str.getbyte(index)
-              if table[byte] && (byte != 194 || (index + 1 < length && str.getbyte(index + 1) == 160))
-                append_text_escaped(str, index, length)
+              if byte <= 62
+                if byte == 38 || byte == 60 || byte == 62
+                  append_text_escaped_into(@buf, str, index, length)
+                  return
+                end
+              elsif byte == 194 && index + 1 < length && str.getbyte(index + 1) == 160
+                append_text_escaped_into(@buf, str, index, length)
                 return
               end
               index += 1
             end
-            @buf << str
+            @buf.append_as_bytes(str)
           end
 
-          def append_text_escaped(str, first_escape, length)
-            buf = @buf
-            table = TEXT_ESCAPE_BYTE
-            buf << str.byteslice(0, first_escape) if first_escape > 0
+          def append_text_escaped_into(buf, str, first_escape, length)
+            buf.append_as_bytes(str.byteslice(0, first_escape)) if first_escape > 0
             segment_start = first_escape
             index = first_escape
             while index < length
               byte = str.getbyte(index)
-              if table[byte]
-                if byte == 194
-                  if index + 1 < length && str.getbyte(index + 1) == 160
-                    buf << str.byteslice(segment_start, index - segment_start) if index > segment_start
-                    buf << "&nbsp;"
-                    index += 2
-                    segment_start = index
-                    next
-                  end
-                else
-                  buf << str.byteslice(segment_start, index - segment_start) if index > segment_start
+              if byte <= 62
+                if byte == 38 || byte == 60 || byte == 62
+                  buf.append_as_bytes(str.byteslice(segment_start, index - segment_start)) if index > segment_start
                   if byte == 38
                     buf << "&amp;"
                   elsif byte == 60
@@ -380,46 +453,68 @@ module Nokogiri
                   segment_start = index
                   next
                 end
+              elsif byte == 194 && index + 1 < length && str.getbyte(index + 1) == 160
+                buf.append_as_bytes(str.byteslice(segment_start, index - segment_start)) if index > segment_start
+                buf << "&nbsp;"
+                index += 2
+                segment_start = index
+                next
               end
               index += 1
             end
-            buf << str.byteslice(segment_start, length - segment_start) if segment_start < length
+            buf.append_as_bytes(str.byteslice(segment_start, length - segment_start)) if segment_start < length
+          end
+
+          def escape_attr_val(str)
+            length = str.bytesize
+            index = 0
+            while index < length
+              byte = str.getbyte(index)
+              if byte <= 62
+                return escape_attr_slow_str(str, index, length) if byte == 38 || byte == 34 || byte == 60 || byte == 62
+              elsif byte == 194 && index + 1 < length && str.getbyte(index + 1) == 160
+                return escape_attr_slow_str(str, index, length)
+              end
+              index += 1
+            end
+            str
+          end
+
+          def escape_attr_slow_str(str, first_escape, length)
+            out = @aesc
+            out.clear
+            append_attr_escaped_into(out, str, first_escape, length)
+            out
           end
 
           def append_attr(str)
             length = str.bytesize
-            table = ATTR_ESCAPE_BYTE
             index = 0
             while index < length
               byte = str.getbyte(index)
-              if table[byte] && (byte != 194 || (index + 1 < length && str.getbyte(index + 1) == 160))
-                append_attr_escaped(str, index, length)
+              if byte <= 62
+                if byte == 38 || byte == 34 || byte == 60 || byte == 62
+                  append_attr_escaped_into(@buf, str, index, length)
+                  return
+                end
+              elsif byte == 194 && index + 1 < length && str.getbyte(index + 1) == 160
+                append_attr_escaped_into(@buf, str, index, length)
                 return
               end
               index += 1
             end
-            @buf << str
+            @buf.append_as_bytes(str)
           end
 
-          def append_attr_escaped(str, first_escape, length)
-            buf = @buf
-            table = ATTR_ESCAPE_BYTE
-            buf << str.byteslice(0, first_escape) if first_escape > 0
+          def append_attr_escaped_into(buf, str, first_escape, length)
+            buf.append_as_bytes(str.byteslice(0, first_escape)) if first_escape > 0
             segment_start = first_escape
             index = first_escape
             while index < length
               byte = str.getbyte(index)
-              if table[byte]
-                if byte == 194
-                  if index + 1 < length && str.getbyte(index + 1) == 160
-                    buf << str.byteslice(segment_start, index - segment_start) if index > segment_start
-                    buf << "&nbsp;"
-                    index += 2
-                    segment_start = index
-                    next
-                  end
-                else
-                  buf << str.byteslice(segment_start, index - segment_start) if index > segment_start
+              if byte <= 62
+                if byte == 38 || byte == 34 || byte == 60 || byte == 62
+                  buf.append_as_bytes(str.byteslice(segment_start, index - segment_start)) if index > segment_start
                   if byte == 38
                     buf << "&amp;"
                   elsif byte == 34
@@ -433,10 +528,16 @@ module Nokogiri
                   segment_start = index
                   next
                 end
+              elsif byte == 194 && index + 1 < length && str.getbyte(index + 1) == 160
+                buf.append_as_bytes(str.byteslice(segment_start, index - segment_start)) if index > segment_start
+                buf << "&nbsp;"
+                index += 2
+                segment_start = index
+                next
               end
               index += 1
             end
-            buf << str.byteslice(segment_start, length - segment_start) if segment_start < length
+            buf.append_as_bytes(str.byteslice(segment_start, length - segment_start)) if segment_start < length
           end
         end
       end

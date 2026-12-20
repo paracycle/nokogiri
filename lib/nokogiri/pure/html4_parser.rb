@@ -875,17 +875,25 @@ module Nokogiri
 
       # Main ZJIT-optimized scanning loop (SIMD @next_nl and @next_amp cursors -> zero byte-by-byte text/attr scans!)
       def parse_loop(root_parent)
-        str   = @str
-        len   = @len
-        parent = root_parent
+        str = @str
+        len = @len
         table = CHAR_CLASS
-        indents = INDENT_STRINGS
-
-        @next_nl  = str.byteindex("\n") || len
+        @next_nl = str.byteindex("\n") || len
         @next_amp = str.byteindex("&") || len
-        @next_cr  = str.byteindex("\r") || len
+        @next_cr = str.byteindex("\r") || len
 
+        parent = root_parent
         while @pos < len
+          parent = parse_chunk(parent, str, len, table)
+        end
+        parent
+      end
+
+      def parse_chunk(parent, str, len, table)
+        indents = INDENT_STRINGS
+        budget = 256
+        while @pos < len && budget > 0
+          budget -= 1
           pos = @pos
           b = str.getbyte(pos)
 
@@ -1100,6 +1108,7 @@ module Nokogiri
             end
           end
         end
+        parent
       end
 
       def append_text_node(parent, text, line)
@@ -1113,7 +1122,12 @@ module Nokogiri
       def merge_or_append_text(parent, text, line)
         last = parent._last_child
         if XML::Text === last
-          last._content = last._content + text
+          content = last._content
+          if content.frozen?
+            last._content = (+content) << text
+          else
+            content << text
+          end
         else
           parent._link_text_child(@doc, text, line)
         end

@@ -11,6 +11,8 @@ module Nokogiri
       MODE_1_1           = XML::XML_C14N_1_1
       XML_NS_URI         = XML::Node::XML_NS_URI
       URI_SCHEME_RE      = /\A[A-Za-z][A-Za-z0-9+\-.]*:/
+      TEXT_ESCAPE_RE     = /[&<>\r]/
+      ATTR_ESCAPE_RE     = /[&<"\t\n\r]/
 
       class << self
         def canonicalize(doc, mode = MODE_1_0, inclusive_namespaces = nil, with_comments = false, &block)
@@ -61,7 +63,9 @@ module Nokogiri
           @inc_set       = inc_set
           @with_comments = with_comments
           @filter        = filter
-          @buf           = String.new(capacity: 4096, encoding: Encoding::UTF_8)
+          src_sz         = doc._source_bytesize
+          cap            = src_sz > 0 ? (src_sz > 16_777_216 ? 16_777_216 : src_sz + (src_sz >> 3) + 64) : 4096
+          @buf           = Pure::BinaryBuffer.new(cap)
           @doc_pos       = :before_root # :before_root | :in_root | :after_root
         end
 
@@ -72,7 +76,7 @@ module Nokogiri
             process_doc_child(c, rendered_ns)
             c = c._next_sibling
           end
-          @buf
+          Pure::BinaryBuffer.to_utf8_string(@buf)
         end
 
         private
@@ -103,8 +107,7 @@ module Nokogiri
             return unless visible?(node, @doc)
 
             @buf << "\n" if @doc_pos == :after_root
-            @buf << "<?"
-            @buf << node._name
+            @buf.append_as_bytes("<?", node._name)
             data = node._content
             if data && !data.empty?
               @buf << " "
@@ -117,65 +120,114 @@ module Nokogiri
 
         def process_element(elem, rendered_ns, _parent_already_checked)
           parent = elem._parent
-          elem_vis = visible?(elem, parent)
+          elem_vis = @filter ? visible?(elem, parent) : true
 
           if elem_vis
             # Match libxml2's exact callback sequence: check parent visibility when elem is visible
-            parent_vis = parent ? visible?(parent, parent._parent) : false
+            parent_vis = @filter ? (parent ? visible?(parent, parent._parent) : false) : !parent.nil?
 
-            # Collect visible attributes on elem
-            attrs = collect_element_attrs(elem, parent_vis)
+            # Fast path for standard inclusive C14N without filter when parent is visible:
+            # - If elem has no _ns_defs, all ancestor namespaces are already rendered!
+            # - If elem has 0 or 1 attr, zero temporary Array/Hash/sort allocations!
+            fast_inclusive = !@exclusive && !@filter && parent_vis
+            raw_attrs = elem._attrs
 
-            # Determine namespaces to render
-            ns_to_render, next_rendered_ns = collect_namespaces_to_render(elem, attrs, rendered_ns)
-
-            # Emit start tag
             buf = @buf
-            buf << "<"
             ens = elem._namespace
             eprefix = ens ? ens.prefix : nil
             ename = elem._name
-            if eprefix
-              buf << eprefix
-              buf << ":"
+
+            if fast_inclusive && elem._ns_defs.nil? && (raw_attrs.nil? || raw_attrs.length <= 4)
+              if raw_attrs.nil? || raw_attrs.empty?
+                if eprefix
+                  buf.append_as_bytes("<", eprefix, ":", ename, ">")
+                else
+                  buf.append_as_bytes("<", ename, ">")
+                end
+              else
+                aname = raw_attrs[0]
+                aval  = raw_attrs[1] || ""
+                ans   = raw_attrs[2]
+                ap    = ans ? ans.prefix : nil
+                eav   = escape_c14n_attr(aval)
+                if eprefix
+                  if ap
+                    buf.append_as_bytes("<", eprefix, ":", ename, " ", ap, ":", aname, '="', eav, '">')
+                  else
+                    buf.append_as_bytes("<", eprefix, ":", ename, " ", aname, '="', eav, '">')
+                  end
+                elsif ap
+                  buf.append_as_bytes("<", ename, " ", ap, ":", aname, '="', eav, '">')
+                else
+                  buf.append_as_bytes("<", ename, " ", aname, '="', eav, '">')
+                end
+              end
+
+              c = elem._first_child
+              while c
+                process_child(c, elem, rendered_ns)
+                c = c._next_sibling
+              end
+
+              if eprefix
+                buf.append_as_bytes("</", eprefix, ":", ename, ">")
+              else
+                buf.append_as_bytes("</", ename, ">")
+              end
+              return
             end
-            buf << ename
+
+            # Collect visible attributes on elem
+            attrs = (raw_attrs.nil? && parent_vis) ? nil : collect_element_attrs(elem, parent_vis)
+
+            # Determine namespaces to render
+            if fast_inclusive && elem._ns_defs.nil?
+              ns_to_render = nil
+              next_rendered_ns = rendered_ns
+            else
+              ns_to_render, next_rendered_ns = collect_namespaces_to_render(elem, attrs || EMPTY_ARR, rendered_ns)
+            end
+
+            # Emit start tag
+            if eprefix
+              buf.append_as_bytes("<", eprefix, ":", ename)
+            else
+              buf.append_as_bytes("<", ename)
+            end
 
             # Emit sorted namespaces
-            i = 0
-            nlen = ns_to_render.length
-            while i < nlen
-              pair = ns_to_render[i]
-              np = pair[0]
-              nh = pair[1]
-              if np
-                buf << " xmlns:"
-                buf << np
-                buf << '="'
-              else
-                buf << ' xmlns="'
+            if ns_to_render
+              i = 0
+              nlen = ns_to_render.length
+              while i < nlen
+                pair = ns_to_render[i]
+                np = pair[0]
+                nh = pair[1]
+                enh = escape_c14n_attr(nh)
+                if np
+                  buf.append_as_bytes(" xmlns:", np, '="', enh, '"')
+                else
+                  buf.append_as_bytes(' xmlns="', enh, '"')
+                end
+                i += 1
               end
-              append_attr_escaped(nh)
-              buf << '"'
-              i += 1
             end
 
             # Emit sorted attributes
-            i = 0
-            alen = attrs.length
-            while i < alen
-              a = attrs[i]
-              buf << " "
-              ap = a[2]
-              if ap
-                buf << ap
-                buf << ":"
+            if attrs
+              i = 0
+              alen = attrs.length
+              while i < alen
+                a = attrs[i]
+                ap = a[2]
+                eav = escape_c14n_attr(a[3])
+                if ap
+                  buf.append_as_bytes(" ", ap, ":", a[1], '="', eav, '"')
+                else
+                  buf.append_as_bytes(" ", a[1], '="', eav, '"')
+                end
+                i += 1
               end
-              buf << a[1]
-              buf << '="'
-              append_attr_escaped(a[3])
-              buf << '"'
-              i += 1
             end
 
             buf << ">"
@@ -188,13 +240,11 @@ module Nokogiri
             end
 
             # Emit explicit closing tag (C14N never self-closes)
-            buf << "</"
             if eprefix
-              buf << eprefix
-              buf << ":"
+              buf.append_as_bytes("</", eprefix, ":", ename, ">")
+            else
+              buf.append_as_bytes("</", ename, ">")
             end
-            buf << ename
-            buf << ">"
           else
             # Element itself not visible, but descendants may be!
             c = elem._first_child
@@ -205,24 +255,25 @@ module Nokogiri
           end
         end
 
+        EMPTY_ARR = [].freeze
+
         def process_child(node, parent, rendered_ns)
           t = node._node_type
           if t == XML::Node::ELEMENT_NODE
             process_element(node, rendered_ns, false)
           elsif t == XML::Node::TEXT_NODE || t == XML::Node::CDATA_SECTION_NODE
-            return unless visible?(node, parent)
+            return if @filter && !visible?(node, parent)
             s = node._content
             append_text_escaped(s) if s && !s.empty?
           elsif t == XML::Node::COMMENT_NODE
             return unless @with_comments
-            return unless visible?(node, parent)
+            return if @filter && !visible?(node, parent)
             @buf << "<!--"
             append_cr_escaped(node._content)
             @buf << "-->"
           elsif t == XML::Node::PI_NODE
-            return unless visible?(node, parent)
-            @buf << "<?"
-            @buf << node._name
+            return if @filter && !visible?(node, parent)
+            @buf.append_as_bytes("<?", node._name)
             data = node._content
             if data && !data.empty?
               @buf << " "
@@ -230,7 +281,7 @@ module Nokogiri
             end
             @buf << "?>"
           elsif t == XML::Node::ENTITY_REF_NODE
-            return unless visible?(node, parent)
+            return if @filter && !visible?(node, parent)
             s = node._content
             append_text_escaped(s) if s && !s.empty?
           end
@@ -424,14 +475,37 @@ module Nokogiri
 
         def append_text_escaped(str)
           return if str.nil? || str.empty?
-          buf = @buf
           len = str.bytesize
-          seg = 0
+          if Serializer::HAS_ERB_ESCAPE && len > 16
+            if str.byteindex("&").nil? && str.byteindex("<").nil? && str.byteindex(">").nil? && str.byteindex("\r").nil?
+              @buf.append_as_bytes(str)
+              return
+            elsif str.byteindex('"').nil? && str.byteindex("'").nil? && str.byteindex("\r").nil?
+              @buf.append_as_bytes(Serializer::ERB_ESCAPE.html_escape(str))
+              return
+            end
+          end
           i = 0
           while i < len
             b = str.getbyte(i)
+            if b <= 62 && (b == 38 || b == 60 || b == 62 || b == 13)
+              append_text_escaped_slow(str, i, len)
+              return
+            end
+            i += 1
+          end
+          @buf.append_as_bytes(str)
+        end
+
+        def append_text_escaped_slow(str, first, len)
+          buf = @buf
+          buf.append_as_bytes(str.byteslice(0, first)) if first > 0
+          seg = first
+          i = first
+          while i < len
+            b = str.getbyte(i)
             if b == 38 || b == 60 || b == 62 || b == 13
-              buf << str.byteslice(seg, i - seg) if i > seg
+              buf.append_as_bytes(str.byteslice(seg, i - seg)) if i > seg
               if b == 38
                 buf << "&amp;"
               elsif b == 60
@@ -445,45 +519,69 @@ module Nokogiri
             end
             i += 1
           end
-          buf << str.byteslice(seg, len - seg) if seg < len
+          buf.append_as_bytes(str.byteslice(seg, len - seg)) if seg < len
         end
 
-        def append_attr_escaped(str)
-          return if str.nil? || str.empty?
-          buf = @buf
+        def escape_c14n_attr(str)
+          return "" if str.nil? || str.empty?
           len = str.bytesize
-          seg = 0
+          if Serializer::HAS_ERB_ESCAPE && len > 16
+            es = Serializer::ERB_ESCAPE.html_escape(str)
+            if es.equal?(str)
+              if str.byteindex("\n").nil? && str.byteindex("\t").nil? && str.byteindex("\r").nil?
+                return str
+              end
+            elsif str.byteindex(">").nil? && str.byteindex("'").nil? && str.byteindex("\n").nil? && str.byteindex("\t").nil? && str.byteindex("\r").nil?
+              return es
+            end
+          end
           i = 0
           while i < len
             b = str.getbyte(i)
+            if b <= 60 && (b == 38 || b == 60 || b == 34 || b == 9 || b == 10 || b == 13)
+              return escape_c14n_attr_slow(str, i, len)
+            end
+            i += 1
+          end
+          str
+        end
+
+        def escape_c14n_attr_slow(str, first, len)
+          out = Pure::BinaryBuffer.new(len + 16)
+          out.append_as_bytes(str.byteslice(0, first)) if first > 0
+          seg = first
+          i = first
+          while i < len
+            b = str.getbyte(i)
             if b == 38 || b == 60 || b == 34 || b == 9 || b == 10 || b == 13
-              buf << str.byteslice(seg, i - seg) if i > seg
+              out.append_as_bytes(str.byteslice(seg, i - seg)) if i > seg
               if b == 38
-                buf << "&amp;"
+                out << "&amp;"
               elsif b == 60
-                buf << "&lt;"
+                out << "&lt;"
               elsif b == 34
-                buf << "&quot;"
+                out << "&quot;"
               elsif b == 9
-                buf << "&#x9;"
+                out << "&#x9;"
               elsif b == 10
-                buf << "&#xA;"
+                out << "&#xA;"
               else
-                buf << "&#xD;"
+                out << "&#xD;"
               end
               seg = i + 1
             end
             i += 1
           end
-          buf << str.byteslice(seg, len - seg) if seg < len
+          out.append_as_bytes(str.byteslice(seg, len - seg)) if seg < len
+          out
         end
 
         def append_cr_escaped(str)
           return if str.nil? || str.empty?
           if str.byteindex("\r")
-            @buf << str.gsub("\r", "&#xD;")
+            @buf.append_as_bytes(str.gsub("\r", "&#xD;"))
           else
-            @buf << str
+            @buf.append_as_bytes(str)
           end
         end
       end

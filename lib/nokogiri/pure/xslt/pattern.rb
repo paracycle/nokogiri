@@ -100,10 +100,9 @@ module Nokogiri
             st = @steps[0]
             return 0.5 if st.preds && !st.preds.empty?
 
-            case st.test_type
-            when TEST_NAME, TEST_PI_TARGET
+            if st.test_type == TEST_NAME || st.test_type == TEST_PI_TARGET
               0.0
-            when TEST_PREFIX_WILDCARD
+            elsif st.test_type == TEST_PREFIX_WILDCARD
               -0.25
             else # TEST_WILDCARD, TEST_NODE, TEST_TEXT, TEST_COMMENT, TEST_PI
               -0.5
@@ -119,16 +118,15 @@ module Nokogiri
             last = @steps[-1]
             return [:attribute, nil] if last.axis == AXIS_ATTR
 
-            case last.test_type
-            when TEST_NAME
+            if last.test_type == TEST_NAME
               [:element_name, last.local]
-            when TEST_WILDCARD, TEST_PREFIX_WILDCARD
+            elsif last.test_type == TEST_WILDCARD || last.test_type == TEST_PREFIX_WILDCARD
               [:element_wildcard, nil]
-            when TEST_TEXT
+            elsif last.test_type == TEST_TEXT
               [:text, nil]
-            when TEST_COMMENT
+            elsif last.test_type == TEST_COMMENT
               [:comment, nil]
-            when TEST_PI, TEST_PI_TARGET
+            elsif last.test_type == TEST_PI || last.test_type == TEST_PI_TARGET
               [:pi, nil]
             else # TEST_NODE
               [:any_child, nil]
@@ -289,17 +287,17 @@ module Nokogiri
                             nt == XML::Node::ELEMENT_DECL || nt == XML::Node::ATTRIBUTE_DECL ||
                             nt == XML::Node::ENTITY_DECL || nt == XML::Node::NOTATION_NODE
 
-            case step.test_type
-            when TEST_NODE
+            test_type = step.test_type
+            if test_type == TEST_NODE
               true
-            when TEST_TEXT
+            elsif test_type == TEST_TEXT
               nt == TEXT_NODE || nt == CDATA_SECTION_NODE
-            when TEST_COMMENT
+            elsif test_type == TEST_COMMENT
               nt == COMMENT_NODE
-            when TEST_PI
+            elsif test_type == TEST_PI
               nt == PI_NODE
-            when TEST_PI_TARGET
-              nt == PI_NODE && node._name == step.local
+            elsif test_type == TEST_PI_TARGET
+              nt == PI_NODE && (node._name.equal?(step.local) || node._name == step.local)
             else # TEST_NAME, TEST_WILDCARD, TEST_PREFIX_WILDCARD -> Element only
               return false unless nt == ELEMENT_NODE
               _principal_name_matches?(step, node)
@@ -307,18 +305,18 @@ module Nokogiri
           end
 
           def _principal_name_matches?(step, node)
-            case step.test_type
-            when TEST_WILDCARD
+            test_type = step.test_type
+            if test_type == TEST_WILDCARD
               true
-            when TEST_PREFIX_WILDCARD
+            elsif test_type == TEST_PREFIX_WILDCARD
               ns = node._namespace
-              ns ? (ns.href == step.ns_uri) : false
-            when TEST_NAME
-              return false unless node._name == step.local
+              ns ? (ns.href.equal?(step.ns_uri) || ns.href == step.ns_uri) : false
+            elsif test_type == TEST_NAME
+              return false unless node._name.equal?(step.local) || node._name == step.local
               target = step.ns_uri
               ns = node._namespace
               if target
-                ns ? (ns.href == target) : false
+                ns ? (ns.href.equal?(target) || ns.href == target) : false
               else
                 ns.nil? || ns.href.nil? || ns.href.empty?
               end

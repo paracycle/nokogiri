@@ -6,7 +6,7 @@ module Nokogiri
       class << self
         def new(doc_or_node, name, content = "", *rest, &block)
           doc = _extract_document(doc_or_node)
-          node = allocate
+          node = equal?(ProcessingInstruction) ? ProcessingInstruction.allocate : allocate
           node._init_node(doc, Node::PI_NODE, name.to_s, content.to_s, 0)
           node.send(:initialize, doc, name, content, *rest)
           doc.decorate(node) if doc._has_decorators?
@@ -15,7 +15,7 @@ module Nokogiri
         end
 
         def _fast_new(doc, name, content, line)
-          node = allocate
+          node = ProcessingInstruction.allocate
           node._init_node(doc, Node::PI_NODE, name, content, line)
           node
         end
