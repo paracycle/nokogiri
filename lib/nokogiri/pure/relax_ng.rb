@@ -40,6 +40,54 @@ module Nokogiri
       NC_NS      = 3
       NC_CHOICE  = 4
 
+      # Precompiled DFA transition fast-path tags
+      T_GENERAL           = 0
+      T_TEXT_NO_ATTR      = 1
+      T_EMPTY_NO_ATTR     = 2
+      T_CONTAINER_NO_ATTR = 3
+
+      class DfaTransition
+        attr_reader :ns, :local, :no_ns, :fast_kind, :content_state, :following_state
+
+        def initialize(ns, local, fast_kind, content_state, following_state)
+          @ns              = ns
+          @local           = local
+          @no_ns           = ns.empty?
+          @fast_kind       = fast_kind
+          @content_state   = content_state
+          @following_state = following_state
+        end
+      end
+
+      class DfaState
+        attr_reader :nullable, :t_local, :t_ns, :t_no_ns, :t_fast_kind, :t_content, :t_following, :t_first, :t_more
+
+        def initialize(nullable)
+          @nullable    = nullable
+          @t_local     = nil
+          @t_ns        = ""
+          @t_no_ns     = true
+          @t_fast_kind = T_GENERAL
+          @t_content   = nil
+          @t_following = nil
+          @t_first     = nil
+          @t_more      = nil
+        end
+
+        def _set_transitions(first_tr, more_arr)
+          if first_tr
+            @t_local     = first_tr.local
+            @t_ns        = first_tr.ns
+            @t_no_ns     = first_tr.no_ns
+            @t_fast_kind = first_tr.fast_kind
+            @t_content   = first_tr.content_state
+            @t_following = first_tr.following_state
+            @t_first     = first_tr
+          end
+          @t_more = more_arr
+        end
+      end
+
       class NameClass
         attr_reader :kind, :ns, :local, :a, :b
 
@@ -85,7 +133,7 @@ module Nokogiri
       # Unified shape-stable Pattern class (all ivars initialized in deterministic order)
       class Pattern
         attr_reader :kind, :p1, :p2, :nc, :data_lib, :data_type, :data_val, :data_facets, :ns_map, :name
-        attr_accessor :nullable, :target, :id
+        attr_accessor :nullable, :target, :id, :open_exact, :close_next, :end_next
 
         def initialize(kind, p1 = nil, p2 = nil, nc = nil,
                        data_lib = nil, data_type = nil, data_val = nil,
@@ -103,17 +151,20 @@ module Nokogiri
           @nullable    = nullable
           @target      = nil
           @id          = 0
+          @open_exact  = nil
+          @close_next  = nil
+          @end_next    = nil
         end
       end
 
-      # Canonical singleton patterns (non-zero IDs so assign_id never mutates them)
+      # Canonical singleton patterns use IDs outside the compiled-state range.
       NOT_ALLOWED = Pattern.new(P_NOT_ALLOWED, nil, nil, nil, nil, nil, nil, nil, nil, nil, false)
       NOT_ALLOWED.id = 3
       NOT_ALLOWED.freeze
-      EMPTY       = Pattern.new(P_EMPTY, nil, nil, nil, nil, nil, nil, nil, nil, nil, true)
+      EMPTY = Pattern.new(P_EMPTY, nil, nil, nil, nil, nil, nil, nil, nil, nil, true)
       EMPTY.id = 1
       EMPTY.freeze
-      TEXT        = Pattern.new(P_TEXT, nil, nil, nil, nil, nil, nil, nil, nil, nil, true)
+      TEXT = Pattern.new(P_TEXT, nil, nil, nil, nil, nil, nil, nil, nil, nil, true)
       TEXT.id = 2
       TEXT.freeze
 
@@ -177,28 +228,22 @@ module Nokogiri
       class CompiledRelaxNG
         MAX_CACHE_SIZE = 4096
 
-        attr_reader :start, :errors, :open_cache, :close_cache, :end_cache
+        attr_reader :start, :errors, :state_id_start, :dfa_start
 
-        def initialize(start, errors)
-          @start       = start
-          @errors      = errors
-          @next_id     = 10
-          @open_cache  = {}
-          @close_cache = {}
-          @end_cache   = {}
-          assign_id(@start)
-        end
-
-        def assign_id(pat)
-          return pat.id if pat.id != 0
-
-          id = @next_id
-          @next_id += 1
-          pat.id = id
-          id
+        def initialize(start, errors, state_id_start, dfa_start = nil)
+          @start          = start
+          @errors         = errors
+          @state_id_start = state_id_start
+          @dfa_start      = dfa_start
         end
 
         def validate_document(doc)
+          if @dfa_start
+            root = doc.root
+            if root && validate_dfa(root, @dfa_start)
+              return []
+            end
+          end
           Validator.new(self, doc).validate
         end
 
@@ -217,9 +262,602 @@ module Nokogiri
               path: nil,
             )]
           end
-          Validator.new(self, doc).validate
+          validate_document(doc)
         rescue SystemCallError => e
           [Nokogiri::XML::SyntaxError.new(e.message, domain: XML_FROM_RELAXNGV, level: ERR_LEVEL_ERROR, file: filename, line: 0, column: 0, path: nil)]
+        end
+
+        private
+
+        def lookup_dfa_transition(state, ns_obj, local)
+          first = state.t_first
+          if first
+            if local.equal?(first.local) || local == first.local
+              if ns_obj
+                href = ns_obj.href
+                if href && !href.empty?
+                  return first if !first.no_ns && (href.equal?(first.ns) || href == first.ns)
+                elsif first.no_ns
+                  return first
+                end
+              elsif first.no_ns
+                return first
+              end
+            end
+          end
+          more = state.t_more
+          return nil unless more
+
+          i = 0
+          len = more.length
+          while i < len
+            tr = more[i]
+            if local.equal?(tr.local) || local == tr.local
+              if ns_obj
+                href = ns_obj.href
+                if href && !href.empty?
+                  return tr if !tr.no_ns && (href.equal?(tr.ns) || href == tr.ns)
+                elsif tr.no_ns
+                  return tr
+                end
+              elsif tr.no_ns
+                return tr
+              end
+            end
+            i += 1
+          end
+          nil
+        end
+
+        def validate_dfa(root, start_state)
+          return false if root._attrs
+
+          r_local = root._name
+          r_ns = root._namespace
+          if r_local.equal?(start_state.t_local) &&
+              (r_ns ? (!start_state.t_no_ns && (r_href = r_ns.href) && (r_href.equal?(start_state.t_ns) || r_href == start_state.t_ns)) : start_state.t_no_ns)
+            fk = start_state.t_fast_kind
+            following = start_state.t_following
+            content = start_state.t_content
+          else
+            tr = lookup_dfa_transition(start_state, r_ns, r_local)
+            return false unless tr
+
+            fk = tr.fast_kind
+            following = tr.following_state
+            content = tr.content_state
+          end
+
+          return false unless following && following.nullable
+
+          if fk == T_TEXT_NO_ATTR
+            fc = root._first_child
+            return true if fc.nil?
+
+            return fc._node_type == 3 && fc._next_sibling.nil?
+          elsif fk == T_EMPTY_NO_ATTR
+            return root._first_child.nil?
+          elsif fk != T_CONTAINER_NO_ATTR
+            return false
+          end
+
+          stack = Thread.current[:nokogiri_pure_relaxng_dfa_stack]
+          unless stack
+            stack = [[], []]
+            Thread.current[:nokogiri_pure_relaxng_dfa_stack] = stack
+          end
+          stack_next = stack[0]
+          stack_state = stack[1]
+          sp = 0
+          max_sp = 0
+          cur = content
+          c = root._first_child
+          last_ws = nil
+          valid = true
+
+          while true
+            while c
+              nt = c._node_type
+              if nt == 1 # ELEMENT_NODE
+                if c._attrs
+                  valid = false
+                  break
+                end
+
+                local = c._name
+                ns_obj = c._namespace
+                if local.equal?(cur.t_local) &&
+                    (ns_obj ? (!cur.t_no_ns && (href = ns_obj.href) && (href.equal?(cur.t_ns) || href == cur.t_ns)) : cur.t_no_ns)
+                  efk = cur.t_fast_kind
+                  if efk == T_TEXT_NO_ATTR
+                    fc = c._first_child
+                    if fc
+                      unless fc._node_type == 3 && !fc._next_sibling
+                        valid = false
+                        break
+                      end
+                    end
+                    cur = cur.t_following
+                    c = c._next_sibling
+                    next
+                  elsif efk == T_CONTAINER_NO_ATTR
+                    stack_next[sp] = c._next_sibling
+                    stack_state[sp] = cur.t_following
+                    sp += 1
+                    max_sp = sp if sp > max_sp
+                    cur = cur.t_content
+                    c = c._first_child
+                    next
+                  elsif efk == T_EMPTY_NO_ATTR
+                    if c._first_child
+                      valid = false
+                      break
+                    end
+                    cur = cur.t_following
+                    c = c._next_sibling
+                    next
+                  else
+                    valid = false
+                    break
+                  end
+                else
+                  etr = lookup_dfa_transition(cur, ns_obj, local)
+                  unless etr
+                    valid = false
+                    break
+                  end
+
+                  efk = etr.fast_kind
+                  if efk == T_TEXT_NO_ATTR
+                    fc = c._first_child
+                    if fc
+                      unless fc._node_type == 3 && !fc._next_sibling
+                        valid = false
+                        break
+                      end
+                    end
+                    cur = etr.following_state
+                    c = c._next_sibling
+                    next
+                  elsif efk == T_CONTAINER_NO_ATTR
+                    stack_next[sp] = c._next_sibling
+                    stack_state[sp] = etr.following_state
+                    sp += 1
+                    max_sp = sp if sp > max_sp
+                    cur = etr.content_state
+                    c = c._first_child
+                    next
+                  elsif efk == T_EMPTY_NO_ATTR
+                    if c._first_child
+                      valid = false
+                      break
+                    end
+                    cur = etr.following_state
+                    c = c._next_sibling
+                    next
+                  else
+                    valid = false
+                    break
+                  end
+                end
+              elsif nt == 3 # TEXT_NODE
+                txt = c._content
+                if txt && !txt.equal?(last_ws)
+                  i = 0
+                  len = txt.bytesize
+                  while i < len
+                    b = txt.getbyte(i)
+                    unless b == 32 || b == 10 || b == 9 || b == 13
+                      valid = false
+                      break
+                    end
+                    i += 1
+                  end
+                  break unless valid
+
+                  last_ws = txt
+                end
+                c = c._next_sibling
+              elsif nt == 8 || nt == 7 # COMMENT_NODE || PI_NODE
+                c = c._next_sibling
+              else
+                valid = false
+                break
+              end
+            end
+
+            break unless valid
+
+            unless cur.nullable
+              valid = false
+              break
+            end
+
+            break if sp == 0
+
+            sp -= 1
+            c = stack_next[sp]
+            cur = stack_state[sp]
+          end
+
+          # Clear stack slots so DOM nodes are never retained on the Thread.
+          k = 0
+          while k < max_sp
+            stack_next[k] = nil
+            stack_state[k] = nil
+            k += 1
+          end
+
+          valid
+        end
+      end
+
+      # Bounded compile-time DFA precompiler for immutable, Ractor-shareable fast validation.
+      class DfaCompiler
+        MAX_STATES = 256
+        MAX_TRANSITIONS_PER_STATE = 32
+        MAX_DERIV_DEPTH = 64
+
+        def initialize(start_pat, next_id)
+          @start_pat      = start_pat
+          @next_id        = next_id
+          @hc_choice      = {}
+          @hc_group       = {}
+          @hc_interleave  = {}
+          @hc_one_or_more = {}
+          @hc_after       = {}
+          @states_by_id   = {}
+          @all_states     = []
+          @queue          = []
+          @aborted        = false
+        end
+
+        def compile
+          start_state = state_for(@start_pat)
+          return [nil, @next_id] unless start_state
+
+          qi = 0
+          while qi < @queue.length
+            entry = @queue[qi]
+            compile_state(entry[0], entry[1])
+            return [nil, @next_id] if @aborted
+
+            qi += 1
+          end
+
+          i = 0
+          while i < @all_states.length
+            @all_states[i].freeze
+            i += 1
+          end
+
+          [start_state, @next_id]
+        end
+
+        private
+
+        def state_for(pat)
+          if pat.id == 0
+            pat.id = @next_id
+            @next_id += 1
+          end
+          st = @states_by_id[pat.id]
+          return st if st
+          return nil if @all_states.length >= MAX_STATES
+
+          st = DfaState.new(pat.nullable)
+          @states_by_id[pat.id] = st
+          @all_states << st
+          @queue << [st, pat]
+          st
+        end
+
+        def compile_state(st, pat)
+          pairs = []
+          collect_exact_elements(pat, pairs, {}, {})
+          return if pairs.empty?
+
+          first_tr = nil
+          more = nil
+          i = 0
+          while i < pairs.length
+            ns = pairs[i][0]
+            local = pairs[i][1]
+            open_pat = start_tag_open_deriv(pat, ns, local, 0)
+            return if @aborted
+
+            close_pat = start_tag_close_deriv(open_pat, 0)
+            return if @aborted
+
+            fk = T_GENERAL
+            content_state = nil
+            following_state = nil
+
+            if close_pat.kind == P_AFTER
+              cpat = close_pat.p1
+              fpat = close_pat.p2
+              following_state = state_for(fpat)
+              if following_state
+                if cpat.kind == P_TEXT
+                  fk = T_TEXT_NO_ATTR
+                elsif cpat.kind == P_EMPTY
+                  fk = T_EMPTY_NO_ATTR
+                else
+                  content_state = state_for(cpat)
+                  fk = T_CONTAINER_NO_ATTR if content_state
+                end
+              end
+            end
+
+            tr = DfaTransition.new(ns, local, fk, content_state, following_state).freeze
+            if first_tr.nil?
+              first_tr = tr
+            else
+              more ||= []
+              more << tr
+            end
+            i += 1
+          end
+
+          more&.freeze
+          st._set_transitions(first_tr, more)
+        end
+
+        def collect_exact_elements(p, out, seen_pat, seen_pair)
+          return if p.nil? || seen_pat[p.object_id] || out.length >= MAX_TRANSITIONS_PER_STATE
+
+          seen_pat[p.object_id] = true
+          case p.kind
+          when P_ELEMENT
+            collect_nc_names(p.nc, out, seen_pair)
+          when P_CHOICE, P_INTERLEAVE
+            collect_exact_elements(p.p1, out, seen_pat, seen_pair)
+            collect_exact_elements(p.p2, out, seen_pat, seen_pair)
+          when P_GROUP
+            collect_exact_elements(p.p1, out, seen_pat, seen_pair)
+            collect_exact_elements(p.p2, out, seen_pat, seen_pair) if p.p1.nullable
+          when P_ONE_OR_MORE, P_AFTER
+            collect_exact_elements(p.p1, out, seen_pat, seen_pair)
+          when P_REF
+            collect_exact_elements(p.target, out, seen_pat, seen_pair) if p.target
+          end
+        end
+
+        def collect_nc_names(nc, out, seen_pair)
+          return if nc.nil? || out.length >= MAX_TRANSITIONS_PER_STATE
+
+          case nc.kind
+          when NC_NAME
+            ns = nc.ns.empty? ? "" : -nc.ns
+            local = -nc.local
+            key = ns.empty? ? local : "#{ns}\0#{local}"
+            unless seen_pair[key]
+              seen_pair[key] = true
+              out << [ns, local]
+            end
+          when NC_CHOICE
+            collect_nc_names(nc.a, out, seen_pair)
+            collect_nc_names(nc.b, out, seen_pair)
+          end
+        end
+
+        def ensure_id(p)
+          if p.id == 0
+            p.id = @next_id
+            @next_id += 1
+          end
+          p.id
+        end
+
+        def hc_choice(p1, p2)
+          return p2 if p1.equal?(NOT_ALLOWED)
+          return p1 if p2.equal?(NOT_ALLOWED)
+          return p1 if p1.equal?(p2)
+
+          if p1.kind == P_CHOICE
+            return hc_choice(p1.p1, hc_choice(p1.p2, p2))
+          end
+
+          id1 = ensure_id(p1)
+          id2 = ensure_id(p2)
+          if p2.kind == P_CHOICE
+            id2_1 = ensure_id(p2.p1)
+            if id1 == id2_1
+              return p2
+            elsif id1 > id2_1
+              return hc_choice(p2.p1, hc_choice(p1, p2.p2))
+            end
+          elsif id1 == id2
+            return p1
+          elsif id1 > id2
+            tmp = p1; p1 = p2; p2 = tmp
+            tmp_id = id1; id1 = id2; id2 = tmp_id
+          end
+
+          key = (id1 << 30) | id2
+          existing = @hc_choice[key]
+          return existing if existing
+
+          pat = Pattern.new(P_CHOICE, p1, p2, nil, nil, nil, nil, nil, nil, nil, p1.nullable || p2.nullable)
+          pat.id = @next_id
+          @next_id += 1
+          @hc_choice[key] = pat
+        end
+
+        def hc_group(p1, p2)
+          return NOT_ALLOWED if p1.equal?(NOT_ALLOWED) || p2.equal?(NOT_ALLOWED)
+          return p2 if p1.equal?(EMPTY)
+          return p1 if p2.equal?(EMPTY)
+
+          if p1.kind == P_GROUP
+            return hc_group(p1.p1, hc_group(p1.p2, p2))
+          end
+
+          key = (ensure_id(p1) << 30) | ensure_id(p2)
+          existing = @hc_group[key]
+          return existing if existing
+
+          pat = Pattern.new(P_GROUP, p1, p2, nil, nil, nil, nil, nil, nil, nil, p1.nullable && p2.nullable)
+          pat.id = @next_id
+          @next_id += 1
+          @hc_group[key] = pat
+        end
+
+        def hc_interleave(p1, p2)
+          return NOT_ALLOWED if p1.equal?(NOT_ALLOWED) || p2.equal?(NOT_ALLOWED)
+          return p2 if p1.equal?(EMPTY)
+          return p1 if p2.equal?(EMPTY)
+
+          if p1.kind == P_INTERLEAVE
+            return hc_interleave(p1.p1, hc_interleave(p1.p2, p2))
+          end
+
+          id1 = ensure_id(p1)
+          id2 = ensure_id(p2)
+          if p2.kind == P_INTERLEAVE
+            if id1 > ensure_id(p2.p1)
+              return hc_interleave(p2.p1, hc_interleave(p1, p2.p2))
+            end
+          elsif id1 > id2
+            tmp = p1; p1 = p2; p2 = tmp
+            tmp_id = id1; id1 = id2; id2 = tmp_id
+          end
+
+          key = (id1 << 30) | id2
+          existing = @hc_interleave[key]
+          return existing if existing
+
+          pat = Pattern.new(P_INTERLEAVE, p1, p2, nil, nil, nil, nil, nil, nil, nil, p1.nullable && p2.nullable)
+          pat.id = @next_id
+          @next_id += 1
+          @hc_interleave[key] = pat
+        end
+
+        def hc_one_or_more(p1)
+          return NOT_ALLOWED if p1.equal?(NOT_ALLOWED)
+          return EMPTY if p1.equal?(EMPTY)
+
+          id1 = ensure_id(p1)
+          existing = @hc_one_or_more[id1]
+          return existing if existing
+
+          pat = Pattern.new(P_ONE_OR_MORE, p1, nil, nil, nil, nil, nil, nil, nil, nil, p1.nullable)
+          pat.id = @next_id
+          @next_id += 1
+          @hc_one_or_more[id1] = pat
+        end
+
+        def hc_after(p1, p2)
+          return NOT_ALLOWED if p1.equal?(NOT_ALLOWED) || p2.equal?(NOT_ALLOWED)
+
+          key = (ensure_id(p1) << 30) | ensure_id(p2)
+          existing = @hc_after[key]
+          return existing if existing
+
+          pat = Pattern.new(P_AFTER, p1, p2, nil, nil, nil, nil, nil, nil, nil, false)
+          pat.id = @next_id
+          @next_id += 1
+          @hc_after[key] = pat
+        end
+
+        def start_tag_open_deriv(p, ns, local, depth)
+          if depth >= MAX_DERIV_DEPTH
+            @aborted = true
+            return NOT_ALLOWED
+          end
+
+          case p.kind
+          when P_ELEMENT
+            p.nc.matches?(ns, local) ? hc_after(p.p1, EMPTY) : NOT_ALLOWED
+          when P_CHOICE
+            hc_choice(start_tag_open_deriv(p.p1, ns, local, depth + 1), start_tag_open_deriv(p.p2, ns, local, depth + 1))
+          when P_GROUP
+            d1 = apply_after_group(start_tag_open_deriv(p.p1, ns, local, depth + 1), p.p2)
+            p.p1.nullable ? hc_choice(d1, start_tag_open_deriv(p.p2, ns, local, depth + 1)) : d1
+          when P_INTERLEAVE
+            d1 = apply_after_interleave_left(start_tag_open_deriv(p.p1, ns, local, depth + 1), p.p2)
+            d2 = apply_after_interleave_right(start_tag_open_deriv(p.p2, ns, local, depth + 1), p.p1)
+            hc_choice(d1, d2)
+          when P_ONE_OR_MORE
+            opt_self = hc_choice(p, EMPTY)
+            apply_after_group(start_tag_open_deriv(p.p1, ns, local, depth + 1), opt_self)
+          when P_AFTER
+            apply_after_after(start_tag_open_deriv(p.p1, ns, local, depth + 1), p.p2)
+          when P_REF
+            start_tag_open_deriv(p.target, ns, local, depth + 1)
+          else
+            NOT_ALLOWED
+          end
+        end
+
+        def apply_after_group(p, following)
+          case p.kind
+          when P_AFTER
+            hc_after(p.p1, hc_group(p.p2, following))
+          when P_CHOICE
+            hc_choice(apply_after_group(p.p1, following), apply_after_group(p.p2, following))
+          else
+            NOT_ALLOWED
+          end
+        end
+
+        def apply_after_interleave_left(p, right)
+          case p.kind
+          when P_AFTER
+            hc_after(p.p1, hc_interleave(p.p2, right))
+          when P_CHOICE
+            hc_choice(apply_after_interleave_left(p.p1, right), apply_after_interleave_left(p.p2, right))
+          else
+            NOT_ALLOWED
+          end
+        end
+
+        def apply_after_interleave_right(p, left)
+          case p.kind
+          when P_AFTER
+            hc_after(p.p1, hc_interleave(left, p.p2))
+          when P_CHOICE
+            hc_choice(apply_after_interleave_right(p.p1, left), apply_after_interleave_right(p.p2, left))
+          else
+            NOT_ALLOWED
+          end
+        end
+
+        def apply_after_after(p, outer_following)
+          case p.kind
+          when P_AFTER
+            hc_after(p.p1, hc_after(p.p2, outer_following))
+          when P_CHOICE
+            hc_choice(apply_after_after(p.p1, outer_following), apply_after_after(p.p2, outer_following))
+          else
+            NOT_ALLOWED
+          end
+        end
+
+        def start_tag_close_deriv(p, depth)
+          if depth >= MAX_DERIV_DEPTH
+            @aborted = true
+            return NOT_ALLOWED
+          end
+
+          case p.kind
+          when P_ATTRIBUTE
+            NOT_ALLOWED
+          when P_CHOICE
+            hc_choice(start_tag_close_deriv(p.p1, depth + 1), start_tag_close_deriv(p.p2, depth + 1))
+          when P_GROUP
+            hc_group(start_tag_close_deriv(p.p1, depth + 1), start_tag_close_deriv(p.p2, depth + 1))
+          when P_INTERLEAVE
+            hc_interleave(start_tag_close_deriv(p.p1, depth + 1), start_tag_close_deriv(p.p2, depth + 1))
+          when P_ONE_OR_MORE
+            hc_one_or_more(start_tag_close_deriv(p.p1, depth + 1))
+          when P_AFTER
+            hc_after(start_tag_close_deriv(p.p1, depth + 1), p.p2)
+          when P_REF
+            start_tag_close_deriv(p.target, depth + 1)
+          else
+            p
+          end
         end
       end
 
@@ -276,7 +914,22 @@ module Nokogiri
           start_pat = compile_pattern(root, "", "", nil, @doc.url)
           resolve_refs!
           compute_nullable_fixpoint!
-          CompiledRelaxNG.new(start_pat, @errors)
+          next_id = 10
+          i = 0
+          while i < @all_patterns.length
+            pat = @all_patterns[i]
+            if pat.id == 0
+              pat.id = next_id
+              next_id += 1
+            end
+            i += 1
+          end
+          if start_pat.id == 0
+            start_pat.id = next_id
+            next_id += 1
+          end
+          dfa_start, next_id = DfaCompiler.new(start_pat, next_id).compile
+          CompiledRelaxNG.new(start_pat, @errors, next_id, dfa_start)
         end
 
         private
@@ -815,6 +1468,16 @@ module Nokogiri
           @doc    = doc
           @file   = doc.url
           @errors = []
+
+          cache = Thread.current[:nokogiri_pure_relaxng_cache]
+          unless cache && cache[0].equal?(schema)
+            cache = [schema, schema.state_id_start, {}, {}, {}]
+            Thread.current[:nokogiri_pure_relaxng_cache] = cache
+          end
+          @cache       = cache
+          @open_cache  = cache[2]
+          @close_cache = cache[3]
+          @end_cache   = cache[4]
         end
 
         def validate
@@ -852,19 +1515,28 @@ module Nokogiri
           )
         end
 
-        def elem_ns(node)
-          ns = node._namespace
-          return "" unless ns
-
-          ns.href || ""
-        end
-
         def validate_element(p, elem)
-          ns = elem_ns(elem)
+          ns_obj = elem._namespace
+          ns = ns_obj ? (ns_obj.href || "") : ""
           local = elem._name
 
-          # 1. Start tag open derivative (memoized by pattern id + tag key)
-          d = memo_start_tag_open_deriv(p, ns, local)
+          # 1. Start tag open derivative (direct per-state transition, then general fallback)
+          d = nil
+          transitions = p.open_exact
+          if transitions
+            i = 0
+            len = transitions.length
+            while i < len
+              transition = transitions[i]
+              if (ns.equal?(transition[0]) || ns == transition[0]) &&
+                  (local.equal?(transition[1]) || local == transition[1])
+                d = transition[2]
+                break
+              end
+              i += 1
+            end
+          end
+          d = memo_start_tag_open_deriv(p, ns, local) unless d
           if d.equal?(NOT_ALLOWED)
             expected = expected_elements(p)
             if expected.empty?
@@ -896,19 +1568,24 @@ module Nokogiri
             end
           end
 
-          # 3. Start tag close derivative (memoized by pattern id)
-          d = memo_start_tag_close_deriv(d)
+          # 3. Start tag close derivative
+          closed = d.close_next
+          d = closed || memo_start_tag_close_deriv(d)
           if d.equal?(NOT_ALLOWED)
             add_error("Element #{local} failed to validate attributes", elem._line)
             return NOT_ALLOWED
           end
 
-          # 4. Children derivative
-          d = children_deriv(d, elem)
-          return NOT_ALLOWED if d.equal?(NOT_ALLOWED)
+          # 4. Children derivative; a single text node after P_TEXT leaves this state unchanged.
+          first = elem._first_child
+          if first.nil? || first._node_type != Nokogiri::XML::Node::TEXT_NODE ||
+              !first._next_sibling.nil? || d.kind != P_AFTER || d.p1.kind != P_TEXT
+            d = children_deriv(d, elem)
+            return NOT_ALLOWED if d.equal?(NOT_ALLOWED)
+          end
 
-          # 5. End tag derivative (memoized by pattern id)
-          res = memo_end_tag_deriv(d)
+          # 5. End tag derivative
+          res = d.end_next || memo_end_tag_deriv(d)
           if res.equal?(NOT_ALLOWED)
             expected = expected_in_after(d)
             if expected.empty?
@@ -923,48 +1600,102 @@ module Nokogiri
         end
 
         def memo_start_tag_open_deriv(p, ns, local)
-          pid = @schema.assign_id(p)
+          transitions = p.open_exact
+          if transitions
+            i = 0
+            len = transitions.length
+            while i < len
+              transition = transitions[i]
+              if (ns.equal?(transition[0]) || ns == transition[0]) &&
+                  (local.equal?(transition[1]) || local == transition[1])
+                return transition[2]
+              end
+              i += 1
+            end
+          end
+
+          pid = p.id
+          if pid == 0
+            pid = @cache[1]
+            @cache[1] = pid + 1
+            p.id = pid
+          end
           tag_key = ns.empty? ? local : "#{ns}\0#{local}"
-          oc = @schema.open_cache
-          by_tag = oc[pid]
+          by_tag = @open_cache[pid]
           if by_tag
             cached = by_tag[tag_key]
             return cached if cached
           end
 
           res = start_tag_open_deriv(p, ns, local)
-          if oc.size < CompiledRelaxNG::MAX_CACHE_SIZE
-            @schema.assign_id(res)
-            by_tag ||= (oc[pid] = {})
+          if pid >= @schema.state_id_start && !p.frozen? && (!transitions || transitions.length < 8)
+            transitions ||= []
+            p.open_exact = transitions + [[ns, local, res]]
+          elsif @open_cache.size < CompiledRelaxNG::MAX_CACHE_SIZE
+            rid = res.id
+            if rid == 0
+              rid = @cache[1]
+              @cache[1] = rid + 1
+              res.id = rid
+            end
+            by_tag ||= (@open_cache[pid] = {})
             by_tag[tag_key] = res if by_tag.size < 256
           end
           res
         end
 
         def memo_start_tag_close_deriv(p)
-          pid = @schema.assign_id(p)
-          cc = @schema.close_cache
-          cached = cc[pid]
+          cached = p.close_next
+          return cached if cached
+
+          pid = p.id
+          if pid == 0
+            pid = @cache[1]
+            @cache[1] = pid + 1
+            p.id = pid
+          end
+          cached = @close_cache[pid]
           return cached if cached
 
           res = start_tag_close_deriv(p)
-          if cc.size < CompiledRelaxNG::MAX_CACHE_SIZE
-            @schema.assign_id(res)
-            cc[pid] = res
+          if pid >= @schema.state_id_start && !p.frozen?
+            p.close_next = res
+          elsif @close_cache.size < CompiledRelaxNG::MAX_CACHE_SIZE
+            rid = res.id
+            if rid == 0
+              rid = @cache[1]
+              @cache[1] = rid + 1
+              res.id = rid
+            end
+            @close_cache[pid] = res
           end
           res
         end
 
         def memo_end_tag_deriv(p)
-          pid = @schema.assign_id(p)
-          ec = @schema.end_cache
-          cached = ec[pid]
+          cached = p.end_next
+          return cached if cached
+
+          pid = p.id
+          if pid == 0
+            pid = @cache[1]
+            @cache[1] = pid + 1
+            p.id = pid
+          end
+          cached = @end_cache[pid]
           return cached if cached
 
           res = end_tag_deriv(p)
-          if ec.size < CompiledRelaxNG::MAX_CACHE_SIZE
-            @schema.assign_id(res)
-            ec[pid] = res
+          if pid >= @schema.state_id_start && !p.frozen?
+            p.end_next = res
+          elsif @end_cache.size < CompiledRelaxNG::MAX_CACHE_SIZE
+            rid = res.id
+            if rid == 0
+              rid = @cache[1]
+              @cache[1] = rid + 1
+              res.id = rid
+            end
+            @end_cache[pid] = res
           end
           res
         end
@@ -993,37 +1724,29 @@ module Nokogiri
             end
           end
 
-          # Fast path 3: element children with only whitespace text between them (zero Array alloc)
+          # Fast path 3: validate element children in one pass while skipping whitespace.
           c = first
+          cur = p
           has_elem = false
-          needs_general = false
           while c
             nt = c._node_type
             if nt == Nokogiri::XML::Node::ELEMENT_NODE
               has_elem = true
+              cur = validate_element(cur, c)
+              return NOT_ALLOWED if cur.equal?(NOT_ALLOWED)
             elsif nt == Nokogiri::XML::Node::TEXT_NODE || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE
               txt = c._content
-              if txt && !blank_ws?(txt)
-                needs_general = true
-                break
-              end
+              return children_deriv_general(p, elem) if txt && !blank_ws?(txt)
             end
             c = c._next_sibling
           end
+          return cur if has_elem
 
-          if has_elem && !needs_general
-            cur = p
-            c = first
-            while c
-              if c._node_type == Nokogiri::XML::Node::ELEMENT_NODE
-                cur = validate_element(cur, c)
-                return NOT_ALLOWED if cur.equal?(NOT_ALLOWED)
-              end
-              c = c._next_sibling
-            end
-            return cur
-          end
+          children_deriv_general(p, elem)
+        end
 
+        def children_deriv_general(p, elem)
+          first = elem._first_child
           # General path: mixed content, adjacent text/CDATA runs, or whitespace-only element
           items = []
           has_element = false

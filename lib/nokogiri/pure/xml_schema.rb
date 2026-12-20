@@ -19,6 +19,26 @@ module Nokogiri
 
       UNBOUNDED = -1
 
+      # Interned XSI attribute local names for fast pointer comparison
+      STR_TYPE                   = -"type"
+      STR_NIL                    = -"nil"
+      STR_SCHEMA_LOCATION        = -"schemaLocation"
+      STR_NO_NS_SCHEMA_LOCATION  = -"noNamespaceSchemaLocation"
+
+      # Pre-compiled SimpleType fast-path dispatch codes (Fixnum, zero String compare)
+      FAST_NONE                  = 0
+      FAST_STRING_PLAIN          = 1
+      FAST_STRING_PATTERN        = 2
+      FAST_STRING_FACETS         = 3
+      FAST_DECIMAL_PLAIN         = 4
+      FAST_INTEGER               = 5
+      FAST_DATE_PLAIN            = 6
+      FAST_DATETIME_PLAIN        = 7
+      FAST_TIME_PLAIN            = 8
+      FAST_BOOLEAN_PLAIN         = 9
+      FAST_FLOAT_PLAIN           = 10
+      FAST_OTHER_BUILTIN_PLAIN   = 11
+
       def self.qname_key(ns, local)
         (ns.nil? || ns.empty?) ? local : "#{ns}\0#{local}"
       end
@@ -75,9 +95,9 @@ module Nokogiri
         attr_accessor :resolved_type, :resolved_ref
 
         def initialize(name, ns, type_ref, inline_type, ref, use, default_val, fixed_val)
-          @name          = name
-          @ns            = ns
-          @key           = name ? XmlSchema.qname_key(ns, name) : nil
+          @name          = name ? -name : nil
+          @ns            = (ns && !ns.empty?) ? -ns : nil
+          @key           = @name ? XmlSchema.qname_key(@ns, @name) : nil
           @type_ref      = type_ref
           @inline_type   = inline_type
           @ref           = ref
@@ -111,32 +131,225 @@ module Nokogiri
                     :item_type_ref, :item_inline_type, :member_type_refs, :member_inline_types,
                     :facets, :whitespace
         attr_accessor :resolved, :resolved_base, :resolved_item, :resolved_members,
-                      :effective_builtin, :effective_ws, :effective_facets, :has_facets, :id_kind
+                      :effective_builtin, :effective_ws, :effective_facets, :has_facets, :id_kind,
+                      :builtin_kind, :ws_mode, :fast_path, :int_min, :int_max, :is_qname_or_notation,
+                      :facet_single_pattern, :facet_ascii_pat_lo, :facet_ascii_pat_hi, :facet_ascii_pat_len,
+                      :facet_pattern_groups, :facet_patterns, :facet_enumeration,
+                      :facet_length, :facet_min_length, :facet_max_length, :facet_has_length,
+                      :facet_total_digits, :facet_fraction_digits,
+                      :facet_min_inclusive, :facet_max_inclusive, :facet_min_exclusive, :facet_max_exclusive,
+                      :facet_has_range
 
         def initialize(name, ns, variety, base_ref, builtin_name,
                        item_type_ref, item_inline_type, member_type_refs, member_inline_types,
                        facets, whitespace)
-          @name                = name
-          @ns                  = ns
-          @key                 = name ? XmlSchema.qname_key(ns, name) : nil
-          @variety             = variety # :atomic, :list, :union
-          @base_ref            = base_ref
-          @builtin_name        = builtin_name
-          @item_type_ref       = item_type_ref
-          @item_inline_type    = item_inline_type
-          @member_type_refs    = member_type_refs
-          @member_inline_types = member_inline_types
-          @facets              = facets
-          @whitespace          = whitespace
-          @resolved            = false
-          @resolved_base       = nil
-          @resolved_item       = nil
-          @resolved_members    = nil
-          @effective_builtin   = builtin_name
-          @effective_ws        = whitespace
-          @effective_facets    = facets
-          @has_facets          = !facets.nil? && !facets.empty?
-          @id_kind             = nil # :id, :idref, :idrefs, or nil
+          @name                  = name
+          @ns                    = ns
+          @key                   = name ? XmlSchema.qname_key(ns, name) : nil
+          @variety               = variety # :atomic, :list, :union
+          @base_ref              = base_ref
+          @builtin_name          = builtin_name
+          @item_type_ref         = item_type_ref
+          @item_inline_type      = item_inline_type
+          @member_type_refs      = member_type_refs
+          @member_inline_types   = member_inline_types
+          @facets                = facets
+          @whitespace            = whitespace
+          @resolved              = false
+          @resolved_base         = nil
+          @resolved_item         = nil
+          @resolved_members      = nil
+          @effective_builtin     = builtin_name
+          @effective_ws          = whitespace
+          @effective_facets      = facets
+          @has_facets            = !facets.nil? && !facets.empty?
+          @id_kind               = nil # :id, :idref, :idrefs, or nil
+          @builtin_kind          = XsdDatatypes::DT_UNKNOWN
+          @ws_mode               = XsdDatatypes::WS_COLLAPSE
+          @fast_path             = FAST_NONE
+          @int_min               = nil
+          @int_max               = nil
+          @is_qname_or_notation  = false
+          @facet_single_pattern  = nil
+          @facet_ascii_pat_lo    = nil
+          @facet_ascii_pat_hi    = nil
+          @facet_ascii_pat_len   = 0
+          @facet_pattern_groups  = nil
+          @facet_patterns        = nil
+          @facet_enumeration     = nil
+          @facet_length          = nil
+          @facet_min_length      = nil
+          @facet_max_length      = nil
+          @facet_has_length      = false
+          @facet_total_digits    = nil
+          @facet_fraction_digits = nil
+          @facet_min_inclusive   = nil
+          @facet_max_inclusive   = nil
+          @facet_min_exclusive   = nil
+          @facet_max_exclusive   = nil
+          @facet_has_range       = false
+        end
+
+        def compile_fast_path!
+          builtin = @effective_builtin || "anySimpleType"
+          kind = XsdDatatypes.builtin_kind_id(builtin)
+          @builtin_kind = kind
+          @ws_mode = XsdDatatypes.ws_mode_id(@effective_ws || XsdDatatypes.default_whitespace(builtin))
+          @is_qname_or_notation = (kind == XsdDatatypes::DT_QNAME || kind == XsdDatatypes::DT_NOTATION)
+
+          f = @effective_facets
+          if f && !f.empty?
+            @facet_pattern_groups  = f[:pattern_groups]
+            @facet_patterns        = f[:patterns]
+            @facet_enumeration     = f[:enumeration]
+            @facet_length          = f[:length]
+            @facet_min_length      = f[:minLength]
+            @facet_max_length      = f[:maxLength]
+            @facet_has_length      = !(@facet_length.nil? && @facet_min_length.nil? && @facet_max_length.nil?)
+            @facet_total_digits    = f[:totalDigits]
+            @facet_fraction_digits = f[:fractionDigits]
+            @facet_min_inclusive   = f[:minInclusive]
+            @facet_max_inclusive   = f[:maxInclusive]
+            @facet_min_exclusive   = f[:minExclusive]
+            @facet_max_exclusive   = f[:maxExclusive]
+            @facet_has_range       = !(@facet_min_inclusive.nil? && @facet_max_inclusive.nil? &&
+                                       @facet_min_exclusive.nil? && @facet_max_exclusive.nil?)
+            if @facet_pattern_groups && @facet_pattern_groups.length == 1 &&
+               @facet_pattern_groups[0].length == 1 && @facet_patterns.nil?
+              @facet_single_pattern = @facet_pattern_groups[0][0]
+              psrcs = f[:pattern_sources]
+              if psrcs && psrcs.length == 1 && psrcs[0].length == 1
+                compiled = XsdDatatypes.compile_ascii_pattern(psrcs[0][0])
+                if compiled
+                  @facet_ascii_pat_lo = compiled[0]
+                  @facet_ascii_pat_hi = compiled[1]
+                  @facet_ascii_pat_len = compiled[0].length
+                else
+                  @facet_ascii_pat_lo = nil
+                  @facet_ascii_pat_hi = nil
+                  @facet_ascii_pat_len = 0
+                end
+              else
+                @facet_ascii_pat_lo = nil
+                @facet_ascii_pat_hi = nil
+                @facet_ascii_pat_len = 0
+              end
+            else
+              @facet_single_pattern = nil
+              @facet_ascii_pat_lo = nil
+              @facet_ascii_pat_hi = nil
+              @facet_ascii_pat_len = 0
+            end
+          else
+            @facet_pattern_groups  = nil
+            @facet_patterns        = nil
+            @facet_single_pattern  = nil
+            @facet_ascii_pat_lo    = nil
+            @facet_ascii_pat_hi    = nil
+            @facet_ascii_pat_len   = 0
+            @facet_enumeration     = nil
+            @facet_length          = nil
+            @facet_min_length      = nil
+            @facet_max_length      = nil
+            @facet_has_length      = false
+            @facet_total_digits    = nil
+            @facet_fraction_digits = nil
+            @facet_min_inclusive   = nil
+            @facet_max_inclusive   = nil
+            @facet_min_exclusive   = nil
+            @facet_max_exclusive   = nil
+            @facet_has_range       = false
+          end
+
+          # Reset fast path & bounds
+          @int_min = nil
+          @int_max = nil
+          @fast_path = FAST_NONE
+
+          return unless @variety == :atomic
+          return if @resolved_base && @resolved_base.simple? && @resolved_base.variety != :atomic
+          return unless @id_kind.nil?
+
+          if XsdDatatypes.string_family_kind?(kind)
+            if !@has_facets
+              @fast_path = FAST_STRING_PLAIN
+            elsif @facet_single_pattern && @facet_enumeration.nil? && !@facet_has_length && !@facet_has_range
+              @fast_path = FAST_STRING_PATTERN
+            else
+              # Check range bounds are String if present
+              range_ok = (!@facet_min_inclusive || @facet_min_inclusive.is_a?(String)) &&
+                         (!@facet_max_inclusive || @facet_max_inclusive.is_a?(String)) &&
+                         (!@facet_min_exclusive || @facet_min_exclusive.is_a?(String)) &&
+                         (!@facet_max_exclusive || @facet_max_exclusive.is_a?(String))
+              @fast_path = FAST_STRING_FACETS if range_ok
+            end
+          elsif XsdDatatypes.integer_kind?(kind)
+            bounds = XsdDatatypes::INTEGER_BOUNDS[builtin]
+            lo = bounds ? bounds[0] : nil
+            hi = bounds ? bounds[1] : nil
+            if !@has_facets
+              @int_min = lo
+              @int_max = hi
+              @fast_path = FAST_INTEGER
+            elsif @facet_pattern_groups.nil? && @facet_patterns.nil? && @facet_enumeration.nil? &&
+                  (@facet_fraction_digits.nil? || @facet_fraction_digits >= 0)
+              ok = true
+              if @facet_min_inclusive
+                if @facet_min_inclusive.is_a?(Integer)
+                  lo = lo ? (@facet_min_inclusive > lo ? @facet_min_inclusive : lo) : @facet_min_inclusive
+                else
+                  ok = false
+                end
+              end
+              if @facet_min_exclusive
+                if @facet_min_exclusive.is_a?(Integer)
+                  v = @facet_min_exclusive + 1
+                  lo = lo ? (v > lo ? v : lo) : v
+                else
+                  ok = false
+                end
+              end
+              if @facet_max_inclusive
+                if @facet_max_inclusive.is_a?(Integer)
+                  hi = hi ? (@facet_max_inclusive < hi ? @facet_max_inclusive : hi) : @facet_max_inclusive
+                else
+                  ok = false
+                end
+              end
+              if @facet_max_exclusive
+                if @facet_max_exclusive.is_a?(Integer)
+                  v = @facet_max_exclusive - 1
+                  hi = hi ? (v < hi ? v : hi) : v
+                else
+                  ok = false
+                end
+              end
+              if ok
+                @int_min = lo
+                @int_max = hi
+                @fast_path = FAST_INTEGER
+              end
+            end
+          elsif !@has_facets
+            if kind == XsdDatatypes::DT_DECIMAL
+              @fast_path = FAST_DECIMAL_PLAIN
+            elsif kind == XsdDatatypes::DT_DATE
+              @fast_path = FAST_DATE_PLAIN
+            elsif kind == XsdDatatypes::DT_DATETIME
+              @fast_path = FAST_DATETIME_PLAIN
+            elsif kind == XsdDatatypes::DT_TIME
+              @fast_path = FAST_TIME_PLAIN
+            elsif kind == XsdDatatypes::DT_BOOLEAN
+              @fast_path = FAST_BOOLEAN_PLAIN
+            elsif kind == XsdDatatypes::DT_FLOAT || kind == XsdDatatypes::DT_DOUBLE
+              @fast_path = FAST_FLOAT_PLAIN
+            elsif kind == XsdDatatypes::DT_NMTOKEN || kind == XsdDatatypes::DT_NCNAME ||
+                  kind == XsdDatatypes::DT_ENTITY || kind == XsdDatatypes::DT_ANY_URI ||
+                  kind == XsdDatatypes::DT_LANGUAGE || kind == XsdDatatypes::DT_NAME ||
+                  kind == XsdDatatypes::DT_HEX_BINARY
+              @fast_path = FAST_OTHER_BUILTIN_PLAIN
+            end
+          end
         end
 
         def simple?
@@ -150,7 +363,8 @@ module Nokogiri
 
       class ModelGroup
         attr_reader :kind, :particles, :min_occurs, :max_occurs, :ref
-        attr_accessor :resolved_particles, :id, :simple_seq
+        attr_accessor :resolved_particles, :id, :simple_seq,
+                      :seq_decls, :seq_names, :seq_nss, :seq_mins, :seq_maxs, :seq_abstracts, :seq_has_subst
 
         def initialize(kind, particles, min_occurs, max_occurs, ref = nil)
           @kind               = kind # :sequence, :choice, :all, :group_ref
@@ -161,6 +375,13 @@ module Nokogiri
           @resolved_particles = nil
           @id                 = 0
           @simple_seq         = false
+          @seq_decls          = nil
+          @seq_names          = nil
+          @seq_nss            = nil
+          @seq_mins           = nil
+          @seq_maxs           = nil
+          @seq_abstracts      = nil
+          @seq_has_subst      = false
         end
       end
 
@@ -179,16 +400,16 @@ module Nokogiri
         attr_reader :name, :ns, :key, :type_ref, :inline_type, :ref,
                     :min_occurs, :max_occurs, :nillable, :abstract,
                     :subst_group_ref, :default_val, :fixed_val, :block,
-                    :identity_constraints, :is_global
-        attr_accessor :resolved_type, :resolved_ref, :id
+                    :identity_constraints, :is_global, :has_ic
+        attr_accessor :resolved_type, :resolved_ref, :id, :subst_members
 
         def initialize(name, ns, type_ref, inline_type, ref,
                        min_occurs, max_occurs, nillable, abstract,
                        subst_group_ref, default_val, fixed_val, block,
                        identity_constraints, is_global)
-          @name                 = name
-          @ns                   = ns
-          @key                  = name ? XmlSchema.qname_key(ns, name) : nil
+          @name                 = name ? -name : nil
+          @ns                   = (ns && !ns.empty?) ? -ns : nil
+          @key                  = @name ? XmlSchema.qname_key(@ns, @name) : nil
           @type_ref             = type_ref
           @inline_type          = inline_type
           @ref                  = ref
@@ -201,10 +422,12 @@ module Nokogiri
           @fixed_val            = fixed_val
           @block                = block
           @identity_constraints = identity_constraints
+          @has_ic               = !identity_constraints.nil? && !identity_constraints.empty?
           @is_global            = is_global
           @resolved_type        = nil
           @resolved_ref         = nil
           @id                   = 0
+          @subst_members        = nil
         end
       end
 
@@ -214,7 +437,8 @@ module Nokogiri
                     :attributes, :attr_group_refs, :any_attribute
         attr_accessor :resolved, :effective_content_kind, :effective_mixed,
                       :effective_particle, :effective_simple_type,
-                      :effective_attrs, :effective_required_attrs, :effective_any_attr
+                      :effective_attrs, :effective_attr_decls, :effective_required_attrs, :effective_any_attr,
+                      :simple_seq_particle, :has_required_attrs, :single_required_attr, :attr_decl_count
 
         def initialize(name, ns, abstract, mixed, content_kind, particle,
                        base_ref, derivation, simple_facets, simple_inline_type,
@@ -239,8 +463,13 @@ module Nokogiri
           @effective_particle       = particle
           @effective_simple_type    = nil
           @effective_attrs          = {}
+          @effective_attr_decls     = []
           @effective_required_attrs = []
           @effective_any_attr       = any_attribute
+          @simple_seq_particle      = nil
+          @has_required_attrs       = false
+          @single_required_attr     = nil
+          @attr_decl_count          = 0
         end
 
         def simple?
@@ -272,8 +501,10 @@ module Nokogiri
         when "IDREF" then :idref
         when "IDREFS" then :idrefs
         end
+        st.compile_fast_path!
         BUILTIN_TYPES[name] = st
       end
+      ANY_SIMPLE_TYPE = BUILTIN_TYPES["anySimpleType"]
       if defined?(Ractor)
         Ractor.make_shareable(ANY_TYPE)
         Ractor.make_shareable(BUILTIN_TYPES)
@@ -377,7 +608,7 @@ module Nokogiri
           @nonet         = (@parse_options & Nokogiri::XML::ParseOptions::NONET) != 0
           @loaded_files  = {}
           @schema        = nil
-          @resolving     = {}
+          @resolving     = {}.compare_by_identity
         end
 
         def compile
@@ -951,6 +1182,7 @@ module Nokogiri
           facets = {}
           ws = nil
           patterns = []
+          pattern_srcs = []
           enums = []
 
           c = container._first_child
@@ -963,6 +1195,7 @@ module Nokogiri
                   enums << val
                 when "pattern"
                   patterns << XsdDatatypes.compile_xsd_regex(val)
+                  pattern_srcs << val
                 when "minLength"
                   facets[:minLength] = val.to_i
                 when "maxLength"
@@ -990,7 +1223,10 @@ module Nokogiri
           end
 
           facets[:enumeration] = enums unless enums.empty?
-          facets[:pattern_groups] = [patterns] unless patterns.empty?
+          unless patterns.empty?
+            facets[:pattern_groups] = [patterns]
+            facets[:pattern_sources] = [pattern_srcs]
+          end
           [facets, ws]
         end
 
@@ -1151,16 +1387,17 @@ module Nokogiri
 
         def resolve_type(t)
           return t if t.nil? || t.resolved
-          return t if @resolving[t.object_id]
+          return t if @resolving[t]
 
-          @resolving[t.object_id] = true
+          @resolving[t] = true
           if t.simple?
             resolve_simple_type(t)
           else
             resolve_complex_type(t)
           end
           t.resolved = true
-          @resolving.delete(t.object_id)
+          @resolving.delete(t)
+          t.freeze if t.simple?
           t
         end
 
@@ -1203,7 +1440,7 @@ module Nokogiri
             elsif st.item_type_ref
               resolve_type(@schema.lookup_type(st.item_type_ref[0], st.item_type_ref[1]))
             end
-            st.resolved_item = it || BUILTIN_TYPES["anySimpleType"]
+            st.resolved_item = it || ANY_SIMPLE_TYPE
             st.effective_ws = "collapse"
             st.effective_facets = prepare_facets(st.facets, nil)
             st.has_facets = !st.effective_facets.empty?
@@ -1224,6 +1461,7 @@ module Nokogiri
             st.effective_facets = prepare_facets(st.facets, nil)
             st.has_facets = !st.effective_facets.empty?
           end
+          st.compile_fast_path!
         end
 
         def merge_facets(base_facets, own_facets, builtin_name)
@@ -1231,12 +1469,17 @@ module Nokogiri
           if base_facets && base_facets[:pattern_groups]
             merged[:pattern_groups] = base_facets[:pattern_groups].dup
           end
+          if base_facets && base_facets[:pattern_sources]
+            merged[:pattern_sources] = base_facets[:pattern_sources].dup
+          end
           return merged if own_facets.nil? || own_facets.empty?
 
           prepared = prepare_facets(own_facets, builtin_name)
           prepared.each do |k, v|
             if k == :pattern_groups
               merged[:pattern_groups] = (merged[:pattern_groups] || []) + v
+            elsif k == :pattern_sources
+              merged[:pattern_sources] = (merged[:pattern_sources] || []) + v
             else
               merged[k] = v
             end
@@ -1300,7 +1543,9 @@ module Nokogiri
                   st.effective_facets = merge_facets(base_simple.effective_facets, ct.simple_facets, st.effective_builtin)
                   st.has_facets = !st.effective_facets.empty?
                 end
+                st.compile_fast_path!
                 st.resolved = true
+                st.freeze
                 st
               end
             else
@@ -1389,7 +1634,11 @@ module Nokogiri
           eff_any_attr = ct.any_attribute if ct.any_attribute
 
           ct.effective_attrs = eff_attrs
-          ct.effective_required_attrs = eff_attrs.values.select { |a| a.use == :required }
+          ct.effective_attr_decls = eff_attrs.values
+          ct.attr_decl_count = ct.effective_attr_decls.length
+          ct.effective_required_attrs = ct.effective_attr_decls.select { |a| a.use == :required }
+          ct.has_required_attrs = !ct.effective_required_attrs.empty?
+          ct.single_required_attr = ct.effective_required_attrs.length == 1 ? ct.effective_required_attrs[0] : nil
           ct.effective_any_attr = eff_any_attr
         end
 
@@ -1446,22 +1695,24 @@ module Nokogiri
         end
 
         def resolve_element(decl)
-          return if @resolving[decl.object_id]
+          return if @resolving[decl]
 
-          @resolving[decl.object_id] = true
+          @resolving[decl] = true
           if decl.ref
             target = @schema.lookup_element(decl.ref[0], decl.ref[1])
             if target
               decl.resolved_ref = target
               resolve_element(target) if target.resolved_type.nil?
-              decl.resolved_type = target.resolved_type
+              decl.resolved_type = target.resolved_type || ANY_TYPE
+            else
+              decl.resolved_type = ANY_TYPE
             end
-            @resolving.delete(decl.object_id)
+            @resolving.delete(decl)
             return
           end
 
           if decl.inline_type
-            decl.resolved_type = resolve_type(decl.inline_type)
+            decl.resolved_type = resolve_type(decl.inline_type) || ANY_TYPE
           elsif decl.type_ref
             decl.resolved_type = resolve_type(@schema.lookup_type(decl.type_ref[0], decl.type_ref[1])) || ANY_TYPE
           elsif decl.subst_group_ref
@@ -1475,7 +1726,7 @@ module Nokogiri
           else
             decl.resolved_type = ANY_TYPE
           end
-          @resolving.delete(decl.object_id)
+          @resolving.delete(decl)
         end
 
         def resolve_particle(p)
@@ -1525,6 +1776,11 @@ module Nokogiri
               end
             end
             @schema.subst_groups[head_key] = members
+            head_decl = @schema.elements[head_key]
+            if head_decl && !(head_decl.block && (head_decl.block.include?("substitution") || head_decl.block.include?("#all")))
+              non_abstract = members.reject(&:abstract)
+              head_decl.subst_members = non_abstract unless non_abstract.empty?
+            end
           end
         end
 
@@ -1567,16 +1823,59 @@ module Nokogiri
               end
             end
             p.simple_seq = all_simple
+            if all_simple
+              seq_decls = []
+              seq_names = []
+              seq_nss = []
+              seq_mins = []
+              seq_maxs = []
+              seq_abstracts = []
+              has_subst = false
+              parts.each do |sub|
+                eff = sub.resolved_ref || sub
+                seq_decls << eff
+                seq_names << eff.name
+                seq_nss << eff.ns
+                seq_mins << sub.min_occurs
+                seq_maxs << sub.max_occurs
+                seq_abstracts << eff.abstract
+                has_subst = true if eff.subst_members
+              end
+              p.seq_decls = seq_decls
+              p.seq_names = seq_names
+              p.seq_nss = seq_nss
+              p.seq_mins = seq_mins
+              p.seq_maxs = seq_maxs
+              p.seq_abstracts = seq_abstracts
+              p.seq_has_subst = has_subst
+              if ct.effective_content_kind == :element_only || ct.effective_content_kind == :mixed
+                ct.simple_seq_particle = p
+              end
+            end
           end
 
-          @schema.types.each_value { |t| check.call(t) }
-          @schema.elements.each_value { |e| mark_inline_sequences(e, check, {}) }
+          visited = {}.compare_by_identity
+          complex_types = []
+          collect_and_check = lambda do |ct|
+            return unless ct && ct.complex?
+
+            check.call(ct)
+            complex_types << ct unless ct.frozen?
+          end
+          @schema.types.each_value do |t|
+            if t.complex?
+              collect_and_check.call(t)
+              walk_particle_elements(t.effective_particle, collect_and_check, visited) if t.effective_particle
+            end
+          end
+          @schema.elements.each_value { |e| mark_inline_sequences(e, collect_and_check, visited) }
+          complex_types.each(&:freeze)
         end
 
         def mark_inline_sequences(decl, check, visited)
-          return if decl.nil? || visited[decl.object_id]
+          return if decl.nil? || visited[decl]
 
-          visited[decl.object_id] = true
+          visited[decl] = true
           eff = decl.resolved_ref || decl
           t = eff.resolved_type
           if t && t.complex?
@@ -1807,141 +2106,222 @@ module Nokogiri
           nil
         end
 
-        def validate_element(elem, decl)
-          eff_decl = decl.resolved_ref || decl
-          type = eff_decl.resolved_type || ANY_TYPE
-
-          # Handle xsi:type override
-          if (xsi_type_s = find_xsi_attr(elem, "type"))
-            t_str = xsi_type_s.strip
-            if (colon = t_str.byteindex(":"))
-              tp = t_str.byteslice(0, colon)
-              tl = t_str.byteslice(colon + 1, t_str.bytesize - colon - 1)
-              tu = resolve_elem_ns_prefix(elem, tp)
-            else
-              tu = resolve_elem_ns_prefix(elem, nil)
-              tl = t_str
-            end
-            override_type = @schema.lookup_type(tu, tl)
-            if override_type.nil?
-              add_error("Element '#{elem._name}': The type definition '#{t_str}', specified by xsi:type, could not be resolved.", elem._line, 1848, elem)
-            else
-              type = override_type
-            end
-          end
-
-          if type.complex? && type.abstract
-            add_error("Element '#{elem._name}': The type definition is abstract.", elem._line, 1849, elem)
-            return
-          end
-
-          # Handle xsi:nil
-          is_nil = false
-          if (xsi_nil_s = find_xsi_attr(elem, "nil"))
-            nil_norm = XsdDatatypes.normalize_whitespace(xsi_nil_s, "collapse")
-            if nil_norm == "true" || nil_norm == "1"
-              is_nil = true
-              unless eff_decl.nillable
-                add_error("Element '#{elem._name}': The element is not nillable.", elem._line, 1850, elem)
-              end
-            elsif nil_norm != "false" && nil_norm != "0"
-              add_error("Element '#{elem._name}', attribute 'xsi:nil': '#{xsi_nil_s}' is not a valid boolean.", elem._line, 1824, elem)
-            end
-          end
-
-          # Validate attributes
-          validate_attributes(elem, type)
-
-          # If xsi:nil="true", must have no element or character children
-          if is_nil
-            c = elem._first_child
-            while c
-              nt = c._node_type
-              if nt == Nokogiri::XML::Node::ELEMENT_NODE ||
-                 nt == Nokogiri::XML::Node::TEXT_NODE ||
-                 nt == Nokogiri::XML::Node::CDATA_SECTION_NODE
-                add_error("Element '#{elem._name}': Element has xsi:nil='true' and must have no content.", elem._line, 1851, elem)
-                break
-              end
-              c = c._next_sibling
-            end
-            validate_identity_constraints(elem, eff_decl) unless eff_decl.identity_constraints.empty?
-            return
-          end
-
-          # Validate element content
-          if type.simple?
-            validate_simple_content(elem, type, eff_decl)
-          elsif type.equal?(ANY_TYPE) || type.effective_content_kind == :any
-            validate_any_content(elem)
+        def resolve_xsi_type(elem, xsi_type_s, fallback_type)
+          t_str = xsi_type_s.strip
+          if (colon = t_str.byteindex(":"))
+            tp = t_str.byteslice(0, colon)
+            tl = t_str.byteslice(colon + 1, t_str.bytesize - colon - 1)
+            tu = resolve_elem_ns_prefix(elem, tp)
           else
-            case type.effective_content_kind
-            when :simple
-              validate_simple_content(elem, type.effective_simple_type || BUILTIN_TYPES["anySimpleType"], eff_decl)
-            when :empty
-              validate_empty_content(elem)
-            when :element_only
-              validate_complex_content(elem, type, false)
-            when :mixed
-              validate_complex_content(elem, type, true)
-            end
+            tu = resolve_elem_ns_prefix(elem, nil)
+            tl = t_str
           end
-
-          # Validate identity constraints
-          validate_identity_constraints(elem, eff_decl) unless eff_decl.identity_constraints.empty?
+          override_type = @schema.lookup_type(tu, tl)
+          if override_type.nil?
+            add_error("Element '#{elem._name}': The type definition '#{t_str}', specified by xsi:type, could not be resolved.", elem._line, 1848, elem)
+            fallback_type
+          else
+            override_type
+          end
         end
 
-        def validate_attributes(elem, type)
-          attrs = elem._attrs
-          if type.simple?
-            # Simple types cannot have non-xsi attributes
-            if attrs
-              i = 0
-              len = attrs.length
-              while i < len
-                aname = attrs[i]
-                ans_obj = attrs[i + 2]
-                ans = ans_obj ? ans_obj.href : nil
-                unless ans == XSI_NS && (aname == "type" || aname == "nil" || aname == "schemaLocation" || aname == "noNamespaceSchemaLocation")
-                  add_error("Element '#{elem._name}', attribute '#{aname}': The attribute '#{aname}' is not allowed.", elem._line, 1866, elem)
-                end
-                i += 4
-              end
+        def check_xsi_nil(elem, xsi_nil_s, eff_decl)
+          nil_norm = XsdDatatypes.normalize_whitespace(xsi_nil_s, "collapse")
+          if nil_norm == "true" || nil_norm == "1"
+            unless eff_decl.nillable
+              add_error("Element '#{elem._name}': The element is not nillable.", elem._line, 1850, elem)
             end
-            return
+            true
+          elsif nil_norm != "false" && nil_norm != "0"
+            add_error("Element '#{elem._name}', attribute 'xsi:nil': '#{xsi_nil_s}' is not a valid boolean.", elem._line, 1824, elem)
+            false
+          else
+            false
+          end
+        end
+
+        def validate_nil_content(elem)
+          c = elem._first_child
+          while c
+            nt = c._node_type
+            if nt == 1 || nt == 3 || nt == 4
+              add_error("Element '#{elem._name}': Element has xsi:nil='true' and must have no content.", elem._line, 1851, elem)
+              return
+            end
+            c = c._next_sibling
+          end
+        end
+
+        def validate_element(elem, decl)
+          validate_element_eff(elem, decl.resolved_ref || decl)
+        end
+
+        def validate_element_eff(elem, eff_decl)
+          type = eff_decl.resolved_type || ANY_TYPE
+          attrs = elem._attrs
+          is_nil = false
+
+          # Scan for xsi:type / xsi:nil ONLY when attrs exist and an attr has a namespace object.
+          if attrs
+            i = 0
+            alen = attrs.length
+            while i < alen
+              ns_obj = attrs[i + 2]
+              if ns_obj
+                href = ns_obj.href
+                if href.equal?(XSI_NS) || href == XSI_NS
+                  aname = attrs[i]
+                  if aname.equal?(STR_TYPE) || aname == STR_TYPE
+                    type = resolve_xsi_type(elem, attrs[i + 1], type)
+                  elsif aname.equal?(STR_NIL) || aname == STR_NIL
+                    is_nil = check_xsi_nil(elem, attrs[i + 1], eff_decl)
+                  end
+                end
+              end
+              i += 4
+            end
           end
 
+          if type.simple?
+            validate_simple_attributes(elem, attrs) if attrs && !attrs.empty?
+            if is_nil
+              validate_nil_content(elem)
+            else
+              fc = elem._first_child
+              if fc && fc._node_type == 3 && fc._next_sibling.nil?
+                fp = type.fast_path
+                if fp == FAST_STRING_PLAIN
+                  if eff_decl.fixed_val
+                    val = fc._content || ""
+                    unless simple_values_match?(val, eff_decl.fixed_val, type, elem)
+                      add_error("Element '#{elem._name}': The value '#{val}' does not match the fixed value '#{eff_decl.fixed_val}'.", elem._line, 1831, elem)
+                    end
+                  end
+                else
+                  val = fc._content || ""
+                  err = validate_simple_value(val, type, elem, elem._line)
+                  if err
+                    add_error("Element '#{elem._name}': #{err}.", elem._line, 1824, elem)
+                  elsif eff_decl.fixed_val
+                    unless simple_values_match?(val, eff_decl.fixed_val, type, elem)
+                      add_error("Element '#{elem._name}': The value '#{val}' does not match the fixed value '#{eff_decl.fixed_val}'.", elem._line, 1831, elem)
+                    end
+                  end
+                end
+              elsif fc.nil?
+                if type.fast_path != FAST_STRING_PLAIN || eff_decl.fixed_val
+                  validate_simple_text_val(elem, "", type, eff_decl)
+                end
+              else
+                validate_simple_content(elem, type, eff_decl)
+              end
+            end
+          else
+            if type.abstract
+              add_error("Element '#{elem._name}': The type definition is abstract.", elem._line, 1849, elem)
+              return
+            end
+
+            if (attrs && !attrs.empty?) || type.has_required_attrs
+              validate_complex_attributes(elem, type, attrs)
+            end
+
+            if is_nil
+              validate_nil_content(elem)
+            elsif (seq = type.simple_seq_particle)
+              validate_simple_sequence(elem, seq, type.effective_mixed)
+            else
+              ck = type.effective_content_kind
+              if ck == :element_only
+                validate_complex_content(elem, type, false)
+              elsif ck == :mixed
+                validate_complex_content(elem, type, true)
+              elsif ck == :empty
+                validate_empty_content(elem)
+              elsif ck == :simple
+                validate_simple_content(elem, type.effective_simple_type || ANY_SIMPLE_TYPE, eff_decl)
+              else
+                validate_any_content(elem)
+              end
+            end
+          end
+
+          validate_identity_constraints(elem, eff_decl) if eff_decl.has_ic
+        end
+
+        def validate_simple_attributes(elem, attrs)
+          i = 0
+          len = attrs.length
+          while i < len
+            aname = attrs[i]
+            ans_obj = attrs[i + 2]
+            ans = ans_obj ? ans_obj.href : nil
+            unless ans == XSI_NS && (aname.equal?(STR_TYPE) || aname.equal?(STR_NIL) || aname.equal?(STR_SCHEMA_LOCATION) || aname.equal?(STR_NO_NS_SCHEMA_LOCATION) || aname == STR_TYPE || aname == STR_NIL || aname == STR_SCHEMA_LOCATION || aname == STR_NO_NS_SCHEMA_LOCATION)
+              add_error("Element '#{elem._name}', attribute '#{aname}': The attribute '#{aname}' is not allowed.", elem._line, 1866, elem)
+            end
+            i += 4
+          end
+        end
+
+        def validate_complex_attributes(elem, type, attrs)
           eff_attrs = type.effective_attrs
+          attr_decls = type.effective_attr_decls
+          dlen = type.attr_decl_count
           any_attr  = type.effective_any_attr
           is_any_type = type.equal?(ANY_TYPE)
-          seen_keys = nil
+          single_req = type.single_required_attr
+          single_req_found = false
 
           if attrs && !attrs.empty?
-            seen_keys = {} if !type.effective_required_attrs.empty?
             i = 0
             len = attrs.length
             while i < len
               aname   = attrs[i]
               aval    = attrs[i + 1]
               ans_obj = attrs[i + 2]
-              ans     = ans_obj ? ans_obj.href : nil
-              ans     = nil if ans && ans.empty?
-
-              # XSI control attributes are always allowed
-              if ans == XSI_NS && (aname == "type" || aname == "nil" || aname == "schemaLocation" || aname == "noNamespaceSchemaLocation")
-                i += 4
-                next
+              ans = nil
+              if ans_obj
+                ans = ans_obj.href
+                ans = nil if ans && ans.empty?
+                if ans && (ans.equal?(XSI_NS) || ans == XSI_NS) &&
+                   (aname.equal?(STR_TYPE) || aname.equal?(STR_NIL) || aname.equal?(STR_SCHEMA_LOCATION) || aname.equal?(STR_NO_NS_SCHEMA_LOCATION) ||
+                    aname == STR_TYPE || aname == STR_NIL || aname == STR_SCHEMA_LOCATION || aname == STR_NO_NS_SCHEMA_LOCATION)
+                  i += 4
+                  next
+                end
               end
 
-              key = XmlSchema.qname_key(ans, aname)
-              seen_keys[key] = true if seen_keys
+              adecl = nil
+              if dlen <= 8
+                j = 0
+                while j < dlen
+                  candidate = attr_decls[j]
+                  cname = candidate.name
+                  if aname.equal?(cname) || (cname && aname.bytesize == cname.bytesize && (aname.empty? || aname.getbyte(0) == cname.getbyte(0)) && aname == cname)
+                    cns = candidate.ns
+                    if cns.nil?
+                      if ans.nil?
+                        adecl = candidate
+                        break
+                      end
+                    elsif ans && (ans.equal?(cns) || ans == cns)
+                      adecl = candidate
+                      break
+                    end
+                  end
+                  j += 1
+                end
+              else
+                key = XmlSchema.qname_key(ans, aname)
+                adecl = eff_attrs[key]
+              end
 
-              adecl = eff_attrs[key]
               if adecl
+                single_req_found = true if single_req && adecl.equal?(single_req)
                 if adecl.use == :prohibited
                   add_error("Element '#{elem._name}', attribute '#{aname}': The attribute '#{aname}' is not allowed.", elem._line, 1866, elem)
                 else
-                  atype = adecl.resolved_type || BUILTIN_TYPES["anySimpleType"]
+                  atype = adecl.resolved_type || ANY_SIMPLE_TYPE
                   err = validate_simple_value(aval, atype, elem, elem._line)
                   if err
                     add_error("Element '#{elem._name}', attribute '#{aname}': #{err}.", elem._line, 1824, elem)
@@ -1955,7 +2335,7 @@ module Nokogiri
                 if any_attr.process_contents != :skip
                   g_attr = @schema.lookup_attribute(ans, aname)
                   if g_attr
-                    atype = g_attr.resolved_type || BUILTIN_TYPES["anySimpleType"]
+                    atype = g_attr.resolved_type || ANY_SIMPLE_TYPE
                     err = validate_simple_value(aval, atype, elem, elem._line)
                     add_error("Element '#{elem._name}', attribute '#{aname}': #{err}.", elem._line, 1824, elem) if err
                   elsif any_attr.process_contents == :strict
@@ -1970,19 +2350,54 @@ module Nokogiri
             end
           end
 
-          # Check required attributes
-          reqs = type.effective_required_attrs
-          unless reqs.empty?
-            i = 0
-            rlen = reqs.length
-            while i < rlen
-              req = reqs[i]
-              if seen_keys.nil? || !seen_keys[req.key]
-                add_error("Element '#{elem._name}': The attribute '#{req.name}' is required but missing.", elem._line, 1868, elem)
+          # Check required attributes without a per-element Hash allocation.
+          if type.has_required_attrs
+            if single_req
+              unless single_req_found
+                add_error("Element '#{elem._name}': The attribute '#{single_req.name}' is required but missing.", elem._line, 1868, elem)
               end
-              i += 1
+            else
+              reqs = type.effective_required_attrs
+              i = 0
+              rlen = reqs.length
+              while i < rlen
+                req = reqs[i]
+                found = false
+                if attrs
+                  j = 0
+                  alen = attrs.length
+                  rname = req.name
+                  rns = req.ns
+                  while j < alen
+                    an = attrs[j]
+                    if an.equal?(rname) || same_string?(an, rname)
+                      ans_obj = attrs[j + 2]
+                      ans = ans_obj ? ans_obj.href : nil
+                      ans = nil if ans && ans.empty?
+                      if rns.nil? ? ans.nil? : (ans && (ans.equal?(rns) || ans == rns))
+                        found = true
+                        break
+                      end
+                    end
+                    j += 4
+                  end
+                end
+                unless found
+                  add_error("Element '#{elem._name}': The attribute '#{req.name}' is required but missing.", elem._line, 1868, elem)
+                end
+                i += 1
+              end
             end
           end
+        end
+
+        def same_string?(left, right)
+          return true if left.equal?(right)
+          return false if left.nil? || right.nil?
+          return false unless left.bytesize == right.bytesize
+          return false if !left.empty? && left.getbyte(0) != right.getbyte(0)
+
+          left == right
         end
 
         def validate_any_content(elem)
@@ -2014,16 +2429,27 @@ module Nokogiri
           end
         end
 
+        def validate_simple_text_val(elem, val, st, decl)
+          err = validate_simple_value(val, st, elem, elem._line)
+          if err
+            add_error("Element '#{elem._name}': #{err}.", elem._line, 1824, elem)
+          elsif decl.fixed_val
+            unless simple_values_match?(val, decl.fixed_val, st, elem)
+              add_error("Element '#{elem._name}': The value '#{val}' does not match the fixed value '#{decl.fixed_val}'.", elem._line, 1831, elem)
+            end
+          end
+        end
+
         def validate_simple_content(elem, st, decl)
           text_parts = nil
           single_text = nil
           c = elem._first_child
           while c
             nt = c._node_type
-            if nt == Nokogiri::XML::Node::ELEMENT_NODE
+            if nt == 1
               add_error("Element '#{elem._name}': Element content is not allowed, because the content type is simple.", c._line, 1871, c)
               return
-            elsif nt == Nokogiri::XML::Node::TEXT_NODE || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE
+            elsif nt == 3 || nt == 4
               txt = c._content
               if txt
                 if text_parts
@@ -2040,21 +2466,139 @@ module Nokogiri
           end
 
           val = text_parts || single_text || ""
-          err = validate_simple_value(val, st, elem, elem._line)
-          if err
-            add_error("Element '#{elem._name}': #{err}.", elem._line, 1824, elem)
-          elsif decl.fixed_val
-            unless simple_values_match?(val, decl.fixed_val, st, elem)
-              add_error("Element '#{elem._name}': The value '#{val}' does not match the fixed value '#{decl.fixed_val}'.", elem._line, 1831, elem)
-            end
-          end
+          validate_simple_text_val(elem, val, st, decl)
         end
 
         def validate_simple_value(raw, st, elem, line)
-          ns_resolver = nil
-          if st.effective_builtin == "QName" || st.effective_builtin == "NOTATION"
-            ns_resolver = ->(prefix) { resolve_elem_ns_prefix(elem, prefix) }
+          fp = st.fast_path
+          if fp == FAST_STRING_PLAIN
+            return nil
+          elsif fp == FAST_DECIMAL_PLAIN
+            return nil if XsdDatatypes.valid_decimal_raw?(raw)
+          elsif fp == FAST_INTEGER
+            return nil if XsdDatatypes.valid_integer_raw?(raw, st.int_min, st.int_max, st.facet_total_digits)
+          elsif fp == FAST_STRING_PATTERN
+            str = st.ws_mode == XsdDatatypes::WS_PRESERVE ? raw : XsdDatatypes.normalize_whitespace_mode(raw, st.ws_mode)
+            if (plos = st.facet_ascii_pat_lo)
+              plen = st.facet_ascii_pat_len
+              if str.bytesize == plen
+                phis = st.facet_ascii_pat_hi
+                pi = 0
+                ok = true
+                while pi < plen
+                  pb = str.getbyte(pi)
+                  if pb < plos[pi] || pb > phis[pi]
+                    ok = false
+                    break
+                  end
+                  pi += 1
+                end
+                return nil if ok
+              end
+            end
+            return nil if st.facet_single_pattern.match?(str)
+          elsif fp == FAST_DATE_PLAIN
+            return nil if XsdDatatypes.valid_date_raw?(raw)
+          elsif fp == FAST_STRING_FACETS
+            return nil if validate_compiled_string_facets?(raw, st)
+          elsif fp == FAST_DATETIME_PLAIN
+            return nil if XsdDatatypes.valid_datetime_raw?(raw)
+          elsif fp == FAST_TIME_PLAIN
+            return nil if XsdDatatypes.valid_time_raw?(raw)
+          elsif fp == FAST_BOOLEAN_PLAIN
+            return nil if XsdDatatypes.valid_boolean_raw?(raw)
+          elsif fp == FAST_FLOAT_PLAIN
+            return nil if XsdDatatypes.valid_float_raw?(raw)
+          elsif fp == FAST_OTHER_BUILTIN_PLAIN
+            return nil if XsdDatatypes.valid_builtin_by_kind?(st.builtin_kind, raw, st.ws_mode)
           end
+
+          validate_simple_value_slow(raw, st, elem, line)
+        end
+
+        def validate_compiled_string_facets?(raw, st)
+          str = st.ws_mode == XsdDatatypes::WS_PRESERVE ? raw : XsdDatatypes.normalize_whitespace_mode(raw, st.ws_mode)
+
+          if (single_pat = st.facet_single_pattern)
+            return false unless single_pat.match?(str)
+          else
+            if (groups = st.facet_pattern_groups)
+              i = 0
+              glen = groups.length
+              while i < glen
+                group = groups[i]
+                matched = false
+                j = 0
+                jlen = group.length
+                while j < jlen
+                  if group[j].match?(str)
+                    matched = true
+                    break
+                  end
+                  j += 1
+                end
+                return false unless matched
+
+                i += 1
+              end
+            end
+            if (patterns = st.facet_patterns)
+              i = 0
+              plen = patterns.length
+              while i < plen
+                return false unless patterns[i].match?(str)
+
+                i += 1
+              end
+            end
+          end
+
+          if (enumeration = st.facet_enumeration)
+            matched = false
+            i = 0
+            elen = enumeration.length
+            while i < elen
+              entry = enumeration[i]
+              if entry.is_a?(Array)
+                if str == entry[0] || str == entry[1]
+                  matched = true
+                  break
+                end
+              elsif str == entry
+                matched = true
+                break
+              end
+              i += 1
+            end
+            return false unless matched
+          end
+
+          if st.facet_has_length
+            len = str.length
+            exact = st.facet_length
+            min_len = st.facet_min_length
+            max_len = st.facet_max_length
+            return false if exact && len != exact
+            return false if min_len && len < min_len
+            return false if max_len && len > max_len
+          end
+
+          if st.facet_has_range
+            min_inc = st.facet_min_inclusive
+            max_inc = st.facet_max_inclusive
+            min_exc = st.facet_min_exclusive
+            max_exc = st.facet_max_exclusive
+            return false if min_inc && str < min_inc
+            return false if max_inc && str > max_inc
+            return false if min_exc && str <= min_exc
+            return false if max_exc && str >= max_exc
+          end
+
+          true
+        end
+
+        def validate_simple_value_slow(raw, st, elem, line)
+          ns_resolver = st.is_qname_or_notation ? ->(prefix) { resolve_elem_ns_prefix(elem, prefix) } : nil
 
           case st.variety
           when :atomic
@@ -2076,26 +2620,6 @@ module Nokogiri
             end
 
             builtin = st.effective_builtin || "anySimpleType"
-            # Zero-allocation fast paths for common facet-free built-in atomic types
-            if !st.has_facets && st.id_kind.nil?
-              case builtin
-              when "string", "anySimpleType", "normalizedString", "token"
-                return nil
-              when "NMTOKEN"
-                s = XsdDatatypes.normalize_whitespace(raw, "collapse")
-                return XsdDatatypes::RE_NMTOKEN.match?(s) ? nil : "'#{s}' is not a valid value of the atomic type 'xs:NMTOKEN'"
-              when "decimal"
-                s = XsdDatatypes.normalize_whitespace(raw, "collapse")
-                return XsdDatatypes::RE_DECIMAL.match?(s) ? nil : "'#{s}' is not a valid value of the atomic type 'xs:decimal'"
-              when "integer"
-                s = XsdDatatypes.normalize_whitespace(raw, "collapse")
-                return XsdDatatypes::RE_INTEGER.match?(s) ? nil : "'#{s}' is not a valid value of the atomic type 'xs:integer'"
-              when "boolean"
-                s = XsdDatatypes.normalize_whitespace(raw, "collapse")
-                return (s == "true" || s == "false" || s == "1" || s == "0") ? nil : "'#{s}' is not a valid value of the atomic type 'xs:boolean'"
-              end
-            end
-
             pv = XsdDatatypes.parse_builtin(builtin, raw, st.effective_ws, ns_resolver)
             return pv.error unless pv.valid
 
@@ -2124,7 +2648,7 @@ module Nokogiri
           when :list
             norm = XsdDatatypes.normalize_whitespace(raw, "collapse")
             items = norm.empty? ? [] : norm.split(" ")
-            item_t = st.resolved_item || BUILTIN_TYPES["anySimpleType"]
+            item_t = st.resolved_item || ANY_SIMPLE_TYPE
             i = 0
             len = items.length
             while i < len
@@ -2152,8 +2676,15 @@ module Nokogiri
         end
 
         def simple_values_match?(actual_raw, fixed_raw, st, elem)
+          if !st.is_qname_or_notation
+            kind = st.builtin_kind
+            if kind != XsdDatatypes::DT_FLOAT && kind != XsdDatatypes::DT_DOUBLE
+              return true if actual_raw.equal?(fixed_raw) || actual_raw == fixed_raw
+            end
+          end
+
           builtin = st.effective_builtin || "string"
-          ns_res = (builtin == "QName" || builtin == "NOTATION") ? ->(p) { resolve_elem_ns_prefix(elem, p) } : nil
+          ns_res = st.is_qname_or_notation ? ->(p) { resolve_elem_ns_prefix(elem, p) } : nil
           p1 = XsdDatatypes.parse_builtin(builtin, actual_raw, st.effective_ws, ns_res)
           p2 = XsdDatatypes.parse_builtin(builtin, fixed_raw, st.effective_ws, ns_res)
           return actual_raw == fixed_raw unless p1.valid && p2.valid
@@ -2235,49 +2766,102 @@ module Nokogiri
         end
 
         def validate_simple_sequence(elem, particle, mixed)
-          parts = particle.resolved_particles || particle.particles
-          plen = parts.length
+          seq_decls = particle.seq_decls
+          seq_names = particle.seq_names
+          seq_nss = particle.seq_nss
+          seq_mins = particle.seq_mins
+          seq_maxs = particle.seq_maxs
+          seq_abstracts = particle.seq_abstracts
+          has_subst = particle.seq_has_subst
+          plen = seq_decls.length
           p_idx = 0
           count = 0
 
           c = elem._first_child
           while c
             nt = c._node_type
-            if nt == Nokogiri::XML::Node::ELEMENT_NODE
+            if nt == 1
+              cname = c._name
+              cns_obj = c._namespace
               matched = nil
               while p_idx < plen
-                sub = parts[p_idx]
-                max_o = sub.max_occurs
+                max_o = seq_maxs[p_idx]
                 if max_o != UNBOUNDED && count >= max_o
                   p_idx += 1
                   count = 0
                   next
                 end
 
-                matched = element_matches_decl(c, sub)
-                if matched
-                  count += 1
-                  break
-                elsif count >= sub.min_occurs
+                sname = seq_names[p_idx]
+                if cname.equal?(sname) || (cname.bytesize == sname.bytesize && (cname.empty? || cname.getbyte(0) == sname.getbyte(0)) && cname == sname)
+                  sns = seq_nss[p_idx]
+                  ns_ok = if sns.nil?
+                    cns_obj.nil? || (h = cns_obj.href).nil? || h.empty?
+                  elsif cns_obj
+                    h = cns_obj.href
+                    !h.nil? && (h.equal?(sns) || h == sns)
+                  else
+                    false
+                  end
+                  if ns_ok && !seq_abstracts[p_idx]
+                    matched = seq_decls[p_idx]
+                    count += 1
+                    break
+                  end
+                end
+
+                if has_subst
+                  eff = seq_decls[p_idx]
+                  members = eff.subst_members
+                  if members
+                    ens = cns_obj ? ((h = cns_obj.href) && !h.empty? ? h : nil) : nil
+                    mi = 0
+                    mlen = members.length
+                    while mi < mlen
+                      m = members[mi]
+                      mn = m.name
+                      if (cname.equal?(mn) || (cname.bytesize == mn.bytesize && (cname.empty? || cname.getbyte(0) == mn.getbyte(0)) && cname == mn)) &&
+                         (m.ns.nil? ? ens.nil? : (ens && (ens.equal?(m.ns) || ens == m.ns)))
+                        matched = m
+                        break
+                      end
+                      mi += 1
+                    end
+                    if matched
+                      count += 1
+                      break
+                    end
+                  end
+                end
+
+                if count >= seq_mins[p_idx]
                   p_idx += 1
                   count = 0
                 else
-                  eff = sub.resolved_ref || sub
-                  add_error("Element '#{c._name}': This element is not expected. Expected is ( #{eff.name} ).", c._line, 1871, c)
+                  add_error("Element '#{cname}': This element is not expected. Expected is ( #{sname} ).", c._line, 1871, c)
                   return
                 end
               end
 
               if matched.nil?
-                add_error("Element '#{c._name}': This element is not expected.", c._line, 1871, c)
+                add_error("Element '#{cname}': This element is not expected.", c._line, 1871, c)
                 return
               end
 
-              validate_element(c, matched)
-            elsif !mixed && (nt == Nokogiri::XML::Node::TEXT_NODE || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE)
+              validate_element_eff(c, matched)
+            elsif !mixed && (nt == 3 || nt == 4)
               txt = c._content
-              if txt && !blank_xml_ws?(txt)
-                add_error("Element '#{elem._name}': Character content other than whitespace is not allowed because the content type is 'element-only'.", elem._line, 1872, elem)
+              if txt
+                ti = 0
+                tlen = txt.bytesize
+                while ti < tlen
+                  tb = txt.getbyte(ti)
+                  unless tb == 32 || tb == 10 || tb == 9 || tb == 13
+                    add_error("Element '#{elem._name}': Character content other than whitespace is not allowed because the content type is 'element-only'.", elem._line, 1872, elem)
+                    break
+                  end
+                  ti += 1
+                end
               end
             end
             c = c._next_sibling
@@ -2285,10 +2869,8 @@ module Nokogiri
 
           # Verify remaining sequence elements are optional
           while p_idx < plen
-            sub = parts[p_idx]
-            if count < sub.min_occurs
-              eff = sub.resolved_ref || sub
-              add_error("Element '#{elem._name}': Missing child element(s). Expected is ( #{eff.name} ).", elem._line, 1871, elem)
+            if count < seq_mins[p_idx]
+              add_error("Element '#{elem._name}': Missing child element(s). Expected is ( #{seq_names[p_idx]} ).", elem._line, 1871, elem)
               return
             end
             p_idx += 1
@@ -2489,23 +3071,20 @@ module Nokogiri
         def element_matches_decl(elem, decl)
           eff = decl.resolved_ref || decl
           ens = elem_ns(elem)
-          if elem._name == eff.name && ens == eff.ns
+          if same_string?(elem._name, eff.name) && same_string?(ens, eff.ns)
             return eff.abstract ? nil : eff
           end
 
-          # Check substitution group (only applies when decl references a global element)
-          if eff.is_global && eff.key
-            members = @schema.subst_groups[eff.key]
-            if members && !(eff.block && (eff.block.include?("substitution") || eff.block.include?("#all")))
-              i = 0
-              len = members.length
-              while i < len
-                m = members[i]
-                if !m.abstract && elem._name == m.name && ens == m.ns
-                  return m
-                end
-                i += 1
+          # Check substitution group (pre-resolved non-abstract members on head ElementDecl)
+          if (members = eff.subst_members)
+            i = 0
+            len = members.length
+            while i < len
+              m = members[i]
+              if same_string?(elem._name, m.name) && same_string?(ens, m.ns)
+                return m
               end
+              i += 1
             end
           end
 

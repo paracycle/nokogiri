@@ -27,7 +27,7 @@ module Nokogiri
 
       def _init_entity_decl(doc, name, entity_type, external_id, system_id, content)
         _init_node(doc, ENTITY_DECL, name, content, 0)
-        @original_content = content
+        @original_content = (entity_type == EXTERNAL_GENERAL_UNPARSED) ? nil : content
         @entity_type      = entity_type
         @external_id      = external_id
         @system_id        = system_id
@@ -39,14 +39,25 @@ module Nokogiri
       end
 
       def to_s
+        is_param = (@entity_type == INTERNAL_PARAMETER || @entity_type == EXTERNAL_PARAMETER)
+        head = is_param ? "<!ENTITY % #{@name}" : "<!ENTITY #{@name}"
         if @external_id && @system_id
-          "<!ENTITY #{@name} PUBLIC \"#{@external_id}\" \"#{@system_id}\">"
+          if @entity_type == EXTERNAL_GENERAL_UNPARSED && @content
+            "#{head} PUBLIC \"#{@external_id}\" \"#{@system_id}\" NDATA #{@content}>"
+          else
+            "#{head} PUBLIC \"#{@external_id}\" \"#{@system_id}\">"
+          end
         elsif @system_id
-          "<!ENTITY #{@name} SYSTEM \"#{@system_id}\">"
+          if @entity_type == EXTERNAL_GENERAL_UNPARSED && @content
+            "#{head} SYSTEM \"#{@system_id}\" NDATA #{@content}>"
+          else
+            "#{head} SYSTEM \"#{@system_id}\">"
+          end
         elsif @original_content
-          "<!ENTITY #{@name} \"#{@original_content}\">"
+          q = @original_content.include?('"') ? "'" : '"'
+          "#{head} #{q}#{@original_content}#{q}>"
         else
-          "<!ENTITY #{@name}>"
+          "#{head}>"
         end
       end
 

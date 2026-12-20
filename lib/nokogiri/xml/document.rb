@@ -128,6 +128,7 @@ module Nokogiri
         @entities              = nil
         @node_cache            = []
         @attr_raw_values       = nil
+        @source_bytesize       = 0
         self
       end
 
@@ -141,7 +142,10 @@ module Nokogiri
       def _encoding=(v); @encoding = v; end
       def _internal_subset=(v); @internal_subset = v; end
       def _external_subset=(v); @external_subset = v; end
+      def _source_bytesize; @source_bytesize; end
+      def _source_bytesize=(v); @source_bytesize = v; end
       def _has_decorators?; !@decorators.nil?; end
+      def _has_attr_raw_values?; !@attr_raw_values.nil? && !@attr_raw_values.empty?; end
 
       def _pin_node_in_cache(node)
         cache = @node_cache

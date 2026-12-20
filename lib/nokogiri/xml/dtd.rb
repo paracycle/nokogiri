@@ -37,6 +37,14 @@ module Nokogiri
         @entities[decl.name] = decl
       end
 
+      def _has_entity?(name)
+        @entities.key?(name)
+      end
+
+      def _notations_hash
+        @notations
+      end
+
       def _register_attribute(decl)
         @dtd_attrs[decl.name] = decl
       end
@@ -96,6 +104,11 @@ module Nokogiri
           @elements.each_value { |e| copy._register_element(e.dup(level, target_doc)) }
           @entities.each_value { |e| copy._register_entity(e.dup(level, target_doc)) }
           @dtd_attrs.each_value { |a| copy._register_attribute(a.dup(level, target_doc)) }
+          c = @first_child
+          while c
+            copy._append_child_fast(c.dup(level, target_doc))
+            c = c._next_sibling
+          end
         end
         copy
       end

@@ -1687,7 +1687,11 @@ module Nokogiri
           else
             str.byteslice(content_start, content_end - content_start)
           end
-          elem._link_text_child(@doc, raw, start_line)
+          if !decode_entities && !@nocdata
+            elem._append_child_fast(XML::CDATA._fast_new(@doc, raw, start_line))
+          else
+            elem._link_text_child(@doc, raw, start_line)
+          end
         end
 
         @pos = close_pos ? after_end : len
@@ -1780,8 +1784,10 @@ module Nokogiri
           idx -= 1
         end
 
-        # No matching open element found: record error and keep stack intact
+        # No matching open element found: record error and keep stack intact.
+        # Since parent did not change, allow adjacent text across the ignored end tag to merge.
         record_error("Unexpected end tag : #{closing_name}")
+        @can_merge_text = 1
         parent
       end
 

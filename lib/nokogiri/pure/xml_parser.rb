@@ -44,9 +44,11 @@ module Nokogiri
         "apos" => "'",
       }.freeze
 
-      # Frozen pre-interned indentation strings ("\n", "\n ", "\n  ", ..., "\n" + " " * 16)
-      # Eliminates thousands of String allocations on formatted XML documents!
-      INDENT_STRINGS = Array.new(17) { |n| -("\n" + " " * n) }.freeze
+      # Frozen pre-interned indentation strings ("\n", "\n ", "\n  ", ..., "\n" + " " * 32)
+      # and tab indentations ("\n\t", ..., "\n" + "\t" * 16).
+      # Eliminates tens of thousands of String allocations on deeply formatted XML documents!
+      INDENT_STRINGS = Array.new(33) { |n| -("\n" + " " * n) }.freeze
+      TAB_INDENT_STRINGS = Array.new(17) { |n| -("\n" + "\t" * n) }.freeze
 
       # Frozen ASCII single-character strings for zero-alloc 1-byte text/attr values ("1".."5", etc.)
       ASCII_CHARS = Array.new(128) { |i| -i.chr(Encoding::UTF_8) }.freeze
@@ -57,8 +59,7 @@ module Nokogiri
         attr_reader :name1_k, :name1_v, :name1_hash,
                     :name2_k1, :name2_k2, :name2_v, :name2_hash,
                     :qname_keys, :qname_prefs, :qname_locals, :qname_hash,
-                    :val7_k, :val7_s,
-                    :val12_k1, :val12_k2, :val12_s
+                    :val7_k, :val7_s
 
         def initialize
           @name1_k      = Array.new(1024, 0)
@@ -77,10 +78,6 @@ module Nokogiri
 
           @val7_k       = Array.new(1024, 0)
           @val7_s       = Array.new(1024)
-
-          @val12_k1     = Array.new(512, 0)
-          @val12_k2     = Array.new(512, 0)
-          @val12_s      = Array.new(512)
         end
       end
 
@@ -337,9 +334,6 @@ module Nokogiri
         @qname_locals      = cache.qname_locals
         @val7_k            = cache.val7_k
         @val7_s            = cache.val7_s
-        @val12_k1          = cache.val12_k1
-        @val12_k2          = cache.val12_k2
-        @val12_s           = cache.val12_s
         @dtd_base_dir      = nil
       end
 
@@ -347,6 +341,7 @@ module Nokogiri
         prepare_input(@raw_input, @explicit_encoding)
         return @doc if @len == 0
 
+        @doc._source_bytesize = @len
         parse_loop(@doc, false)
 
         # Check for unclosed elements at EOF
@@ -605,11 +600,12 @@ module Nokogiri
       end
 
       # Main ZJIT-optimized scanning loop with SIMD @next_nl / @next_amp / @next_cr / @next_tab watermarks.
+      # Chunked into bounded parse_chunk calls so ZJIT compiles the hot loop even on the very first
+      # multi-MB document without waiting for 30 separate Nokogiri::XML() calls (ZJIT has no OSR).
       def parse_loop(root_parent, is_fragment)
-        str     = @str
-        len     = str.bytesize
-        parent  = root_parent
-        indents = INDENT_STRINGS
+        str    = @str
+        len    = str.bytesize
+        parent = root_parent
 
         @next_nl  = str.byteindex("\n") || len
         @next_amp = str.byteindex("&")  || len
@@ -617,6 +613,16 @@ module Nokogiri
         @next_tab = str.byteindex("\t") || len
 
         while @pos < len
+          parent = parse_chunk(parent, is_fragment, str, len)
+        end
+      end
+
+      def parse_chunk(parent, is_fragment, str, len)
+        indents = INDENT_STRINGS
+        budget = 256
+
+        while @pos < len && budget > 0
+          budget -= 1
           pos = @pos
           b = str.getbyte(pos)
 
@@ -647,26 +653,58 @@ module Nokogiri
               @pos = pos + 1
             end
           else
-            # Ultra-fast single-pass indentation path (`\n` + 0..16 spaces + `<`):
-            # Eliminates 2,120+ str.byteindex("<") C calls AND double-scanning of indentation spaces!
+            # Ultra-fast single-pass indentation path (`\n` + 0..32 spaces or 1..16 tabs + `<`):
+            # Eliminates str.byteindex("<") C calls, double-scanning, AND advance_line_to calls on the next tag!
             if b == 10 && @depth > 0
               j = pos + 1
-              lim = pos + 17
-              lim = len if lim > len
-              while j < lim && str.getbyte(j) == 32 # ' '
-                j += 1
-              end
-              if j < len && str.getbyte(j) == 60 # '<'
-                @pos = j
-                unless @noblanks
-                  advance_line_to(pos) if @next_nl < pos
-                  if @can_merge_text != 0
-                    append_text_node(parent, indents[j - pos - 1], @line)
-                  else
-                    parent._link_xml_text_child(@doc, indents[j - pos - 1], @line)
-                  end
+              if j < len && str.getbyte(j) == 9 # '\t'
+                lim = pos + 17
+                lim = len if lim > len
+                while j < lim && str.getbyte(j) == 9
+                  j += 1
                 end
-                next
+                if j < len && str.getbyte(j) == 60 # '<'
+                  @pos = j
+                  advance_line_to(pos) if @next_nl < pos
+                  start_line = @line
+                  if @next_nl == pos
+                    @line += 1
+                    @line_start = pos + 1
+                    @next_nl = str.byteindex("\n", pos + 1) || len
+                  end
+                  unless @noblanks
+                    if @can_merge_text != 0
+                      append_text_node(parent, TAB_INDENT_STRINGS[j - pos - 1], start_line)
+                    else
+                      parent._link_xml_text_child(@doc, TAB_INDENT_STRINGS[j - pos - 1], start_line)
+                    end
+                  end
+                  next
+                end
+              else
+                lim = pos + 33
+                lim = len if lim > len
+                while j < lim && str.getbyte(j) == 32 # ' '
+                  j += 1
+                end
+                if j < len && str.getbyte(j) == 60 # '<'
+                  @pos = j
+                  advance_line_to(pos) if @next_nl < pos
+                  start_line = @line
+                  if @next_nl == pos
+                    @line += 1
+                    @line_start = pos + 1
+                    @next_nl = str.byteindex("\n", pos + 1) || len
+                  end
+                  unless @noblanks
+                    if @can_merge_text != 0
+                      append_text_node(parent, indents[j - pos - 1], start_line)
+                    else
+                      parent._link_xml_text_child(@doc, indents[j - pos - 1], start_line)
+                    end
+                  end
+                  next
+                end
               end
             elsif pos + 1 < len && str.getbyte(pos + 1) == 60 && @depth > 0 && b < 128 && b != 38 && b != 13 # 1-byte ASCII text before '<' (e.g. <quantity>2</quantity>)
               @pos = pos + 1
@@ -695,6 +733,7 @@ module Nokogiri
             end
           end
         end
+        parent
       end
 
       def parse_bang(parent, pos)
@@ -821,6 +860,7 @@ module Nokogiri
         end
 
         out = str.byteslice(start_pos, span_len)
+        out.force_encoding(Encoding::ASCII_8BIT)
         shrink = 0
         amp = first_amp
         pos = start_pos
@@ -871,11 +911,13 @@ module Nokogiri
           end
 
           # Cold path: numeric char refs, custom/external entities, or malformed '&'
+          out.force_encoding(Encoding::UTF_8)
           prefix = out.byteslice(0, amp - start_pos - shrink)
           emit_text_with_entities_slice_slow(parent, prefix, amp, amp, text_end, line)
           return
         end
 
+        out.force_encoding(Encoding::UTF_8)
         @next_amp = amp || (pos < text_end ? len : (@next_amp < text_end ? (str.byteindex("&", text_end) || len) : @next_amp))
         unless out.empty?
           if @can_merge_text != 0
@@ -1381,6 +1423,9 @@ module Nokogiri
                 found_q = -2
                 break
               end
+              # Stop before any non-ASCII UTF-8 lead byte so `vj` ALWAYS lands on an
+              # exact UTF-8 character boundary when passed to `String#byteindex`.
+              break if vb >= 128
               pk1 = (pk1 << 8) | vb
               vj += 1
             end
@@ -1391,8 +1436,7 @@ module Nokogiri
               if vlen == 0
                 val = ""
               elsif vlen == 1
-                vb0 = pk1 & 255
-                val = vb0 < 128 ? ASCII_CHARS[vb0] : str.byteslice(vstart, 1)
+                val = ASCII_CHARS[pk1 & 255]
               else
                 vslot = (pk1 ^ (pk1 >> 10) ^ (pk1 >> 20) ^ (pk1 >> 30)) & 1023
                 if @val7_k[vslot] == pk1
@@ -1420,9 +1464,13 @@ module Nokogiri
                 @next_tab = str.byteindex("\t", vj) || len if @next_tab < vj
                 advance_line_to(vj) if @next_nl < vj
                 if @next_amp < qend || @next_nl < qend || @next_cr < qend || @next_tab < qend
-                  val = normalize_attr_value(str.byteslice(vstart, qend - vstart))
+                  if @next_amp < qend && @next_nl >= qend && @next_cr >= qend && @next_tab >= qend
+                    val = decode_attr_entities_inplace(str, vstart, qend, @next_amp)
+                  else
+                    val = normalize_attr_value(str.byteslice(vstart, qend - vstart))
+                  end
                 else
-                  val = extract_long_attr_val(str, vstart, qend, pk1)
+                  val = str.byteslice(vstart, qend - vstart)
                 end
               end
             end
@@ -1531,32 +1579,6 @@ module Nokogiri
         end
       end
 
-      # Extracts clean attr values > 7 bytes (reusing already-packed pk1 for bytes 0..6 on 8..12B lowercase slugs!)
-      def extract_long_attr_val(str, vstart, qend, pk1)
-        vlen = qend - vstart
-        if vlen <= 12
-          vb0 = str.getbyte(vstart)
-          vblast = str.getbyte(qend - 1)
-          if vb0 >= 97 && vb0 <= 122 && vblast >= 97 && vblast <= 122
-            pk2 = 1
-            vj = vstart + 7
-            while vj < qend
-              pk2 = (pk2 << 8) | str.getbyte(vj)
-              vj += 1
-            end
-            h = pk1 ^ (pk2 << 5) ^ (pk2 >> 3)
-            vslot = (h ^ (h >> 9) ^ (h >> 18)) & 511
-            return @val12_s[vslot] if @val12_k1[vslot] == pk1 && @val12_k2[vslot] == pk2
-            vs = str.byteslice(vstart, vlen).freeze
-            @val12_k1[vslot] = pk1
-            @val12_k2[vslot] = pk2
-            @val12_s[vslot]  = vs
-            return vs
-          end
-        end
-        str.byteslice(vstart, vlen)
-      end
-
       def push_xmlns_decl(attr_qname, val, new_depth)
         ns_prefix = attr_qname.bytesize == 5 ? nil : -attr_qname.byteslice(6, attr_qname.bytesize - 6)
         if @nsclean
@@ -1639,6 +1661,74 @@ module Nokogiri
           end
           i += 4
         end
+      end
+
+      # Fast single-allocation in-place predefined-entity decoder for attributes without whitespace normalization.
+      # Uses ASCII-8BIT bytesplice (O(1) memmove, 0 UTF-8 boundary scans, 0 Method/slice allocations).
+      def decode_attr_entities_inplace(str, vstart, qend, first_amp)
+        span_len = qend - vstart
+        if span_len > 2048
+          return normalize_attr_value(str.byteslice(vstart, span_len))
+        end
+
+        out = str.byteslice(vstart, span_len)
+        out.force_encoding(Encoding::ASCII_8BIT)
+        shrink = 0
+        amp = first_amp
+        pos = vstart
+
+        while amp && amp < qend
+          ref_start = amp + 1
+          if ref_start + 2 < qend
+            b0 = str.getbyte(ref_start)
+            if b0 == 97 # 'a': &amp; or &apos;
+              if ref_start + 3 < qend && str.getbyte(ref_start + 1) == 109 && str.getbyte(ref_start + 2) == 112 && str.getbyte(ref_start + 3) == 59
+                out.bytesplice(amp - vstart - shrink, 5, "&")
+                shrink += 4
+                pos = ref_start + 4
+                amp = pos < qend ? str.byteindex("&", pos) : nil
+                next
+              elsif ref_start + 4 < qend && str.getbyte(ref_start + 1) == 112 && str.getbyte(ref_start + 2) == 111 && str.getbyte(ref_start + 3) == 115 && str.getbyte(ref_start + 4) == 59
+                out.bytesplice(amp - vstart - shrink, 6, "'")
+                shrink += 5
+                pos = ref_start + 5
+                amp = pos < qend ? str.byteindex("&", pos) : nil
+                next
+              end
+            elsif b0 == 108 # 'l': &lt;
+              if str.getbyte(ref_start + 1) == 116 && str.getbyte(ref_start + 2) == 59
+                out.bytesplice(amp - vstart - shrink, 4, "<")
+                shrink += 3
+                pos = ref_start + 3
+                amp = pos < qend ? str.byteindex("&", pos) : nil
+                next
+              end
+            elsif b0 == 103 # 'g': &gt;
+              if str.getbyte(ref_start + 1) == 116 && str.getbyte(ref_start + 2) == 59
+                out.bytesplice(amp - vstart - shrink, 4, ">")
+                shrink += 3
+                pos = ref_start + 3
+                amp = pos < qend ? str.byteindex("&", pos) : nil
+                next
+              end
+            elsif b0 == 113 # 'q': &quot;
+              if ref_start + 4 < qend && str.getbyte(ref_start + 1) == 117 && str.getbyte(ref_start + 2) == 111 && str.getbyte(ref_start + 3) == 116 && str.getbyte(ref_start + 4) == 59
+                out.bytesplice(amp - vstart - shrink, 6, '"')
+                shrink += 5
+                pos = ref_start + 5
+                amp = pos < qend ? str.byteindex("&", pos) : nil
+                next
+              end
+            end
+          end
+
+          # Cold path: numeric char refs, custom entities, or malformed '&'
+          return normalize_attr_value(str.byteslice(vstart, span_len))
+        end
+
+        out.force_encoding(Encoding::UTF_8)
+        @next_amp = amp || (pos < qend ? @len : (@next_amp < qend ? (str.byteindex("&", qend) || @len) : @next_amp))
+        out
       end
 
       def normalize_attr_value(val)
@@ -2210,13 +2300,17 @@ module Nokogiri
         if @pos + 5 <= @len && @str.byteslice(@pos, 5) == "NDATA"
           @pos += 5
           skip_ws
-          scan_name
+          ndata_name = scan_name
+          content = ndata_name
           etype = XML::EntityDecl::EXTERNAL_GENERAL_UNPARSED
           skip_ws
         end
 
         gt = @str.byteindex(">", @pos)
         @pos = gt ? gt + 1 : @len
+
+        # XML 1.0 §4.2 / libxml2: first declaration of an entity wins; duplicates are ignored.
+        return if !is_param && dtd._has_entity?(name)
 
         decl = XML::EntityDecl._fast_new(@doc, name, etype, ext_id, sys_id, content)
         @doc._set_entity(name, decl) unless is_param

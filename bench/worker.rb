@@ -87,15 +87,22 @@ begin
       exit 0
     end
 
-    # Warm up ZJIT past DEFAULT_CALL_THRESHOLD=30 on normal workloads so we
-    # measure true steady-state side exits (not mid-probe compilation). Under
-    # --zjit-stats-quiet, multi-MB workloads (>0.4s/call) are capped at 3 calls
-    # (their inner per-element loops still compile tens of thousands of times).
+    # Warm up ZJIT past DEFAULT_CALL_THRESHOLD=30 AND the v1->v2 recompile window
+    # (~60 calls, since num_exits_until_invalidate = max(5, call_threshold) = 30)
+    # so we measure true steady-state side exits rather than cold warmup exits.
+    # Under --zjit-stats-quiet, multi-MB workloads (>0.4s/call) are bounded by
+    # a 12s wall-time budget.
     t_first = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     runner.call(ctx)
     single_call_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_first
 
-    warmup_target = single_call_s < 0.4 ? 40 : 3
+    warmup_target = if single_call_s < 0.15
+      80
+    elsif single_call_s < 0.4
+      50
+    else
+      6
+    end
     warmup_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     w = 2
     while w < warmup_target

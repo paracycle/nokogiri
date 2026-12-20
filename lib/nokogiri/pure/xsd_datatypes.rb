@@ -52,6 +52,107 @@ module Nokogiri
 
       DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].freeze
 
+      # Integer whitespace mode codes for zero-String-compare ZJIT dispatch
+      WS_PRESERVE = 0
+      WS_REPLACE  = 1
+      WS_COLLAPSE = 2
+
+      # Integer built-in datatype IDs for zero-String-compare ZJIT dispatch
+      DT_UNKNOWN           = 0
+      DT_ANY_SIMPLE        = 1
+      DT_STRING            = 2
+      DT_NORMALIZED_STRING = 3
+      DT_TOKEN             = 4
+      DT_LANGUAGE          = 5
+      DT_NMTOKEN           = 6
+      DT_NMTOKENS          = 7
+      DT_NAME              = 8
+      DT_NCNAME            = 9
+      DT_ID                = 10
+      DT_IDREF             = 11
+      DT_IDREFS            = 12
+      DT_ENTITY            = 13
+      DT_ENTITIES          = 14
+      DT_QNAME             = 15
+      DT_NOTATION          = 16
+      DT_ANY_URI           = 17
+      DT_BOOLEAN           = 18
+      DT_DECIMAL           = 19
+      DT_INTEGER           = 20
+      DT_NON_POSITIVE_INT  = 21
+      DT_NEGATIVE_INT      = 22
+      DT_NON_NEGATIVE_INT  = 23
+      DT_POSITIVE_INT      = 24
+      DT_LONG              = 25
+      DT_INT               = 26
+      DT_SHORT             = 27
+      DT_BYTE              = 28
+      DT_UNSIGNED_LONG     = 29
+      DT_UNSIGNED_INT      = 30
+      DT_UNSIGNED_SHORT    = 31
+      DT_UNSIGNED_BYTE     = 32
+      DT_FLOAT             = 33
+      DT_DOUBLE            = 34
+      DT_DATETIME          = 35
+      DT_DATE              = 36
+      DT_TIME              = 37
+      DT_GYEAR             = 38
+      DT_GYEAR_MONTH       = 39
+      DT_GMONTH            = 40
+      DT_GMONTH_DAY        = 41
+      DT_GDAY              = 42
+      DT_DURATION          = 43
+      DT_HEX_BINARY        = 44
+      DT_BASE64_BINARY     = 45
+
+      BUILTIN_KIND_IDS = {
+        "anySimpleType"      => DT_ANY_SIMPLE,
+        "string"             => DT_STRING,
+        "normalizedString"   => DT_NORMALIZED_STRING,
+        "token"              => DT_TOKEN,
+        "language"           => DT_LANGUAGE,
+        "NMTOKEN"            => DT_NMTOKEN,
+        "NMTOKENS"           => DT_NMTOKENS,
+        "Name"               => DT_NAME,
+        "NCName"             => DT_NCNAME,
+        "ID"                 => DT_ID,
+        "IDREF"              => DT_IDREF,
+        "IDREFS"             => DT_IDREFS,
+        "ENTITY"             => DT_ENTITY,
+        "ENTITIES"           => DT_ENTITIES,
+        "QName"              => DT_QNAME,
+        "NOTATION"           => DT_NOTATION,
+        "anyURI"             => DT_ANY_URI,
+        "boolean"            => DT_BOOLEAN,
+        "decimal"            => DT_DECIMAL,
+        "integer"            => DT_INTEGER,
+        "nonPositiveInteger" => DT_NON_POSITIVE_INT,
+        "negativeInteger"    => DT_NEGATIVE_INT,
+        "nonNegativeInteger" => DT_NON_NEGATIVE_INT,
+        "positiveInteger"    => DT_POSITIVE_INT,
+        "long"               => DT_LONG,
+        "int"                => DT_INT,
+        "short"              => DT_SHORT,
+        "byte"               => DT_BYTE,
+        "unsignedLong"       => DT_UNSIGNED_LONG,
+        "unsignedInt"        => DT_UNSIGNED_INT,
+        "unsignedShort"      => DT_UNSIGNED_SHORT,
+        "unsignedByte"       => DT_UNSIGNED_BYTE,
+        "float"              => DT_FLOAT,
+        "double"             => DT_DOUBLE,
+        "dateTime"           => DT_DATETIME,
+        "date"               => DT_DATE,
+        "time"               => DT_TIME,
+        "gYear"              => DT_GYEAR,
+        "gYearMonth"         => DT_GYEAR_MONTH,
+        "gMonth"             => DT_GMONTH,
+        "gMonthDay"          => DT_GMONTH_DAY,
+        "gDay"               => DT_GDAY,
+        "duration"           => DT_DURATION,
+        "hexBinary"          => DT_HEX_BINARY,
+        "base64Binary"       => DT_BASE64_BINARY,
+      }.freeze
+
       # Integer subtype bounds: [min, max] (nil = unbounded)
       INTEGER_BOUNDS = {
         "integer"            => [nil, nil].freeze,
@@ -219,6 +320,905 @@ module Nokogiri
       class << self
         def builtin?(name)
           BUILTIN_WHITESPACE.key?(name)
+        end
+
+        def builtin_kind_id(name)
+          BUILTIN_KIND_IDS[name] || DT_UNKNOWN
+        end
+
+        def ws_mode_id(ws)
+          if ws == "preserve"
+            WS_PRESERVE
+          elsif ws == "replace"
+            WS_REPLACE
+          else
+            WS_COLLAPSE
+          end
+        end
+
+        def integer_kind?(kind_id)
+          kind_id >= DT_INTEGER && kind_id <= DT_UNSIGNED_BYTE
+        end
+
+        def string_family_kind?(kind_id)
+          kind_id >= DT_ANY_SIMPLE && kind_id <= DT_TOKEN
+        end
+
+        # Fast zero-allocation raw validators (handle leading/trailing XML whitespace
+        # via index bounds without calling normalize_whitespace or allocating Strings).
+
+        def valid_decimal_raw?(str)
+          len = str.bytesize
+          return false if len == 0
+
+          i = 0
+          e = len
+          b = str.getbyte(0)
+          if b <= 32
+            while i < e
+              b = str.getbyte(i)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              i += 1
+            end
+            return false if i == e
+          end
+          if str.getbyte(e - 1) <= 32
+            while e > i
+              b = str.getbyte(e - 1)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              e -= 1
+            end
+            return false if i == e
+          end
+
+          b = str.getbyte(i)
+          i += 1 if b == 43 || b == 45
+          return false if i == e
+
+          digits = 0
+          while i < e
+            b = str.getbyte(i)
+            if b >= 48 && b <= 57
+              digits += 1
+            elsif b == 46
+              i += 1
+              while i < e
+                b = str.getbyte(i)
+                return false unless b >= 48 && b <= 57
+
+                digits += 1
+                i += 1
+              end
+              return digits > 0
+            else
+              return false
+            end
+            i += 1
+          end
+          digits > 0
+        end
+
+        # Validate an integer string with pre-merged [min_bound, max_bound] and optional total_digits.
+        # Returns true (valid), false (invalid), or nil (needs Bignum fallback).
+        def valid_integer_raw?(str, min_bound, max_bound, total_digits)
+          len = str.bytesize
+          return false if len == 0
+
+          i = 0
+          e = len
+          b = str.getbyte(0)
+          if b <= 32
+            while i < e
+              b = str.getbyte(i)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              i += 1
+            end
+            return false if i == e
+          end
+          if str.getbyte(e - 1) <= 32
+            while e > i
+              b = str.getbyte(e - 1)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              e -= 1
+            end
+            return false if i == e
+          end
+
+          negative = false
+          b = str.getbyte(i)
+          if b == 43 || b == 45
+            negative = (b == 45)
+            i += 1
+            return false if i == e
+          end
+
+          if min_bound.nil? && max_bound.nil? && total_digits.nil?
+            while i < e
+              b = str.getbyte(i)
+              return false unless b >= 48 && b <= 57
+
+              i += 1
+            end
+            return true
+          end
+
+          # Skip leading zeros for overflow-free Fixnum parsing and exact totalDigits count
+          first_nz = i
+          while first_nz < e && str.getbyte(first_nz) == 48
+            first_nz += 1
+          end
+          if first_nz == e
+            # All digits were '0' -> value is 0, significant_digits is 1
+            return false if min_bound && 0 < min_bound
+            return false if max_bound && 0 > max_bound
+            return false if total_digits && 1 > total_digits
+
+            return true
+          end
+
+          sig_len = e - first_nz
+          return nil if sig_len > 18
+
+          magnitude = 0
+          j = first_nz
+          while j < e
+            b = str.getbyte(j)
+            return false unless b >= 48 && b <= 57
+
+            magnitude = magnitude * 10 + (b - 48)
+            j += 1
+          end
+
+          value = negative ? -magnitude : magnitude
+          return false if min_bound && value < min_bound
+          return false if max_bound && value > max_bound
+          return false if total_digits && sig_len > total_digits
+
+          true
+        end
+
+        def valid_date_raw?(str)
+          len = str.bytesize
+          return false if len < 10
+
+          s = 0
+          e = len
+          if str.getbyte(0) <= 32
+            while s < e
+              b = str.getbyte(s)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              s += 1
+            end
+          end
+          if e > s && str.getbyte(e - 1) <= 32
+            while e > s
+              b = str.getbyte(e - 1)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              e -= 1
+            end
+          end
+          slen = e - s
+          return false if slen < 10
+
+          # Fast path for standard 4-digit positive year: YYYY-MM-DD[tz]
+          if str.getbyte(s + 4) == 45 && str.getbyte(s + 7) == 45
+            y0 = str.getbyte(s) - 48
+            y1 = str.getbyte(s + 1) - 48
+            y2 = str.getbyte(s + 2) - 48
+            y3 = str.getbyte(s + 3) - 48
+            return false if y0 < 0 || y0 > 9 || y1 < 0 || y1 > 9 || y2 < 0 || y2 > 9 || y3 < 0 || y3 > 9
+
+            year = ((y0 * 10 + y1) * 10 + y2) * 10 + y3
+            return false if year == 0
+
+            m0 = str.getbyte(s + 5) - 48
+            m1 = str.getbyte(s + 6) - 48
+            return false if m0 < 0 || m0 > 9 || m1 < 0 || m1 > 9
+
+            month = m0 * 10 + m1
+            return false if month < 1 || month > 12
+
+            d0 = str.getbyte(s + 8) - 48
+            d1 = str.getbyte(s + 9) - 48
+            return false if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9
+
+            day = d0 * 10 + d1
+            return false if day < 1
+
+            max_day = DAYS_IN_MONTH[month]
+            if day > max_day
+              return false unless month == 2 && day == 29 && (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)
+            end
+
+            pos = s + 10
+            return true if pos == e
+
+            return parse_timezone_lexical(str, pos, e) == e
+          end
+
+          valid_temporal_range?(DT_DATE, str, s, e)
+        end
+
+        def valid_datetime_raw?(str)
+          len = str.bytesize
+          return false if len < 19
+
+          s = 0
+          e = len
+          if str.getbyte(0) <= 32
+            while s < e
+              b = str.getbyte(s)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              s += 1
+            end
+          end
+          if e > s && str.getbyte(e - 1) <= 32
+            while e > s
+              b = str.getbyte(e - 1)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              e -= 1
+            end
+          end
+          return false if e - s < 19
+
+          valid_temporal_range?(DT_DATETIME, str, s, e)
+        end
+
+        def valid_time_raw?(str)
+          len = str.bytesize
+          return false if len < 8
+
+          s = 0
+          e = len
+          if str.getbyte(0) <= 32
+            while s < e
+              b = str.getbyte(s)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              s += 1
+            end
+          end
+          if e > s && str.getbyte(e - 1) <= 32
+            while e > s
+              b = str.getbyte(e - 1)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              e -= 1
+            end
+          end
+          return false if e - s < 8
+
+          pos = parse_time_lexical(str, s, e)
+          return false if pos < 0
+          return true if pos == e
+
+          parse_timezone_lexical(str, pos, e) == e
+        end
+
+        def valid_temporal_range?(kind_id, str, s, e)
+          pos = s
+          pos += 1 if pos < e && str.getbyte(pos) == 45
+          year_start = pos
+          year_nonzero = false
+          while pos < e && str.getbyte(pos) != 45
+            b = str.getbyte(pos)
+            return false unless b >= 48 && b <= 57
+
+            year_nonzero = true if b != 48
+            pos += 1
+          end
+          year_len = pos - year_start
+          return false if year_len < 4 || !year_nonzero
+          return false if year_len > 4 && str.getbyte(year_start) == 48
+          return false if pos >= e || str.getbyte(pos) != 45
+
+          pos += 1
+          return false if pos + 5 > e
+
+          month = two_digits_at(str, pos)
+          return false if month < 1 || month > 12
+          return false unless str.getbyte(pos + 2) == 45
+
+          day = two_digits_at(str, pos + 3)
+          return false if day < 1
+
+          max_day = DAYS_IN_MONTH[month]
+          if day > max_day
+            return false unless month == 2 && day == 29
+
+            # Only compute year mod 400 when checking Feb 29
+            ym400 = 0
+            yi = year_start
+            yend = year_start + year_len
+            while yi < yend
+              ym400 = (ym400 * 10 + str.getbyte(yi) - 48) % 400
+              yi += 1
+            end
+            return false unless (ym400 & 3) == 0 && (ym400 % 100 != 0 || ym400 == 0)
+          end
+          pos += 5
+
+          if kind_id == DT_DATETIME
+            return false if pos >= e || str.getbyte(pos) != 84
+
+            pos += 1
+            pos = parse_time_lexical(str, pos, e)
+            return false if pos < 0
+          end
+
+          return true if pos == e
+
+          parse_timezone_lexical(str, pos, e) == e
+        end
+
+        def valid_boolean_raw?(str)
+          len = str.bytesize
+          return false if len == 0
+
+          s = 0
+          e = len
+          if str.getbyte(0) <= 32
+            while s < e
+              b = str.getbyte(s)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              s += 1
+            end
+            return false if s == e
+          end
+          if str.getbyte(e - 1) <= 32
+            while e > s
+              b = str.getbyte(e - 1)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              e -= 1
+            end
+          end
+
+          slen = e - s
+          if slen == 1
+            b0 = str.getbyte(s)
+            b0 == 48 || b0 == 49
+          elsif slen == 4
+            str.getbyte(s) == 116 && str.getbyte(s + 1) == 114 && str.getbyte(s + 2) == 117 && str.getbyte(s + 3) == 101
+          elsif slen == 5
+            str.getbyte(s) == 102 && str.getbyte(s + 1) == 97 && str.getbyte(s + 2) == 108 && str.getbyte(s + 3) == 115 && str.getbyte(s + 4) == 101
+          else
+            false
+          end
+        end
+
+        def valid_float_raw?(str)
+          len = str.bytesize
+          return false if len == 0
+
+          s = 0
+          e = len
+          if str.getbyte(0) <= 32
+            while s < e
+              b = str.getbyte(s)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              s += 1
+            end
+            return false if s == e
+          end
+          if str.getbyte(e - 1) <= 32
+            while e > s
+              b = str.getbyte(e - 1)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              e -= 1
+            end
+          end
+
+          slen = e - s
+          b0 = str.getbyte(s)
+          if b0 == 73 && slen == 3
+            return str.getbyte(s + 1) == 78 && str.getbyte(s + 2) == 70 # INF
+          elsif b0 == 45 && slen == 4 && str.getbyte(s + 1) == 73
+            return str.getbyte(s + 2) == 78 && str.getbyte(s + 3) == 70 # -INF
+          elsif b0 == 78 && slen == 3
+            return str.getbyte(s + 1) == 97 && str.getbyte(s + 2) == 78 # NaN
+          end
+
+          i = s
+          i += 1 if b0 == 43 || b0 == 45
+          digits = 0
+          while i < e
+            b = str.getbyte(i)
+            break unless b >= 48 && b <= 57
+
+            digits += 1
+            i += 1
+          end
+          if i < e && str.getbyte(i) == 46
+            i += 1
+            while i < e
+              b = str.getbyte(i)
+              break unless b >= 48 && b <= 57
+
+              digits += 1
+              i += 1
+            end
+          end
+          return false if digits == 0
+
+          if i < e && (str.getbyte(i) == 69 || str.getbyte(i) == 101)
+            i += 1
+            if i < e && (str.getbyte(i) == 43 || str.getbyte(i) == 45)
+              i += 1
+            end
+            exponent_digits = 0
+            while i < e
+              b = str.getbyte(i)
+              break unless b >= 48 && b <= 57
+
+              exponent_digits += 1
+              i += 1
+            end
+            return false if exponent_digits == 0
+          end
+          i == e
+        end
+
+        def valid_builtin_by_kind?(kind_id, raw_str, ws_mode)
+          str = normalize_whitespace_mode(raw_str, ws_mode)
+          if kind_id == DT_NMTOKEN
+            RE_NMTOKEN.match?(str)
+          elsif kind_id == DT_NCNAME || kind_id == DT_ID || kind_id == DT_IDREF || kind_id == DT_ENTITY
+            RE_NCNAME.match?(str)
+          elsif kind_id == DT_ANY_URI
+            valid_any_uri?(str)
+          elsif kind_id == DT_LANGUAGE
+            RE_LANGUAGE.match?(str)
+          elsif kind_id == DT_NAME
+            RE_NAME.match?(str)
+          elsif kind_id == DT_HEX_BINARY
+            RE_HEX.match?(str)
+          else
+            nil
+          end
+        end
+
+        def normalize_whitespace_mode(str, mode)
+          return str if mode == WS_PRESERVE
+
+          len = str.bytesize
+          return str if len == 0
+
+          if mode == WS_REPLACE
+            i = 0
+            while i < len
+              b = str.getbyte(i)
+              if b == 9 || b == 10 || b == 13
+                return str.tr("\t\n\r", "   ")
+              end
+              i += 1
+            end
+            str
+          else
+            first = str.getbyte(0)
+            last  = str.getbyte(len - 1)
+            needs_collapse = (first == 32 || first == 9 || first == 10 || first == 13 ||
+                              last == 32 || last == 9 || last == 10 || last == 13)
+            unless needs_collapse
+              prev_sp = false
+              i = 0
+              while i < len
+                b = str.getbyte(i)
+                if b == 9 || b == 10 || b == 13
+                  needs_collapse = true
+                  break
+                elsif b == 32
+                  if prev_sp
+                    needs_collapse = true
+                    break
+                  end
+                  prev_sp = true
+                else
+                  prev_sp = false
+                end
+                i += 1
+              end
+            end
+            return str unless needs_collapse
+
+            s = str.tr("\t\n\r", "   ")
+            s.strip!
+            s.gsub!(/ {2,}/, " ")
+            s
+          end
+        end
+
+        # Validate common atomic built-ins without constructing ParsedValue or MatchData.
+        # Returns nil for built-ins whose value-space needs the general parser.
+        def valid_builtin_lexical?(type_name, raw_str, ws_override = nil)
+          str = normalize_whitespace(raw_str, ws_override || BUILTIN_WHITESPACE[type_name] || "collapse")
+
+          case type_name
+          when "anySimpleType", "string", "normalizedString", "token"
+            true
+          when "language"
+            RE_LANGUAGE.match?(str)
+          when "NMTOKEN"
+            RE_NMTOKEN.match?(str)
+          when "Name"
+            RE_NAME.match?(str)
+          when "NCName", "ID", "IDREF", "ENTITY"
+            RE_NCNAME.match?(str)
+          when "anyURI"
+            valid_any_uri?(str)
+          when "boolean"
+            str == "true" || str == "false" || str == "1" || str == "0"
+          when "decimal"
+            valid_decimal_lexical?(str)
+          when "integer", "nonPositiveInteger", "negativeInteger", "nonNegativeInteger",
+               "positiveInteger", "long", "int", "short", "byte",
+               "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte"
+            valid_integer_lexical?(type_name, str)
+          when "float", "double"
+            str == "INF" || str == "-INF" || str == "NaN" || valid_float_lexical?(str)
+          when "dateTime", "date", "time"
+            valid_temporal_lexical?(type_name, str)
+          when "hexBinary"
+            RE_HEX.match?(str)
+          else
+            nil
+          end
+        end
+
+        def valid_decimal_lexical?(str)
+          len = str.bytesize
+          return false if len == 0
+
+          i = 0
+          b = str.getbyte(i)
+          i += 1 if b == 43 || b == 45
+          return false if i == len
+
+          digits = 0
+          while i < len
+            b = str.getbyte(i)
+            if b >= 48 && b <= 57
+              digits += 1
+            elsif b == 46
+              break
+            else
+              return false
+            end
+            i += 1
+          end
+
+          if i < len
+            i += 1
+            while i < len
+              b = str.getbyte(i)
+              return false unless b >= 48 && b <= 57
+
+              digits += 1
+              i += 1
+            end
+          end
+          digits > 0
+        end
+
+        def valid_integer_lexical?(type_name, str)
+          len = str.bytesize
+          return false if len == 0
+
+          i = 0
+          b = str.getbyte(0)
+          i += 1 if b == 43 || b == 45
+          return false if i == len
+
+          while i < len
+            b = str.getbyte(i)
+            return false unless b >= 48 && b <= 57
+
+            i += 1
+          end
+
+          bounds = INTEGER_BOUNDS[type_name]
+          if bounds && (bounds[0] || bounds[1])
+            value = str.to_i
+            return false if bounds[0] && value < bounds[0]
+            return false if bounds[1] && value > bounds[1]
+          end
+          true
+        end
+
+        def valid_string_facets?(type_name, raw_str, ws_override, facets)
+          unless type_name == "string" || type_name == "anySimpleType" || type_name == "normalizedString" || type_name == "token"
+            return nil
+          end
+
+          str = normalize_whitespace(raw_str, ws_override || "preserve")
+
+          if (groups = facets[:pattern_groups])
+            i = 0
+            while i < groups.length
+              group = groups[i]
+              matched = false
+              j = 0
+              while j < group.length
+                if group[j].match?(str)
+                  matched = true
+                  break
+                end
+                j += 1
+              end
+              return false unless matched
+
+              i += 1
+            end
+          end
+
+          if (patterns = facets[:patterns])
+            i = 0
+            while i < patterns.length
+              return false unless patterns[i].match?(str)
+
+              i += 1
+            end
+          end
+
+          if (enumeration = facets[:enumeration])
+            matched = false
+            i = 0
+            while i < enumeration.length
+              entry = enumeration[i]
+              if entry.is_a?(Array)
+                if str == entry[0] || str == entry[1]
+                  matched = true
+                  break
+                end
+              elsif str == entry
+                matched = true
+                break
+              end
+              i += 1
+            end
+            return false unless matched
+          end
+
+          len = str.length
+          exact = facets[:length]
+          min_len = facets[:minLength]
+          max_len = facets[:maxLength]
+          return false if exact && len != exact
+          return false if min_len && len < min_len
+          return false if max_len && len > max_len
+
+          min_inclusive = facets[:minInclusive]
+          max_inclusive = facets[:maxInclusive]
+          min_exclusive = facets[:minExclusive]
+          max_exclusive = facets[:maxExclusive]
+          return nil if (min_inclusive && !min_inclusive.is_a?(String)) ||
+                        (max_inclusive && !max_inclusive.is_a?(String)) ||
+                        (min_exclusive && !min_exclusive.is_a?(String)) ||
+                        (max_exclusive && !max_exclusive.is_a?(String))
+
+          if min_inclusive && str < min_inclusive
+            return false
+          end
+          if max_inclusive && str > max_inclusive
+            return false
+          end
+          if min_exclusive && str <= min_exclusive
+            return false
+          end
+          if max_exclusive && str >= max_exclusive
+            return false
+          end
+
+          true
+        end
+
+        def valid_integer_facets?(type_name, raw_str, ws_override, facets)
+          return nil unless facets
+          return nil if facets[:enumeration] || facets[:pattern_groups] || facets[:patterns]
+
+          min_inclusive = facets[:minInclusive]
+          max_inclusive = facets[:maxInclusive]
+          min_exclusive = facets[:minExclusive]
+          max_exclusive = facets[:maxExclusive]
+          total_digits = facets[:totalDigits]
+          fraction_digits = facets[:fractionDigits]
+          return nil unless min_inclusive || max_inclusive || min_exclusive || max_exclusive || total_digits || fraction_digits
+
+          str = normalize_whitespace(raw_str, ws_override || "collapse")
+          len = str.bytesize
+          return false if len == 0
+
+          i = 0
+          negative = false
+          b = str.getbyte(i)
+          if b == 43 || b == 45
+            negative = b == 45
+            i += 1
+          end
+          return false if i == len
+
+          magnitude = 0
+          significant_digits = 0
+          leading_zero = true
+          while i < len
+            b = str.getbyte(i)
+            return false unless b >= 48 && b <= 57
+
+            digit = b - 48
+            if digit != 0 || !leading_zero
+              leading_zero = false
+              significant_digits += 1
+            end
+            return nil if magnitude > (1_000_000_000_000_000_000 - digit) / 10
+
+            magnitude = magnitude * 10 + digit
+            i += 1
+          end
+          significant_digits = 1 if significant_digits == 0
+          value = negative ? -magnitude : magnitude
+
+          bounds = INTEGER_BOUNDS[type_name]
+          return nil unless bounds
+          return false if bounds[0] && value < bounds[0]
+          return false if bounds[1] && value > bounds[1]
+          return false if min_inclusive && (!min_inclusive.is_a?(Integer) || value < min_inclusive)
+          return false if max_inclusive && (!max_inclusive.is_a?(Integer) || value > max_inclusive)
+          return false if min_exclusive && (!min_exclusive.is_a?(Integer) || value <= min_exclusive)
+          return false if max_exclusive && (!max_exclusive.is_a?(Integer) || value >= max_exclusive)
+          return false if total_digits && significant_digits > total_digits
+          return false if fraction_digits && fraction_digits < 0
+
+          true
+        end
+
+        def valid_float_lexical?(str)
+          len = str.bytesize
+          return false if len == 0
+
+          i = 0
+          b = str.getbyte(i)
+          i += 1 if b == 43 || b == 45
+          digits = 0
+          while i < len
+            b = str.getbyte(i)
+            break unless b >= 48 && b <= 57
+
+            digits += 1
+            i += 1
+          end
+          if i < len && str.getbyte(i) == 46
+            i += 1
+            while i < len
+              b = str.getbyte(i)
+              break unless b >= 48 && b <= 57
+
+              digits += 1
+              i += 1
+            end
+          end
+          return false if digits == 0
+
+          if i < len && (str.getbyte(i) == 69 || str.getbyte(i) == 101)
+            i += 1
+            if i < len && (str.getbyte(i) == 43 || str.getbyte(i) == 45)
+              i += 1
+            end
+            exponent_digits = 0
+            while i < len
+              b = str.getbyte(i)
+              break unless b >= 48 && b <= 57
+
+              exponent_digits += 1
+              i += 1
+            end
+            return false if exponent_digits == 0
+          end
+          i == len
+        end
+
+        def valid_temporal_lexical?(type_name, str)
+          len = str.bytesize
+          return false if len < 8
+
+          if type_name == "time"
+            pos = parse_time_lexical(str, 0, len)
+            return false if pos < 0
+
+            return parse_timezone_lexical(str, pos, len) == len
+          end
+
+          pos = 0
+          pos += 1 if str.getbyte(pos) == 45
+          year_start = pos
+          year_mod_400 = 0
+          year_nonzero = false
+          while pos < len && str.getbyte(pos) != 45
+            b = str.getbyte(pos)
+            return false unless b >= 48 && b <= 57
+
+            year_nonzero = true if b != 48
+            year_mod_400 = (year_mod_400 * 10 + b - 48) % 400
+            pos += 1
+          end
+          year_len = pos - year_start
+          return false if year_len < 4 || !year_nonzero
+          return false if year_len > 4 && str.getbyte(year_start) == 48
+          return false if pos >= len || str.getbyte(pos) != 45
+
+          pos += 1
+          return false if pos + 4 >= len
+          month = two_digits_at(str, pos)
+          return false if month < 1 || month > 12
+          return false unless str.getbyte(pos + 2) == 45
+
+          day = two_digits_at(str, pos + 3)
+          return false if day < 1
+          max_day = DAYS_IN_MONTH[month]
+          if month == 2 && (year_mod_400 % 4 == 0 && (year_mod_400 % 100 != 0 || year_mod_400 == 0))
+            max_day = 29
+          end
+          return false if day > max_day
+          pos += 5
+
+          if type_name == "dateTime"
+            return false if pos >= len || str.getbyte(pos) != 84
+
+            pos += 1
+            pos = parse_time_lexical(str, pos, len)
+            return false if pos < 0
+          end
+
+          timezone_end = parse_timezone_lexical(str, pos, len)
+          timezone_end == len
+        end
+
+        def two_digits_at(str, pos)
+          a = str.getbyte(pos)
+          b = str.getbyte(pos + 1)
+          return -1 unless a >= 48 && a <= 57 && b >= 48 && b <= 57
+
+          (a - 48) * 10 + b - 48
+        end
+
+        def parse_time_lexical(str, pos, len)
+          return -1 if pos + 8 > len
+          return -1 unless str.getbyte(pos + 2) == 58 && str.getbyte(pos + 5) == 58
+
+          hour = two_digits_at(str, pos)
+          minute = two_digits_at(str, pos + 3)
+          second = two_digits_at(str, pos + 6)
+          return -1 if hour < 0 || minute < 0 || second < 0
+          return -1 if minute > 59 || second > 59
+
+          pos += 8
+          fraction_nonzero = false
+          if pos < len && str.getbyte(pos) == 46
+            pos += 1
+            fraction_start = pos
+            while pos < len
+              b = str.getbyte(pos)
+              break unless b >= 48 && b <= 57
+
+              fraction_nonzero = true if b != 48
+              pos += 1
+            end
+            return -1 if pos == fraction_start
+          end
+          return -1 if hour > 24
+          return -1 if hour == 24 && (minute != 0 || second != 0 || fraction_nonzero)
+
+          pos
+        end
+
+        def parse_timezone_lexical(str, pos, len)
+          return pos if pos == len
+          return pos + 1 if str.getbyte(pos) == 90 && pos + 1 == len
+          return -1 unless str.getbyte(pos) == 43 || str.getbyte(pos) == 45
+          return -1 unless pos + 6 == len
+          return -1 unless str.getbyte(pos + 3) == 58
+
+          hour = two_digits_at(str, pos + 1)
+          minute = two_digits_at(str, pos + 4)
+          return -1 if hour < 0 || minute < 0 || hour > 14 || minute > 59 || (hour == 14 && minute != 0)
+
+          pos + 6
         end
 
         def default_whitespace(type_name)
@@ -542,6 +1542,118 @@ module Nokogiri
           return nil if (a.is_a?(Float) && a.nan?) || (b.is_a?(Float) && b.nan?)
 
           a <=> b
+        end
+
+        # Compile a simple fixed-length ASCII byte-range XSD pattern into [lo_bytes, hi_bytes]
+        # for zero-C-call fast-path matching. Returns nil for any pattern with alternation,
+        # variable quantifiers, groups, negated classes, or non-ASCII constructs (caller falls
+        # back to the full Onigmo Regexp, and also falls back on any fast-path mismatch so
+        # Unicode \p{Nd} digits continue to match identically to W3C XSD 1.0).
+        def compile_ascii_pattern(pat)
+          return nil if pat.nil? || pat.empty? || !pat.ascii_only?
+
+          los = []
+          his = []
+          i = 0
+          len = pat.bytesize
+          while i < len
+            b = pat.getbyte(i)
+            if b == 92 # '\'
+              return nil if i + 1 >= len
+
+              nxt = pat.getbyte(i + 1)
+              if nxt == 100 # \d
+                lo = 48
+                hi = 57
+                i += 2
+              elsif nxt == 45 || nxt == 46 || nxt == 47 || nxt == 95 || nxt == 58 ||
+                    nxt == 43 || nxt == 42 || nxt == 63 || nxt == 40 || nxt == 41 ||
+                    nxt == 91 || nxt == 93 || nxt == 123 || nxt == 125 || nxt == 92 ||
+                    nxt == 94 || nxt == 36 || nxt == 124
+                lo = nxt
+                hi = nxt
+                i += 2
+              else
+                return nil
+              end
+            elsif b == 91 # '['
+              return nil if i + 2 >= len
+              return nil if pat.getbyte(i + 1) == 94 # '^' negated
+
+              close = pat.byteindex("]", i + 1)
+              return nil unless close
+
+              span = close - (i + 1)
+              if span == 1
+                c0 = pat.getbyte(i + 1)
+                return nil if c0 == 92 || c0 == 91 || c0 == 93 || c0 == 94 || c0 == 45
+
+                lo = c0
+                hi = c0
+              elsif span == 3 && pat.getbyte(i + 2) == 45
+                c0 = pat.getbyte(i + 1)
+                c2 = pat.getbyte(i + 3)
+                return nil if c0 == 92 || c0 == 91 || c0 == 93 || c0 == 94 || c0 == 45
+                return nil if c2 == 92 || c2 == 91 || c2 == 93 || c2 == 94 || c2 == 45
+                return nil if c0 > c2
+
+                lo = c0
+                hi = c2
+              else
+                return nil
+              end
+              i = close + 1
+            elsif b == 124 || b == 40 || b == 41 || b == 42 || b == 43 || b == 63 ||
+                  b == 123 || b == 125 || b == 46 || b == 94 || b == 36 || b == 93
+              return nil
+            elsif b >= 32 && b <= 126
+              lo = b
+              hi = b
+              i += 1
+            else
+              return nil
+            end
+
+            rep = 1
+            if i < len
+              qb = pat.getbyte(i)
+              if qb == 123 # '{'
+                close = pat.byteindex("}", i + 1)
+                return nil if close.nil? || close <= i + 1
+
+                val = 0
+                j = i + 1
+                while j < close
+                  db = pat.getbyte(j)
+                  return nil unless db >= 48 && db <= 57
+
+                  val = val * 10 + (db - 48)
+                  return nil if val > 64
+
+                  j += 1
+                end
+                return nil if val == 0
+
+                rep = val
+                i = close + 1
+              elsif qb == 42 || qb == 43 || qb == 63 # *, +, ?
+                return nil
+              end
+            end
+
+            return nil if los.length + rep > 64
+
+            r = 0
+            while r < rep
+              los << lo
+              his << hi
+              r += 1
+            end
+          end
+
+          return nil if los.empty?
+
+          [los.freeze, his.freeze].freeze
         end
 
         # Compile an XSD 1.0 regular expression pattern into a Ruby Regexp.

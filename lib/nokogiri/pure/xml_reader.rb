@@ -276,7 +276,7 @@ module Nokogiri
         return @attr_count_cached if @attr_count_cached >= 0
 
         parsed = ensure_attrs_parsed
-        @attr_count_cached = parsed.length / 3
+        @attr_count_cached = parsed.length / 4
       end
 
       # ZJIT hot-path lazy attribute lookup: O(1) SIMD watermark cache skips non-matching elements
@@ -295,7 +295,7 @@ module Nokogiri
           plen = parsed.length
           while i < plen
             return parsed[i + 1] if parsed[i] == target
-            i += 3
+            i += 4
           end
           return nil
         end
@@ -441,7 +441,7 @@ module Nokogiri
         return nil if idx < 0
 
         parsed = ensure_attrs_parsed
-        off = idx * 3
+        off = idx * 4
         off < parsed.length ? parsed[off + 1] : nil
       end
 
@@ -457,8 +457,8 @@ module Nokogiri
         i = 0
         plen = parsed.length
         while i < plen
-          h[parsed[i]] = parsed[i + 1] unless parsed[i + 2]
-          i += 3
+          h[parsed[i + 3]] = parsed[i + 1] unless parsed[i + 2]
+          i += 4
         end
         h
       end
@@ -476,7 +476,7 @@ module Nokogiri
         plen = parsed.length
         while i < plen
           h[parsed[i]] = parsed[i + 1] if parsed[i + 2]
-          i += 3
+          i += 4
         end
         h
       end
@@ -1963,13 +1963,16 @@ module Nokogiri
           break if pos >= aend
 
           ns = pos
+          colon = -1
           while pos < aend && (table[src.getbyte(pos)] & MASK_NAME_CHAR) != 0
+            colon = pos - ns if colon < 0 && src.getbyte(pos) == 58
             pos += 1
           end
           nl = pos - ns
           break if nl == 0
 
           key = intern_slice(src, ns, nl)
+          local_key = key
           is_ns = (key.getbyte(0) == 120 && key.bytesize >= 5 &&
             key.getbyte(1) == 109 && key.getbyte(2) == 108 &&
             key.getbyte(3) == 110 && key.getbyte(4) == 115 &&
@@ -1998,7 +2001,13 @@ module Nokogiri
             end
             break if pos >= aend
             val = has_special ? normalize_attr_span_slow(src, vs, pos) : src.byteslice(vs, pos - vs)
-            out << key << val << is_ns
+            if !is_ns && colon >= 0
+              uri = lookup_ns_uri(-src.byteslice(ns, colon))
+              if uri && !uri.empty?
+                local_key = -src.byteslice(ns + colon + 1, nl - colon - 1)
+              end
+            end
+            out << key << val << is_ns << local_key
             pos += 1
           else
             break
@@ -2006,6 +2015,86 @@ module Nokogiri
         end
 
         @attr_parsed = out
+      end
+
+      def attributes_from_source
+        h = {}
+        src = @attr_src_str
+        pos = @attr_start
+        aend = @attr_end
+
+        while pos < aend
+          while pos < aend
+            b = src.getbyte(pos)
+            break unless b == 32 || b == 9 || b == 10 || b == 13
+            pos += 1
+          end
+          break if pos >= aend
+
+          ns = pos
+          colon = -1
+          while pos < aend
+            b = src.getbyte(pos)
+            break unless b >= 128 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+              b == 95 || b == 58 || (b >= 48 && b <= 57) || b == 45 || b == 46
+            colon = pos - ns if colon < 0 && b == 58
+            pos += 1
+          end
+          nl = pos - ns
+          break if nl == 0
+
+          key = intern_slice(src, ns, nl)
+          is_ns = key.getbyte(0) == 120 && key.bytesize >= 5 &&
+            key.getbyte(1) == 109 && key.getbyte(2) == 108 &&
+            key.getbyte(3) == 110 && key.getbyte(4) == 115 &&
+            (key.bytesize == 5 || key.getbyte(5) == 58)
+
+          while pos < aend
+            b = src.getbyte(pos)
+            break unless b == 32 || b == 9 || b == 10 || b == 13
+            pos += 1
+          end
+          break unless pos < aend && src.getbyte(pos) == 61
+          pos += 1
+          while pos < aend
+            b = src.getbyte(pos)
+            break unless b == 32 || b == 9 || b == 10 || b == 13
+            pos += 1
+          end
+          break if pos >= aend
+
+          q = src.getbyte(pos)
+          if q == 34 || q == 39
+            pos += 1
+            vs = pos
+            has_special = false
+            while pos < aend
+              vb = src.getbyte(pos)
+              break if vb == q
+              has_special = true if vb == 38 || vb == 9 || vb == 10 || vb == 13
+              pos += 1
+            end
+            break if pos >= aend
+            val = has_special ? normalize_attr_span_slow(src, vs, pos) : src.byteslice(vs, pos - vs)
+            if is_ns
+              h[key] = val
+            elsif colon >= 0
+              uri = lookup_ns_uri(-src.byteslice(ns, colon))
+              if uri && !uri.empty?
+                h[-src.byteslice(ns + colon + 1, nl - colon - 1)] = val
+              else
+                h[key] = val
+              end
+            else
+              h[key] = val
+            end
+            pos += 1
+          else
+            break
+          end
+        end
+
+        h
       end
 
       def normalize_attr_span_slow(src, vs, qend)
@@ -2117,11 +2206,12 @@ module Nokogiri
       end
 
       def find_and_validate_matching_end_tag(return_inner_end: false, for_expand: false)
-        table = CHAR_CLASS
         pos = @tok_end
         depth = 1
-        stack = [name]
-        line_stack = [line_at_byte(@tok_start)]
+        # fill_io_buffer only appends, so these byte ranges stay valid throughout the scan.
+        name_starts = [@tok_start + 1]
+        name_lengths = [name.bytesize]
+        pos_stack = [@tok_start]
 
         while true
           if pos >= @len
@@ -2129,7 +2219,9 @@ module Nokogiri
               fill_io_buffer(false)
               next if pos < @len
             end
-            raise_syntax_error("Premature end of data in tag #{stack.last} line #{line_stack.last}")
+            tag = @str.byteslice(name_starts.last, name_lengths.last)
+            line = line_at_byte(pos_stack.last)
+            raise_syntax_error("Premature end of data in tag #{tag} line #{line}")
           end
 
           str = @str
@@ -2141,7 +2233,11 @@ module Nokogiri
               str = @str
               len = @len
             end
-            raise_syntax_error("Premature end of data in tag #{stack.last} line #{line_stack.last}") if pos + 1 >= len
+            if pos + 1 >= len
+              tag = @str.byteslice(name_starts.last, name_lengths.last)
+              line = line_at_byte(pos_stack.last)
+              raise_syntax_error("Premature end of data in tag #{tag} line #{line}")
+            end
 
             b1 = str.getbyte(pos + 1)
             if b1 == 47
@@ -2152,17 +2248,37 @@ module Nokogiri
                 len = @len
                 gt = str.byteindex(">", pos + 2)
               end
-              raise_syntax_error("Premature end of data in tag #{stack.last} line #{line_stack.last}") unless gt
+              unless gt
+                tag = @str.byteslice(name_starts.last, name_lengths.last)
+                line = line_at_byte(pos_stack.last)
+                raise_syntax_error("Premature end of data in tag #{tag} line #{line}")
+              end
 
               ns = pos + 2
               ne = ns
-              while ne < gt && (table[str.getbyte(ne)] & MASK_NAME_CHAR) != 0
+              while ne < gt
+                b = str.getbyte(ne)
+                break unless b >= 128 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                  b == 95 || b == 58 || (b >= 48 && b <= 57) || b == 45 || b == 46
                 ne += 1
               end
-              cname = str.byteslice(ns, ne - ns)
-              expected = stack.pop
-              line_stack.pop
-              if cname != expected
+              expected_start = name_starts.pop
+              expected_length = name_lengths.pop
+              pos_stack.pop
+              matches = ne - ns == expected_length
+              if matches
+                i = 0
+                while i < expected_length
+                  if str.getbyte(expected_start + i) != str.getbyte(ns + i)
+                    matches = false
+                    break
+                  end
+                  i += 1
+                end
+              end
+              unless matches
+                expected = str.byteslice(expected_start, expected_length)
+                cname = str.byteslice(ns, ne - ns)
                 raise_syntax_error("Opening and ending tag mismatch: #{expected} and #{cname}")
               end
               depth -= 1
@@ -2204,13 +2320,16 @@ module Nokogiri
               end
               raise_syntax_error("ParsePI: PI never end ...") unless close
               pos = close + 2
-            elsif (table[b1] & MASK_NAME_START) != 0
+            elsif b1 >= 128 || (b1 >= 65 && b1 <= 90) || (b1 >= 97 && b1 <= 122) || b1 == 95 || b1 == 58
               i = pos + 1
               ns = i
-              while i < len && (table[str.getbyte(i)] & MASK_NAME_CHAR) != 0
+              while i < len
+                b = str.getbyte(i)
+                break unless b >= 128 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                  b == 95 || b == 58 || (b >= 48 && b <= 57) || b == 45 || b == 46
                 i += 1
               end
-              tname = str.byteslice(ns, i - ns)
+              name_length = i - ns
               quote = 0
               gt = nil
               while true
@@ -2237,8 +2356,9 @@ module Nokogiri
               end
               sc = (gt > pos + 1 && str.getbyte(gt - 1) == 47)
               unless sc
-                stack.push(tname)
-                line_stack.push(line_at_byte(pos))
+                name_starts.push(ns)
+                name_lengths.push(name_length)
+                pos_stack.push(pos)
                 depth += 1
               end
               pos = gt + 1
@@ -2362,3 +2482,17 @@ module Nokogiri
 end
 
 Nokogiri::XML::Reader.include(Nokogiri::Pure::XmlReader)
+
+Nokogiri::XML::Reader.class_eval do
+  remove_method :attributes
+
+  def attributes
+    t = @node_type
+    return {} unless t == 1 || t == 15
+
+    validate_current_element_subtree if t == 1 && !@self_closing
+    return {} unless @attr_has_any
+
+    attributes_from_source
+  end
+end

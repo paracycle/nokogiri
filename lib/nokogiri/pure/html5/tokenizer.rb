@@ -156,6 +156,20 @@ module Nokogiri
 
         def run
           while @pos < @len && !@tok_done
+            run_chunk
+          end
+
+          return self if @tree_builder.stopped?
+          return self if @tok_done
+
+          finish_at_eof
+          self
+        end
+
+        def run_chunk
+          budget = 256
+          while @pos < @len && !@tok_done && budget > 0
+            budget -= 1
             case @state
             when STATE_DATA
               scan_data
@@ -224,12 +238,6 @@ module Nokogiri
               @state = STATE_DATA
             end
           end
-
-          return self if @tree_builder.stopped?
-          return self if @tok_done
-
-          finish_at_eof
-          self
         end
 
         private
