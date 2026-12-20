@@ -1,33 +1,20 @@
 # frozen_string_literal: true
 
-# Clean isolated subprocess worker for a single benchmark workload & mode.
+# Clean isolated subprocess worker for a single benchmark workload & mode,
+# backed by off-the-shelf `benchmark-ips` (Benchmark.ips).
+#
 # Usage:
-#   ruby [jit flags] [-Ilib] bench/worker.rb <mode:native|pure> <phase:bench|zjit_stats> <workload_id> <warmup_iters> <measure_seconds>
+#   ruby [jit flags] [-Ilib] bench/worker.rb <mode:native|pure> <phase:bench|zjit_stats> <workload_id> <warmup_seconds> <time_seconds>
 
 require "json"
 
 mode = ARGV.fetch(0)
 phase = ARGV.fetch(1)
 workload_id = ARGV.fetch(2)
-warmup_iters = Integer(ARGV.fetch(3))
-measure_seconds = Float(ARGV.fetch(4))
+warmup_s = Float(ARGV.fetch(3))
+time_s = Float(ARGV.fetch(4))
 
 ROOT = File.expand_path("..", __dir__)
-
-if mode == "pure" && defined?(Gem)
-  version_file = File.join(ROOT, "lib", "nokogiri", "version.rb")
-  pure_version = File.exist?(version_file) ? (File.read(version_file)[/VERSION\s*=\s*"([^"]+)"/, 1] || "1.20.0.dev") : "1.20.0.dev"
-  spec = Gem::Specification.new do |s|
-    s.name = "nokogiri"
-    s.version = pure_version
-    s.summary = "nokogiri-pure"
-    s.authors = ["nokogiri-pure"]
-    s.require_paths = ["lib"]
-  end
-  spec.loaded_from = File.join(ROOT, "nokogiri-pure.gemspec")
-  spec.instance_variable_set(:@full_gem_path, ROOT)
-  Gem.loaded_specs["nokogiri"] = spec
-end
 
 def emit(payload)
   $stdout.puts("__BENCH_JSON__#{JSON.generate(payload)}")
@@ -35,11 +22,46 @@ def emit(payload)
 end
 
 begin
+  require "benchmark/ips"
+rescue LoadError => e
+  emit("status" => "error", "error" => "Missing benchmark-ips gem: #{e.message}")
+  exit 0
+end
+
+if mode == "pure" && defined?(Gem)
+  version_file = File.join(ROOT, "lib", "nokogiri", "version.rb")
+  version_file = File.join(ROOT, "lib", "nokogiri", "version", "constant.rb") unless File.exist?(version_file)
+  pure_version = if File.exist?(version_file)
+    File.read(version_file)[/VERSION\s*=\s*"([^"]+)"/, 1] || "1.20.0.dev"
+  else
+    "1.20.0.dev"
+  end
+
+  gemspec_path = File.join(ROOT, "nokogiri.gemspec")
+  gemspec_path = File.join(ROOT, "nokogiri-pure.gemspec") unless File.exist?(gemspec_path)
+
+  spec = Gem::Specification.new do |s|
+    s.name = "nokogiri"
+    s.version = pure_version
+    s.summary = "nokogiri-pure"
+    s.authors = ["nokogiri-pure"]
+    s.require_paths = ["lib"]
+  end
+  spec.loaded_from = gemspec_path
+  spec.instance_variable_set(:@full_gem_path, ROOT)
+  Gem.loaded_specs["nokogiri"] = spec
+end
+
+begin
   require "nokogiri"
   require_relative "workloads"
 
-  if mode == "pure" && (!Nokogiri.respond_to?(:pure_ruby?) || !Nokogiri.pure_ruby?)
+  is_pure = Nokogiri.respond_to?(:pure_ruby?) && Nokogiri.pure_ruby?
+  if mode == "pure" && !is_pure
     emit("status" => "error", "error" => "Expected pure-Ruby Nokogiri, loaded native gem instead")
+    exit 0
+  elsif mode == "native" && is_pure
+    emit("status" => "error", "error" => "Expected native Nokogiri, loaded pure-Ruby lib instead")
     exit 0
   end
 
@@ -52,70 +74,84 @@ begin
   ctx = workload.setup.call
   runner = workload.run
 
-  # Smoke check first call (triggers pending errors immediately if unimplemented)
+  # Smoke check first call (surfaces unimplemented APIs or runtime crashes immediately)
   first_result = runner.call(ctx)
   if first_result.nil?
     emit("status" => "error", "error" => "Workload returned nil")
     exit 0
   end
 
-  # Warmup loop: ensure >= warmup_iters calls (past ZJIT DEFAULT_CALL_THRESHOLD=30)
-  # and >= 0.15s for fast ops so JIT compilation & CPU frequency stabilize before timing.
-  warmup_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  warmup_min_time = (warmup_iters >= 30) ? 0.15 : 0.05
-  warmup_max_deadline = warmup_start + 3.0
-  w = 1
-  loop do
-    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    break if w >= warmup_iters && ((now - warmup_start) >= warmup_min_time || w >= 500)
-    break if w >= 50 && now >= warmup_max_deadline
-
-    runner.call(ctx)
-    w += 1
-  end
-
   if phase == "zjit_stats"
     unless defined?(RubyVM::ZJIT) && RubyVM::ZJIT.respond_to?(:stats_enabled?) && RubyVM::ZJIT.stats_enabled?
-      emit("status" => "ok", "zjit_side_exits" => nil)
+      emit("status" => "ok", "zjit_side_exits" => nil, "stats_iters" => 0)
       exit 0
     end
 
+    # Warm up ZJIT past DEFAULT_CALL_THRESHOLD=30 on normal workloads so we
+    # measure true steady-state side exits (not mid-probe compilation). Under
+    # --zjit-stats-quiet, multi-MB workloads (>0.4s/call) are capped at 3 calls
+    # (their inner per-element loops still compile tens of thousands of times).
+    t_first = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    runner.call(ctx)
+    single_call_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_first
+
+    warmup_target = single_call_s < 0.4 ? 40 : 3
+    warmup_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    w = 2
+    while w < warmup_target
+      break if w >= 3 && (Process.clock_gettime(Process::CLOCK_MONOTONIC) - warmup_start) >= 12.0
+
+      runner.call(ctx)
+      w += 1
+    end
+
+    # Separate post-warmup steady-state side-exit probe (5-20 iters, bounded on slow ops).
     RubyVM::ZJIT.reset_stats!
-    stats_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    stats_deadline = stats_start + [measure_seconds, 0.25].min
-    iters = 0
+    probe_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    probe_iters = 0
     loop do
       runner.call(ctx)
-      iters += 1
-      break if iters >= 5 && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= stats_deadline
+      probe_iters += 1
+      elapsed_p = Process.clock_gettime(Process::CLOCK_MONOTONIC) - probe_start
+      break if probe_iters >= 20
+      break if probe_iters >= 5 && elapsed_p >= 0.2
+      break if probe_iters >= 2 && elapsed_p >= 0.5
+      break if probe_iters >= 1 && elapsed_p >= 1.0
     end
 
     stats = RubyVM::ZJIT.stats
     emit(
       "status" => "ok",
       "zjit_side_exits" => stats[:side_exit_count].to_i,
-      "stats_iters" => iters,
+      "stats_iters" => probe_iters,
     )
     exit 0
   end
 
-  # Clean heap before timed window to minimize warmup garbage noise
+  # Clean heap prior to un-instrumented Benchmark.ips measurement
   GC.start
 
-  # Timed throughput loop (>= measure_seconds and >= 5 iterations)
-  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  deadline = t0 + measure_seconds
-  iters = 0
-  loop do
-    runner.call(ctx)
-    iters += 1
-    break if iters >= 5 && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+  report = Benchmark.ips(quiet: true) do |x|
+    x.config(warmup: warmup_s, time: time_s)
+    x.report(workload.id) { runner.call(ctx) }
   end
-  elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
-  ips = iters.to_f / elapsed
 
-  # Steady-state allocation measurement (post-timing so GC.start does not perturb IPS)
-  alloc_iters = [[(ips * 0.05).round, 5].max, 50].min
+  entry = report.entries.first
+  ips = entry.ips.to_f
+  ips_sd = entry.ips_sd.to_f
+  stddev_pct = entry.error_percentage.to_f
+  us_per_op = ips > 0.0 ? (1_000_000.0 / ips) : nil
+  iterations = entry.iterations
+
+  # Separate post-Benchmark.ips steady-state allocation probe while JIT is already hot
+  alloc_iters = if ips < 3.0
+    3
+  elsif ips < 100.0
+    5
+  else
+    [[(ips * 0.05).round, 5].max, 20].min
+  end
+
   GC.start
   before_allocs = GC.stat(:total_allocated_objects)
   a = 0
@@ -128,10 +164,15 @@ begin
 
   emit(
     "status" => "ok",
+    "ops_per_sec" => ips.round(2),
     "ips" => ips.round(2),
-    "iters" => iters,
-    "elapsed_s" => elapsed.round(4),
+    "ips_sd" => ips_sd.round(2),
+    "stddev_pct" => stddev_pct.round(2),
+    "us_per_op" => us_per_op ? us_per_op.round(2) : nil,
+    "iterations" => iterations,
     "allocs_per_op" => allocs_per_op,
+    "alloc_probe_iters" => alloc_iters,
+    "benchmark_ips_version" => Benchmark::IPS::VERSION,
     "nokogiri_version" => defined?(Nokogiri::VERSION) ? Nokogiri::VERSION : nil,
   )
 rescue LoadError, NotImplementedError, NoMethodError, NameError => e

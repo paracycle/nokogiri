@@ -19,9 +19,10 @@ DEFAULT_RUBY = ENV.fetch("RUBY_HEAD", RbConfig.ruby)
 options = {
   only: [],
   category: nil,
-  warmup_jit: 55,
-  warmup_interp: 8,
-  measure_seconds: 0.5,
+  warmup_jit: 1.5,
+  time_jit: 2.0,
+  warmup_interp: 0.5,
+  time_interp: 1.5,
   record: false,
   write: true,
   label: nil,
@@ -36,8 +37,10 @@ OptionParser.new do |opts|
     options[:only].concat(v.split(",").map(&:strip).reject(&:empty?))
   end
   opts.on("--category CAT", String, "Filter benchmarks by category (case-insensitive substring)") { |v| options[:category] = v.strip }
-  opts.on("--warmup N", Integer, "JIT warmup iterations (default: #{options[:warmup_jit]})") { |v| options[:warmup_jit] = [v, 1].max }
-  opts.on("--time SEC", Float, "Timed loop duration in seconds per benchmark (default: #{options[:measure_seconds]})") { |v| options[:measure_seconds] = [v, 0.1].max }
+  opts.on("--warmup SEC", Float, "Benchmark.ips warmup seconds for JIT modes (default: #{options[:warmup_jit]})") { |v| options[:warmup_jit] = [v, 0.1].max }
+  opts.on("--time SEC", Float, "Benchmark.ips measurement seconds for JIT modes (default: #{options[:time_jit]})") { |v| options[:time_jit] = [v, 0.2].max }
+  opts.on("--interp-warmup SEC", Float, "Benchmark.ips warmup seconds for interpreter mode (default: #{options[:warmup_interp]})") { |v| options[:warmup_interp] = [v, 0.1].max }
+  opts.on("--interp-time SEC", Float, "Benchmark.ips measurement seconds for interpreter mode (default: #{options[:time_interp]})") { |v| options[:time_interp] = [v, 0.2].max }
   opts.on("--record", "Append to metrics/benchmark_history.jsonl even on partial runs") { options[:record] = true }
   opts.on("--no-write", "Do not write metrics/benchmarks.json or metrics/benchmark_history.jsonl") { options[:write] = false }
   opts.on("--skip-native", "Reuse existing native_zjit_ips from metrics/benchmarks.json if available") { options[:skip_native] = true }
@@ -66,6 +69,13 @@ rescue StandardError
   "unknown"
 end
 
+def benchmark_ips_version(ruby_bin)
+  out = IO.popen([ruby_bin, "-rbenchmark/ips", "-e", "print Benchmark::IPS::VERSION"], err: File::NULL, &:read)
+  $?.success? ? out.strip : "unknown"
+rescue StandardError
+  "unknown"
+end
+
 def atomic_write_json(path, data)
   FileUtils.mkdir_p(File.dirname(path))
   tmp = "#{path}.tmp.#{Process.pid}"
@@ -74,21 +84,30 @@ def atomic_write_json(path, data)
 end
 
 def geomean(values)
-  positives = values.compact.select { |v| v.is_a?(Numeric) && v > 0 }
+  positives = values.compact.select { |v| v.is_a?(Numeric) && v.finite? && v > 0 }
   return nil if positives.empty?
 
   Math.exp(positives.sum { |v| Math.log(v) } / positives.length).round(4)
 end
 
-def invoke_worker(ruby_bin:, jit_flags:, mode:, phase:, workload_id:, warmup_iters:, measure_seconds:)
+def median(values)
+  sorted = values.compact.select { |v| v.is_a?(Numeric) && v.finite? }.sort
+  return nil if sorted.empty?
+
+  mid = sorted.length / 2
+  med = sorted.length.odd? ? sorted[mid] : ((sorted[mid - 1] + sorted[mid]) / 2.0)
+  med.round(4)
+end
+
+def invoke_worker(ruby_bin:, jit_flags:, mode:, phase:, workload_id:, warmup_s:, time_s:)
   cmd = [ruby_bin, *jit_flags]
   cmd << "-I#{PURE_LIB}" if mode == "pure"
   cmd << WORKER_SCRIPT
   cmd << mode
   cmd << phase
   cmd << workload_id
-  cmd << warmup_iters.to_s
-  cmd << measure_seconds.to_s
+  cmd << warmup_s.to_s
+  cmd << time_s.to_s
 
   stdout, stderr, status = Open3.capture3(*cmd)
   json_line = stdout.lines.reverse.find { |l| l.start_with?("__BENCH_JSON__") }
@@ -130,23 +149,30 @@ end
 
 ruby_ver = ruby_description(options[:ruby])
 native_ver = native_nokogiri_version(options[:ruby])
+bips_ver = benchmark_ips_version(options[:ruby])
 commit = git_short_commit
 
-puts "Running #{selected.length}/#{all_workloads.length} head-to-head Nokogiri benchmarks on Ruby HEAD..."
+puts "Running #{selected.length}/#{all_workloads.length} head-to-head Nokogiri benchmarks via benchmark-ips #{bips_ver}..."
 puts "  Ruby: #{ruby_ver}"
-puts "  Native Nokogiri: #{native_ver} | Warmup(JIT): #{options[:warmup_jit]} | Measure: #{options[:measure_seconds]}s"
+puts "  Native Nokogiri: #{native_ver} | JIT warmup=#{options[:warmup_jit]}s time=#{options[:time_jit]}s | Interp warmup=#{options[:warmup_interp]}s time=#{options[:time_interp]}s"
 puts
 
+suite_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 results = []
 
 selected.each_with_index do |w, idx|
-  print format("[%2d/%2d] %-20s ", idx + 1, selected.length, w.id)
+  print format("[%2d/%2d] %-26s ", idx + 1, selected.length, w.id)
   $stdout.flush
 
   # 1. Native Nokogiri (--zjit)
   cached = existing_by_id[w.id]
+  native_error = nil
   if options[:skip_native] && cached && cached["native_zjit_ips"]
     native_ips = cached["native_zjit_ips"]
+    native_stddev_pct = cached["native_stddev_pct"]
+    native_ips_sd = cached["native_ips_sd"]
+    native_us_per_op = cached["native_us_per_op"]
+    native_iterations = cached["native_iterations"]
     native_allocs = cached["native_allocs_per_op"]
     native_status = "ok"
   else
@@ -156,15 +182,17 @@ selected.each_with_index do |w, idx|
       mode: "native",
       phase: "bench",
       workload_id: w.id,
-      warmup_iters: options[:warmup_jit],
-      measure_seconds: options[:measure_seconds],
+      warmup_s: options[:warmup_jit],
+      time_s: options[:time_jit],
     )
     native_status = native_res["status"]
-    native_ips = native_res["ips"]
+    native_ips = native_res["ops_per_sec"] || native_res["ips"]
+    native_stddev_pct = native_res["stddev_pct"]
+    native_ips_sd = native_res["ips_sd"]
+    native_us_per_op = native_res["us_per_op"]
+    native_iterations = native_res["iterations"]
     native_allocs = native_res["allocs_per_op"]
-    if native_status != "ok"
-      warn "\n  Native error on #{w.id}: #{native_res["error"]}"
-    end
+    native_error = native_res["error"] if native_status != "ok"
   end
 
   # 2. Pure-Ruby Nokogiri (--zjit)
@@ -174,27 +202,40 @@ selected.each_with_index do |w, idx|
     mode: "pure",
     phase: "bench",
     workload_id: w.id,
-    warmup_iters: options[:warmup_jit],
-    measure_seconds: options[:measure_seconds],
+    warmup_s: options[:warmup_jit],
+    time_s: options[:time_jit],
   )
 
   pure_zjit_ips = nil
+  pure_zjit_stddev_pct = nil
+  pure_zjit_ips_sd = nil
+  pure_zjit_us_per_op = nil
+  pure_zjit_iterations = nil
   pure_yjit_ips = nil
+  pure_yjit_stddev_pct = nil
   pure_interp_ips = nil
+  pure_interp_stddev_pct = nil
   pure_allocs = nil
   zjit_side_exits = nil
   ratio_vs_native = nil
   zjit_speedup = nil
+  error_msg = nil
 
   final_status = if native_status != "ok"
+    error_msg = "Native: #{native_error || "failed"}"
     "error"
   elsif pure_zjit_res["status"] == "pending"
+    error_msg = pure_zjit_res["reason"]
     "pending"
   elsif pure_zjit_res["status"] != "ok"
-    warn "\n  Pure ZJIT error on #{w.id}: #{pure_zjit_res["error"]}"
+    error_msg = pure_zjit_res["error"] || "Pure ZJIT failed"
     "error"
   else
-    pure_zjit_ips = pure_zjit_res["ips"]
+    pure_zjit_ips = pure_zjit_res["ops_per_sec"] || pure_zjit_res["ips"]
+    pure_zjit_stddev_pct = pure_zjit_res["stddev_pct"]
+    pure_zjit_ips_sd = pure_zjit_res["ips_sd"]
+    pure_zjit_us_per_op = pure_zjit_res["us_per_op"]
+    pure_zjit_iterations = pure_zjit_res["iterations"]
     pure_allocs = pure_zjit_res["allocs_per_op"]
 
     # 3. Pure-Ruby (--yjit)
@@ -204,10 +245,13 @@ selected.each_with_index do |w, idx|
       mode: "pure",
       phase: "bench",
       workload_id: w.id,
-      warmup_iters: options[:warmup_jit],
-      measure_seconds: options[:measure_seconds],
+      warmup_s: options[:warmup_jit],
+      time_s: options[:time_jit],
     )
-    pure_yjit_ips = pure_yjit_res["ips"] if pure_yjit_res["status"] == "ok"
+    if pure_yjit_res["status"] == "ok"
+      pure_yjit_ips = pure_yjit_res["ops_per_sec"] || pure_yjit_res["ips"]
+      pure_yjit_stddev_pct = pure_yjit_res["stddev_pct"]
+    end
 
     # 4. Pure-Ruby (Interpreter, no JIT)
     pure_interp_res = invoke_worker(
@@ -216,20 +260,23 @@ selected.each_with_index do |w, idx|
       mode: "pure",
       phase: "bench",
       workload_id: w.id,
-      warmup_iters: options[:warmup_interp],
-      measure_seconds: options[:measure_seconds],
+      warmup_s: options[:warmup_interp],
+      time_s: options[:time_interp],
     )
-    pure_interp_ips = pure_interp_res["ips"] if pure_interp_res["status"] == "ok"
+    if pure_interp_res["status"] == "ok"
+      pure_interp_ips = pure_interp_res["ops_per_sec"] || pure_interp_res["ips"]
+      pure_interp_stddev_pct = pure_interp_res["stddev_pct"]
+    end
 
-    # 5. Pure-Ruby steady-state ZJIT side exits (--zjit --zjit-stats-quiet)
+    # 5. Pure-Ruby steady-state ZJIT side exits (separate un-timed probe with --zjit-stats-quiet)
     stats_res = invoke_worker(
       ruby_bin: options[:ruby],
       jit_flags: ["--zjit", "--zjit-stats-quiet"],
       mode: "pure",
       phase: "zjit_stats",
       workload_id: w.id,
-      warmup_iters: options[:warmup_jit],
-      measure_seconds: 0.2,
+      warmup_s: options[:warmup_jit],
+      time_s: 0.25,
     )
     zjit_side_exits = stats_res["zjit_side_exits"] if stats_res["status"] == "ok"
 
@@ -244,23 +291,36 @@ selected.each_with_index do |w, idx|
     "category" => w.category,
     "unit" => w.unit,
     "native_zjit_ips" => native_ips,
+    "native_stddev_pct" => native_stddev_pct,
+    "native_ips_sd" => native_ips_sd,
+    "native_us_per_op" => native_us_per_op,
+    "native_iterations" => native_iterations,
     "pure_zjit_ips" => pure_zjit_ips,
+    "pure_zjit_stddev_pct" => pure_zjit_stddev_pct,
+    "pure_zjit_ips_sd" => pure_zjit_ips_sd,
+    "pure_zjit_us_per_op" => pure_zjit_us_per_op,
+    "pure_zjit_iterations" => pure_zjit_iterations,
     "pure_yjit_ips" => pure_yjit_ips,
+    "pure_yjit_stddev_pct" => pure_yjit_stddev_pct,
     "pure_interp_ips" => pure_interp_ips,
+    "pure_interp_stddev_pct" => pure_interp_stddev_pct,
     "ratio_vs_native_zjit" => ratio_vs_native,
     "zjit_speedup" => zjit_speedup,
     "pure_allocs_per_op" => pure_allocs,
     "native_allocs_per_op" => native_allocs,
     "zjit_side_exits" => zjit_side_exits,
     "status" => final_status,
+    "error" => error_msg,
   }
   results << entry
 
   if final_status == "ok"
     puts format(
-      "native=%10.1f  pure_zjit=%10.1f (%5.2fx)  yjit=%10.1f  interp=%9.1f (zjit %.2fx)  allocs=%s  exits=%s",
+      "native=%9.1f (±%4.1f%%)  pure_zjit=%9.1f (±%4.1f%%) [%5.2fx]  yjit=%9.1f  interp=%8.1f (zjit %5.2fx)  allocs=%s  exits=%s",
       native_ips,
+      native_stddev_pct || 0.0,
       pure_zjit_ips,
+      pure_zjit_stddev_pct || 0.0,
       ratio_vs_native || 0.0,
       pure_yjit_ips || 0.0,
       pure_interp_ips || 0.0,
@@ -269,13 +329,16 @@ selected.each_with_index do |w, idx|
       zjit_side_exits.inspect,
     )
   elsif final_status == "pending"
-    puts format("native=%10.1f ops/s (allocs=%7.1f)  [pure: pending]", native_ips || 0.0, native_allocs || 0.0)
+    puts format("native=%9.1f (±%4.1f%%)  [PENDING: %s]", native_ips || 0.0, native_stddev_pct || 0.0, error_msg)
   else
-    puts "[ERROR]"
+    puts format("native=%9.1f (±%4.1f%%)  [ERROR: %s]", native_ips || 0.0, native_stddev_pct || 0.0, error_msg)
   end
+  $stdout.flush
 end
 
-# Merge partial runs into existing benchmarks.json so dashboard retains all 17 rows
+total_duration_s = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - suite_t0).round(2)
+
+# Merge partial runs into existing benchmarks.json so dashboard retains all rows in canonical order
 final_list = if is_full_run || existing_by_id.empty?
   results
 else
@@ -285,9 +348,15 @@ else
 end
 
 ok_entries = final_list.select { |b| b["status"] == "ok" }
-geomean_ratio = geomean(ok_entries.map { |b| b["ratio_vs_native_zjit"] })
+error_count = final_list.count { |b| b["status"] == "error" }
+pending_count = final_list.count { |b| b["status"] == "pending" }
+ratios = ok_entries.map { |b| b["ratio_vs_native_zjit"] }
+geomean_ratio = geomean(ratios)
+median_ratio = median(ratios)
 geomean_speedup = geomean(ok_entries.map { |b| b["zjit_speedup"] })
 faster_than_native = ok_entries.count { |b| b["ratio_vs_native_zjit"] && b["ratio_vs_native_zjit"] >= 1.0 }
+at_native_parity = ok_entries.count { |b| b["ratio_vs_native_zjit"] && b["ratio_vs_native_zjit"] >= 0.95 }
+slower_than_native = ok_entries.count { |b| b["ratio_vs_native_zjit"] && b["ratio_vs_native_zjit"] < 1.0 }
 within_2x = ok_entries.count { |b| b["ratio_vs_native_zjit"] && b["ratio_vs_native_zjit"] >= 0.5 }
 
 now_iso = Time.now.utc.iso8601
@@ -297,26 +366,44 @@ payload = {
   "commit" => commit,
   "ruby_version" => ruby_ver,
   "native_nokogiri_version" => native_ver,
+  "runner" => "benchmark-ips",
+  "benchmark_ips_version" => bips_ver,
+  "warmup_s" => options[:warmup_jit],
+  "time_s" => options[:time_jit],
+  "interp_warmup_s" => options[:warmup_interp],
+  "interp_time_s" => options[:time_interp],
+  "duration_s" => total_duration_s,
   "summary" => {
     "geomean_ratio_vs_native_zjit" => geomean_ratio,
+    "median_ratio_vs_native" => median_ratio,
     "geomean_zjit_speedup" => geomean_speedup,
     "benchmarks_total" => final_list.length,
+    "benchmarks_ok" => ok_entries.length,
     "benchmarks_faster_than_native" => faster_than_native,
+    "at_native_parity" => at_native_parity,
+    "slower_than_native" => slower_than_native,
     "benchmarks_within_2x_native" => within_2x,
+    "errors" => error_count,
+    "pending" => pending_count,
   },
   "benchmarks" => final_list,
 }
 
 puts
 puts format(
-  "Summary: total=%d  ok=%d  pending=%d  faster_than_native=%d  within_2x=%d  geomean_vs_native=%s  geomean_zjit_speedup=%s",
+  "Summary: total=%d  ok=%d  errors=%d  pending=%d  faster(>=1x)=%d  parity(>=0.95x)=%d  slower(<1x)=%d  within_2x=%d  geomean=%s  median=%s  zjit_speedup=%s  wall=%.1fs",
   final_list.length,
   ok_entries.length,
-  final_list.count { |b| b["status"] == "pending" },
+  error_count,
+  pending_count,
   faster_than_native,
+  at_native_parity,
+  slower_than_native,
   within_2x,
-  geomean_ratio ? "#{geomean_ratio}x" : "pending",
-  geomean_speedup ? "#{geomean_speedup}x" : "pending",
+  geomean_ratio ? "#{geomean_ratio}x" : "n/a",
+  median_ratio ? "#{median_ratio}x" : "n/a",
+  geomean_speedup ? "#{geomean_speedup}x" : "n/a",
+  total_duration_s,
 )
 
 if options[:write]
@@ -336,7 +423,12 @@ if options[:write]
       "timestamp" => now_iso,
       "commit" => commit,
       "label" => options[:label] || commit,
+      "runner" => "benchmark-ips",
+      "benchmarks_total" => final_list.length,
+      "benchmarks_ok" => ok_entries.length,
+      "errors" => error_count,
       "geomean_ratio_vs_native_zjit" => geomean_ratio,
+      "median_ratio_vs_native" => median_ratio,
       "geomean_zjit_speedup" => geomean_speedup,
       "by_category" => by_category,
     }

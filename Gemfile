@@ -14,6 +14,9 @@ group :development do
   gem "rubyzip", "~> 3.7.0"
   gem "simplecov", "1.2.0"
 
+  # benchmarks
+  gem "benchmark-ips", "~> 2.15"
+
   # rubocop
   gem "standard", "1.57.0"
   gem "rubocop-minitest", "0.41.0"
