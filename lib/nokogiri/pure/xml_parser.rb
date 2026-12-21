@@ -444,6 +444,8 @@ module Nokogiri
         @url               = url
         @explicit_encoding = explicit_encoding
         @options           = options_int
+        @has_nul           = false
+        @scrubbed_offsets  = nil
         @recover           = (options_int & OPT_RECOVER) != 0
         @noent             = (options_int & OPT_NOENT) != 0
         @dtdvalid          = (options_int & OPT_DTDVALID) != 0
@@ -520,6 +522,19 @@ module Nokogiri
         prepare_input(@raw_input, @explicit_encoding)
         return @doc if @len == 0
 
+        if @str.getbyte(0) == 0
+          raise XML::SyntaxError.new(
+            "1:1: FATAL: Document is empty",
+            domain: 1,
+            code: 4,
+            level: 3,
+            file: @url,
+            line: 1,
+            column: 1,
+          )
+        end
+
+        @has_nul = !@str.byteindex("\0").nil?
         @is_ascii = @str.ascii_only? ? 1 : 0
         unless @recover
           if (m = @str.match(/[\x00-\x08\x0B\x0C\x0E-\x1F]/))
@@ -569,6 +584,8 @@ module Nokogiri
 
         prepare_input(@raw_input, @explicit_encoding)
         return if @len == 0
+
+        @has_nul = !@str.byteindex("\0").nil?
 
         if strip_text_decl && @len >= 6 && @str.getbyte(0) == 60 && @str.getbyte(1) == 63 &&
            @str.getbyte(2) == 120 && @str.getbyte(3) == 109 && @str.getbyte(4) == 108
@@ -653,24 +670,31 @@ module Nokogiri
 
         # Super-fast zero-copy path for standard UTF-8/ASCII strings without BOM and without explicit encoding
         if b0 != 0xEF && b0 != 0xFF && b0 != 0xFE && b0 != 0 && explicit_enc.nil?
-          if !(b0 == 0x3C && in_len > 1 && input.getbyte(1) == 0) # not UTF-16LE without BOM
+          if !(b0 == 0x3C && in_len >= 4 && input.getbyte(1) == 0 && input.getbyte(2) == 0x3F && input.getbyte(3) == 0)
             enc = input.encoding
             if enc == Encoding::UTF_8 || enc == Encoding::US_ASCII
               decl_enc = (b0 == 60 && in_len > 10 && input.getbyte(1) == 63) ? sniff_xml_decl_encoding(input, 0) : nil
               if decl_enc.nil? || decl_enc.equal?("UTF-8") || (decl_enc.ascii_only? && (decl_enc.casecmp?("UTF-8") || decl_enc.casecmp?("UTF8")))
-                @str = input
+                @str = (enc == Encoding::UTF_8) ? input : input.dup.force_encoding(Encoding::UTF_8)
                 @len = in_len
                 @pos = 0
                 @doc._encoding = decl_enc if decl_enc
                 unless @str.valid_encoding?
                   record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
-                  @str = @str.scrub
+                  @scrubbed_offsets = {}
+                  @str = Nokogiri::EncodingHandler.scrub_utf8_per_byte(@str, @scrubbed_offsets)
                   @len = @str.bytesize
                 end
                 return
               elsif !decl_enc.ascii_only?
                 record_error("Invalid encoding name", level: 3, code: 81, domain: 8)
-                @str = input.valid_encoding? ? input : input.scrub
+                s = (enc == Encoding::UTF_8) ? input : input.dup.force_encoding(Encoding::UTF_8)
+                @str = if s.valid_encoding?
+                  s
+                else
+                  @scrubbed_offsets = {}
+                  Nokogiri::EncodingHandler.scrub_utf8_per_byte(s, @scrubbed_offsets)
+                end
                 @len = @str.bytesize
                 @pos = 0
                 return
@@ -693,7 +717,8 @@ module Nokogiri
                 @doc._encoding = decl_enc if decl_enc
                 unless s.valid_encoding?
                   record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
-                  s = s.scrub
+                  @scrubbed_offsets = {}
+                  s = Nokogiri::EncodingHandler.scrub_utf8_per_byte(s, @scrubbed_offsets)
                 end
                 @str = s
                 @len = s.bytesize
@@ -702,7 +727,10 @@ module Nokogiri
               elsif !decl_enc.ascii_only?
                 record_error("Invalid encoding name", level: 3, code: 81, domain: 8)
                 s = input.dup.force_encoding(Encoding::UTF_8)
-                s = s.scrub unless s.valid_encoding?
+                unless s.valid_encoding?
+                  @scrubbed_offsets = {}
+                  s = Nokogiri::EncodingHandler.scrub_utf8_per_byte(s, @scrubbed_offsets)
+                end
                 @str = s
                 @len = s.bytesize
                 @pos = 0
@@ -729,78 +757,89 @@ module Nokogiri
       def prepare_input_slow(input, explicit_enc, b0, in_len)
         b1 = in_len > 1 ? input.getbyte(1) : -1
         b2 = in_len > 2 ? input.getbyte(2) : -1
+        b3 = in_len > 3 ? input.getbyte(3) : -1
 
-        detected_bom_enc = nil
-        bom_skip = 0
-        if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF
-          detected_bom_enc = Encoding::UTF_8
-          bom_skip = 3
-        elsif b0 == 0xFF && b1 == 0xFE
-          if in_len >= 4 && input.getbyte(2) == 0 && input.getbyte(3) == 0
-            detected_bom_enc = Encoding::UTF_32LE
-            bom_skip = 4
-          else
-            detected_bom_enc = Encoding::UTF_16LE
-            bom_skip = 2
-          end
-        elsif b0 == 0xFE && b1 == 0xFF
-          detected_bom_enc = Encoding::UTF_16BE
-          bom_skip = 2
-        elsif b0 == 0 && b1 == 0 && in_len >= 4 && input.getbyte(2) == 0xFE && input.getbyte(3) == 0xFF
-          detected_bom_enc = Encoding::UTF_32BE
-          bom_skip = 4
-        elsif b0 == 0x3C && b1 == 0x00
-          detected_bom_enc = Encoding::UTF_16LE
-        elsif b0 == 0x00 && b1 == 0x3C
-          detected_bom_enc = Encoding::UTF_16BE
-        end
-
-        work = bom_skip > 0 ? input.byteslice(bom_skip, in_len - bom_skip) : input
+        has_explicit = !explicit_enc.nil? && !explicit_enc.empty?
         source_enc = nil
-
-        if explicit_enc
+        if has_explicit
           @doc._encoding = explicit_enc.to_s
           source_enc = Nokogiri::EncodingHandler.resolve_encoding(explicit_enc)
         end
 
-        if detected_bom_enc
-          source_enc ||= detected_bom_enc
+        detected_bom_enc = nil
+        bom_skip = 0
+        if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF
+          if !has_explicit || source_enc == Encoding::UTF_8
+            detected_bom_enc = Encoding::UTF_8
+            bom_skip = 3
+          end
+        elsif b0 == 0xFF && b1 == 0xFE
+          if in_len >= 4 && b2 == 0 && b3 == 0
+            if !has_explicit || source_enc == Encoding::UTF_32LE || source_enc == Encoding::UTF_32
+              detected_bom_enc = Encoding::UTF_32LE
+              bom_skip = 4
+            end
+          elsif !has_explicit || source_enc == Encoding::UTF_16LE || source_enc == Encoding::UTF_16
+            detected_bom_enc = Encoding::UTF_16LE
+            bom_skip = 2
+          end
+        elsif b0 == 0xFE && b1 == 0xFF
+          if !has_explicit || source_enc == Encoding::UTF_16BE || source_enc == Encoding::UTF_16
+            detected_bom_enc = Encoding::UTF_16BE
+            bom_skip = 2
+          end
+        elsif b0 == 0 && b1 == 0 && in_len >= 4 && b2 == 0xFE && b3 == 0xFF
+          if !has_explicit || source_enc == Encoding::UTF_32BE || source_enc == Encoding::UTF_32
+            detected_bom_enc = Encoding::UTF_32BE
+            bom_skip = 4
+          end
+        elsif !has_explicit && in_len >= 4 && b0 == 0x3C && b1 == 0x00 && b2 == 0x3F && b3 == 0x00
+          detected_bom_enc = Encoding::UTF_16LE
+        elsif !has_explicit && in_len >= 4 && b0 == 0x00 && b1 == 0x3C && b2 == 0x00 && b3 == 0x3F
+          detected_bom_enc = Encoding::UTF_16BE
         end
 
-        if source_enc.nil?
-          if work.encoding != Encoding::ASCII_8BIT && work.encoding != Encoding::UTF_8 && work.encoding != Encoding::US_ASCII
-            source_enc = work.encoding
-            utf8_tmp = transcode_to_utf8(work, source_enc)
-            decl_enc = sniff_xml_decl_encoding(utf8_tmp, 0)
-            @doc._encoding = decl_enc if decl_enc
-            @str = utf8_tmp
-            @len = @str.bytesize
-            @pos = 0
-            return
-          end
-        end
+        work = bom_skip > 0 ? input.byteslice(bom_skip, in_len - bom_skip) : input
+        source_enc ||= detected_bom_enc if detected_bom_enc
 
         if source_enc && source_enc != Encoding::UTF_8
           utf8_str = transcode_to_utf8(work, source_enc)
           decl_enc = sniff_xml_decl_encoding(utf8_str, 0)
-          @doc._encoding = decl_enc if decl_enc && @doc._encoding.nil?
-          @doc._encoding ||= detected_bom_enc.name if detected_bom_enc
+          if @doc._encoding.nil?
+            if decl_enc
+              if detected_bom_enc && (detected_bom_enc == Encoding::UTF_16LE || detected_bom_enc == Encoding::UTF_16BE) &&
+                  !decl_enc.casecmp?("UTF-16") && !decl_enc.casecmp?("UTF-16LE") && !decl_enc.casecmp?("UTF-16BE")
+                @doc._encoding = detected_bom_enc.name
+              else
+                @doc._encoding = decl_enc
+              end
+            elsif bom_skip > 0 && (detected_bom_enc == Encoding::UTF_16LE || detected_bom_enc == Encoding::UTF_16BE) &&
+                utf8_str.bytesize > 13 && utf8_str.start_with?("<?xml") &&
+                utf8_str.match?(/\A<\?xml[ \t\r\n]+version[ \t\r\n]*=[^"']/)
+              @doc._encoding = detected_bom_enc.name
+            end
+          end
           @str = utf8_str
           @len = @str.bytesize
           @pos = 0
         else
-          s = work.encoding == Encoding::UTF_8 ? work : work.dup.force_encoding(Encoding::UTF_8)
-          decl_enc = sniff_xml_decl_encoding(s, 0)
-          if decl_enc && !decl_enc.equal?("UTF-8") && !decl_enc.casecmp?("UTF-8") && !decl_enc.casecmp?("UTF8")
-            @doc._encoding ||= decl_enc
-            resolved = Nokogiri::EncodingHandler.resolve_encoding(decl_enc)
-            s = transcode_to_utf8(work, resolved) if resolved
-          else
-            @doc._encoding ||= decl_enc if decl_enc
+          s = work.encoding == Encoding::UTF_8 ? work : work.b.dup.force_encoding(Encoding::UTF_8)
+          unless has_explicit
+            decl_enc = sniff_xml_decl_encoding(s, 0)
+            if detected_bom_enc == Encoding::UTF_8 && decl_enc && !decl_enc.casecmp?("UTF-8") && !decl_enc.casecmp?("UTF8")
+              @doc._encoding ||= "UTF-8"
+            elsif decl_enc && !decl_enc.equal?("UTF-8") && !decl_enc.casecmp?("UTF-8") && !decl_enc.casecmp?("UTF8")
+              @doc._encoding ||= decl_enc
+              resolved = Nokogiri::EncodingHandler.resolve_encoding(decl_enc)
+              s = transcode_to_utf8(work, resolved) if resolved
+            else
+              @doc._encoding ||= decl_enc if decl_enc
+            end
           end
           unless s.valid_encoding?
             record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
-            s = s.scrub
+            @scrubbed_offsets = {}
+            s = Nokogiri::EncodingHandler.scrub_utf8_per_byte(s, @scrubbed_offsets)
           end
           @str = s
           @len = s.bytesize
@@ -812,12 +851,13 @@ module Nokogiri
         s = if bytes.encoding == source_enc
           bytes
         else
-          bytes.dup.force_encoding(source_enc)
+          bytes.b.dup.force_encoding(source_enc)
         end
         if source_enc == Encoding::UTF_8
           unless s.valid_encoding?
             record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
-            s = s.scrub
+            @scrubbed_offsets = {}
+            s = Nokogiri::EncodingHandler.scrub_utf8_per_byte(s, @scrubbed_offsets)
           end
           return s
         end
@@ -839,13 +879,52 @@ module Nokogiri
         b5 = str.getbyte(offset + 5)
         return nil unless b5 == 32 || b5 == 9 || b5 == 10 || b5 == 13
 
-        close = str.byteindex("?>", offset + 6)
-        return nil unless close
+        close = str.byteindex("?>", offset + 6) || str.bytesize
 
-        idx = str.byteindex("encoding", offset + 6)
-        return nil unless idx && idx < close
+        # Per XML 1.0 XMLDecl, VersionInfo MUST precede EncodingDecl
+        p = offset + 6
+        while p < close
+          b = str.getbyte(p)
+          break unless b == 32 || b == 9 || b == 10 || b == 13
+          p += 1
+        end
+        return nil unless p + 7 <= close &&
+                          str.getbyte(p) == 118 && str.getbyte(p + 1) == 101 && str.getbyte(p + 2) == 114 &&
+                          str.getbyte(p + 3) == 115 && str.getbyte(p + 4) == 105 && str.getbyte(p + 5) == 111 &&
+                          str.getbyte(p + 6) == 110 # 'version'
+        p += 7
+        while p < close
+          b = str.getbyte(p)
+          break unless b == 32 || b == 9 || b == 10 || b == 13
+          p += 1
+        end
+        return nil unless p < close && str.getbyte(p) == 61 # '='
+        p += 1
+        while p < close
+          b = str.getbyte(p)
+          break unless b == 32 || b == 9 || b == 10 || b == 13
+          p += 1
+        end
+        return nil unless p < close
+        vq = str.getbyte(p)
+        return nil unless vq == 34 || vq == 39
+        p += 1
+        vqend = str.byteindex(vq == 34 ? '"' : "'", p)
+        return nil unless vqend && vqend < close
+        p = vqend + 1
 
-        p = idx + 8
+        ws_start = p
+        while p < close
+          b = str.getbyte(p)
+          break unless b == 32 || b == 9 || b == 10 || b == 13
+          p += 1
+        end
+        return nil unless p > ws_start
+        return nil unless p + 8 <= close &&
+                          str.getbyte(p) == 101 && str.getbyte(p + 1) == 110 && str.getbyte(p + 2) == 99 &&
+                          str.getbyte(p + 3) == 111 && str.getbyte(p + 4) == 100 && str.getbyte(p + 5) == 105 &&
+                          str.getbyte(p + 6) == 110 && str.getbyte(p + 7) == 103 # 'encoding'
+        p += 8
         while p < close
           b = str.getbyte(p)
           break unless b == 32 || b == 9 || b == 10 || b == 13
@@ -984,7 +1063,7 @@ module Nokogiri
                   next
                 end
               end
-            elsif pos + 1 < len && str.getbyte(pos + 1) == 60 && @depth > 0 && b < 128 && b != 38 && b != 13 # 1-byte ASCII text before '<' (e.g. <quantity>2</quantity>)
+            elsif pos + 1 < len && str.getbyte(pos + 1) == 60 && @depth > 0 && b < 128 && b != 38 && b != 13 && b != 0 # 1-byte ASCII text before '<' (e.g. <quantity>2</quantity>)
               @pos = pos + 1
               unless @noblanks && (b == 32 || b == 9 || b == 10)
                 advance_line_to(pos) if @next_nl < pos
@@ -1061,6 +1140,8 @@ module Nokogiri
               record_error("Extra content at the end of the document")
             else
               record_error("Start tag expected, '<' not found")
+              @pos = @len
+              return
             end
             break
           end
@@ -1111,6 +1192,11 @@ module Nokogiri
             b0 < 128 ? ASCII_CHARS[b0] : str.byteslice(pos, 1)
           else
             str.byteslice(pos, text_len)
+          end
+          if @has_nul && raw.byteindex("\0")
+            record_error("PCDATA invalid Char value 0", level: 3)
+            raw = raw.delete("\0")
+            return if raw.empty?
           end
           if @can_merge_text != 0
             append_text_node(parent, raw, start_line)
@@ -1625,6 +1711,7 @@ module Nokogiri
       end
 
       def scan_name_utf8(str, start, len)
+        return nil if @scrubbed_offsets && @scrubbed_offsets[start]
         cp, clen = decode_utf8_cp(str, start, len)
         return nil unless cp && valid_name_start_cp?(cp)
         scan_name_utf8_cont(str, start, start + clen, len, -1)
@@ -1640,6 +1727,7 @@ module Nokogiri
             colon = pos - start if b == 58 && colon < 0
             pos += 1
           else
+            break if @scrubbed_offsets && @scrubbed_offsets[pos]
             cp, clen = decode_utf8_cp(str, pos, len)
             break unless cp && valid_name_char_cp?(cp)
             pos += clen
@@ -1823,7 +1911,11 @@ module Nokogiri
         qcolon = @last_colon
 
         if @depth == 0
-          record_error("Extra content at the end of the document") if @has_root
+          if @has_root
+            record_error("Extra content at the end of the document")
+            @pos = len
+            return parent
+          end
           @has_root = true
         end
 
@@ -1914,8 +2006,7 @@ module Nokogiri
           attr_qname = scan_name
           unless attr_qname
             record_error("error parsing attribute name")
-            gt = str.byteindex(">", @pos)
-            @pos = gt ? gt + 1 : len
+            self_closing = true
             break
           end
           acolon = @last_colon
@@ -2555,7 +2646,12 @@ module Nokogiri
 
         min_depth = is_fragment ? 1 : 0
         if @depth <= min_depth
-          record_error("Extra content at the end of the document")
+          if !@has_root && !is_fragment
+            record_error("Start tag expected, '<' not found")
+            @pos = len
+          else
+            record_error("Extra content at the end of the document")
+          end
           return parent
         end
 
@@ -2594,7 +2690,9 @@ module Nokogiri
           idx -= 1
         end
 
-        parent
+        pop_namespaces(@depth) if @ns_top_depth == @depth
+        @depth -= 1
+        @elem_stack[@depth]
       end
 
       def lookup_active_ns_cached(prefix)
@@ -2658,15 +2756,14 @@ module Nokogiri
         close = str.byteindex("-->", start)
         unless close
           record_error("Comment not terminated")
-          content = str.byteslice(start, @len - start)
           @pos = @len
-        else
-          content = str.byteslice(start, close - start)
-          if content.byteindex("--") || content.end_with?("-")
-            record_error("Double hyphen within comment")
-          end
-          @pos = close + 3
+          return
         end
+        content = str.byteslice(start, close - start)
+        if content.byteindex("--") || content.end_with?("-")
+          record_error("Double hyphen within comment")
+        end
+        @pos = close + 3
         if @next_cr < @pos
           @next_cr = str.byteindex("\r", start) || @len if @next_cr < start
           if @next_cr < (close || @len)
@@ -2725,7 +2822,8 @@ module Nokogiri
         if !is_fragment && pi_start == 0 && @depth == 0 && (target.equal?("xml") || target == "xml")
           unless close
             record_error("parsing XML declaration: '?>' expected")
-            @pos = len
+            gt = str.byteindex(">", @pos)
+            @pos = gt ? gt + 1 : len
             return
           end
           parse_xml_decl(str, @pos, close)
@@ -2751,8 +2849,8 @@ module Nokogiri
 
         unless close
           record_error("ParsePI: PI #{target} never end ...")
-          data = str.byteslice(@pos, len - @pos).lstrip
           @pos = len
+          return
         else
           dstart = @pos
           while dstart < close

@@ -15,6 +15,7 @@
 
 require "base64"
 require "json"
+require "stringio"
 
 mode = ARGV.fetch(0) { "pure" }
 ROOT = File.expand_path("..", __dir__)
@@ -205,7 +206,11 @@ module DiffFuzzWorker
     end
 
     def cdata_block(str)
-      @events << ["cd", str]
+      if !@events.empty? && @events.last[0] == "cd"
+        @events.last[1] = @events.last[1] + str
+      else
+        @events << ["cd", +str]
+      end
     end
 
     def error(_msg)
@@ -504,6 +509,17 @@ module DiffFuzzWorker
     }
   end
 
+  def ancestor_of?(maybe_anc, node)
+    cur = node
+    steps = 0
+    while cur && steps < MAX_DOM_DEPTH
+      return true if cur == maybe_anc
+      cur = cur.parent
+      steps += 1
+    end
+    false
+  end
+
   def handle_layer3(req)
     doc_kind = req["doc_kind"] || "xml"
     base_str = decode_input(req["base_b64"], "UTF-8")
@@ -533,17 +549,29 @@ module DiffFuzzWorker
       begin
         case op["op"]
         when "add_child_el"
-          el = doc.create_element(op["name"] || "n")
-          el.content = op["text"] if op["text"]
-          target.add_child(el)
+          # Skip mutating EntityReference directly: libxml2 aliases ent_ref->children into dtd->children
+          if target.type != Nokogiri::XML::Node::ENTITY_REF_NODE
+            el = doc.create_element(op["name"] || "n")
+            el.content = op["text"] if op["text"]
+            target.add_child(el)
+          end
         when "add_child_text"
-          target.add_child(doc.create_text_node(op["text"] || "t"))
+          if target.type != Nokogiri::XML::Node::ENTITY_REF_NODE
+            target.add_child(doc.create_text_node(op["text"] || "t"))
+          end
         when "add_child_comment"
-          target.add_child(doc.create_comment(op["text"] || "c"))
+          if target.type != Nokogiri::XML::Node::ENTITY_REF_NODE
+            target.add_child(doc.create_comment(op["text"] || "c"))
+          end
         when "add_child_cdata"
-          target.add_child(doc.create_cdata(op["text"] || "cd"))
+          if target.type != Nokogiri::XML::Node::ENTITY_REF_NODE
+            target.add_child(doc.create_cdata(op["text"] || "cd"))
+          end
         when "add_child_move"
-          target.add_child(other) if target.element? && other != target
+          # Native ext/nokogiri/xml_node.c calls xmlUnlinkNode BEFORE checking cycles, corrupting doc mid-sequence
+          if target.element? && other != target && !ancestor_of?(other, target)
+            target.add_child(other)
+          end
         when "add_child_donor"
           target.add_child(donor_node) if donor_node && target.element?
         when "add_prev_el"
@@ -563,9 +591,12 @@ module DiffFuzzWorker
         when "unlink"
           target.unlink if target.parent && target.parent != doc
         when "dup_attach"
-          depth_arg = op["deep"] ? 1 : 0
-          copied = other.dup(depth_arg)
-          target.add_child(copied) if target.element?
+          # Native Nokogiri 1.19.7 segfaults in noko_xml_document_pin_node on DTD#dup(1)
+          if target.element? && other.type != Nokogiri::XML::Node::DTD_NODE
+            depth_arg = op["deep"] ? 1 : 0
+            copied = other.dup(depth_arg)
+            target.add_child(copied)
+          end
         when "set_attr"
           target[op["attr_name"] || "k"] = op["attr_val"] || "v" if target.element?
         when "remove_attr"
@@ -587,7 +618,9 @@ module DiffFuzzWorker
             target.namespace = ns if ns
           end
         when "set_content"
-          target.content = op["text"] || "txt"
+          if target.type != Nokogiri::XML::Node::ENTITY_REF_NODE && target.type != Nokogiri::XML::Node::ENTITY_DECL
+            target.content = op["text"] || "txt"
+          end
         when "set_inner_html"
           target.inner_html = op["markup"] || "<span>x</span>" if target.element?
         when "remove_namespaces"
@@ -632,6 +665,8 @@ module DiffFuzzWorker
     doc = case doc_kind
     when "html4" then Nokogiri::HTML4::Document.parse(doc_str)
     when "html5" then Nokogiri::HTML5::Document.parse(doc_str)
+    when "html4_frag" then Nokogiri::HTML4::DocumentFragment.parse(doc_str)
+    when "html5_frag" then Nokogiri::HTML5::DocumentFragment.parse(doc_str)
     else Nokogiri::XML::Document.parse(doc_str)
     end
 
@@ -649,10 +684,99 @@ module DiffFuzzWorker
 
     if res.is_a?(Nokogiri::XML::NodeSet)
       paths = res.map { |n| canonical_node_path(n, doc) }
-      { "status" => "ok", "kind" => "nodeset", "paths" => encode_val(paths) }
+      out = { "status" => "ok", "kind" => "nodeset", "paths" => encode_val(paths) }
+      if sublayer == "css"
+        first_node = ns_map ? ctx.at_css(query, ns_map) : ctx.at_css(query)
+        out["at_path"] = first_node ? encode_val(canonical_node_path(first_node, doc)) : nil
+        if ns_map.nil?
+          elem_nodes = nodes.select { |n| n.type == Nokogiri::XML::Node::ELEMENT_NODE }.first(8)
+          out["matches"] = elem_nodes.map { |n| n.matches?(query) }
+        end
+      end
+      out
     else
       { "status" => "ok", "kind" => "scalar", "value" => encode_scalar(res) }
     end
+  rescue StandardError => e
+    {
+      "status" => "error",
+      "error_class" => e.class.name,
+      "error_msg" => encode_val(e.message.to_s[0, 300]),
+    }
+  end
+
+  def capture_str(s)
+    {
+      "b64" => Base64.strict_encode64(s.b),
+      "enc" => s.encoding.name,
+      "valid" => s.valid_encoding?,
+    }
+  end
+
+  def handle_ruby_api(req)
+    api = req["api"]
+    raw = Base64.strict_decode64(req["input_b64"])
+    input_enc = req["input_enc"] || "UTF-8"
+    raw.force_encoding(Encoding.find(input_enc))
+    src = req["as_io"] ? StringIO.new(raw) : raw
+    parse_enc = req["parse_enc"]
+    ser_enc = req["ser_enc"]
+
+    doc = case api
+    when "xml_parse"
+      parse_enc ? Nokogiri::XML.parse(src, nil, parse_enc) : Nokogiri::XML.parse(src)
+    when "xml_frag"
+      Nokogiri::XML.fragment(src)
+    when "html4_parse"
+      parse_enc ? Nokogiri::HTML4.parse(src, nil, parse_enc) : Nokogiri::HTML4.parse(src)
+    when "html4_frag"
+      parse_enc ? Nokogiri::HTML4.fragment(src, parse_enc) : Nokogiri::HTML4.fragment(src)
+    when "html4_read_memory"
+      Nokogiri::HTML4::Document.read_memory(src, nil, parse_enc, Nokogiri::XML::ParseOptions::DEFAULT_HTML)
+    when "html5_parse"
+      parse_enc ? Nokogiri::HTML5.parse(src, nil, parse_enc) : Nokogiri::HTML5.parse(src)
+    when "html5_frag"
+      parse_enc ? Nokogiri::HTML5.fragment(src, parse_enc) : Nokogiri::HTML5.fragment(src)
+    else
+      raise ArgumentError, "Unknown ruby_api: #{api}"
+    end
+
+    is_xml = (api == "xml_parse" || api == "xml_frag")
+    is_frag = doc.is_a?(Nokogiri::XML::DocumentFragment)
+    doc_enc = is_frag ? doc.document.encoding : doc.encoding
+    meta_enc = doc.respond_to?(:meta_encoding) ? doc.meta_encoding : nil
+
+    out_default = capture_str(is_xml ? doc.to_xml : doc.to_html)
+
+    out_enc = nil
+    if !is_xml && ser_enc
+      out_enc = begin
+        { "ok" => capture_str(doc.to_html(encoding: ser_enc)) }
+      rescue StandardError => e
+        { "err" => e.class.name }
+      end
+    end
+
+    node_htmls = nil
+    if !is_xml && !is_frag
+      node_htmls = []
+      %w[head p div].each do |tag|
+        n = doc.at_css(tag)
+        next unless n
+
+        node_htmls << [tag, capture_str(n.to_html)]
+      end
+    end
+
+    {
+      "status" => "ok",
+      "doc_encoding" => encode_val(doc_enc),
+      "meta_encoding" => encode_val(meta_enc),
+      "dom" => encode_val(canonical_dom(doc)),
+      "out_default" => out_default,
+      "out_enc" => out_enc,
+      "node_htmls" => node_htmls,
+    }
   rescue StandardError => e
     {
       "status" => "error",
@@ -667,6 +791,7 @@ module DiffFuzzWorker
     when "layer2" then handle_layer2(req)
     when "layer3" then handle_layer3(req)
     when "layer4" then handle_layer4(req)
+    when "layer6" then handle_ruby_api(req)
     else
       { "status" => "error", "error_class" => "ArgumentError", "error_msg" => "Unknown layer: #{req["layer"]}" }
     end

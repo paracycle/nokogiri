@@ -127,11 +127,13 @@ module Nokogiri
         # Close any remaining open raw-text element
         if @raw_mode_tag
           unless @buffer.empty?
+            raw_tail = @buffer.byteindex("\0") ? @buffer.gsub("\0", "\uFFFD") : @buffer
+            raw_tail = normalize_cr(raw_tail) if raw_tail.byteindex("\r")
             if @raw_mode_rcdata
-              text = Html4Parser.decode_html_entities(@buffer)
+              text = Html4Parser.decode_html_entities(raw_tail)
               @handler.characters(text) unless text.empty?
             else
-              @handler.cdata_block(@buffer)
+              @handler.cdata_block(raw_tail)
             end
             @buffer = +""
           end
@@ -278,6 +280,8 @@ module Nokogiri
             if close_pos
               if close_pos > pos
                 raw = str.byteslice(pos, close_pos - pos)
+                raw = raw.gsub("\0", "\uFFFD") if raw.byteindex("\0")
+                raw = normalize_cr(raw) if raw.byteindex("\r")
                 if @raw_mode_rcdata
                   raw = Html4Parser.decode_html_entities(raw) if raw.byteindex("&")
                   @handler.characters(raw) unless raw.empty?
@@ -291,6 +295,8 @@ module Nokogiri
               next
             elsif eof
               raw = str.byteslice(pos, len - pos)
+              raw = raw.gsub("\0", "\uFFFD") if raw.byteindex("\0")
+              raw = normalize_cr(raw) if raw.byteindex("\r")
               if @raw_mode_rcdata
                 raw = Html4Parser.decode_html_entities(raw) if raw.byteindex("&")
                 @handler.characters(raw) unless raw.empty?
@@ -323,7 +329,12 @@ module Nokogiri
                 end
               end
               if safe_end > pos
+                safe_end -= 1 if str.getbyte(safe_end - 1) == 13 # hold trailing '\r' before possible '\n'
+              end
+              if safe_end > pos
                 raw = str.byteslice(pos, safe_end - pos)
+                raw = raw.gsub("\0", "\uFFFD") if raw.byteindex("\0")
+                raw = normalize_cr(raw) if raw.byteindex("\r")
                 if @raw_mode_rcdata
                   raw = Html4Parser.decode_html_entities(raw) if raw.byteindex("&")
                   @handler.characters(raw) unless raw.empty?
@@ -386,10 +397,20 @@ module Nokogiri
                 text_end = amp_tail
                 break if text_end == pos
               end
+              if text_end > pos && str.getbyte(text_end - 1) == 13 # hold trailing '\r' before possible '\n'
+                text_end -= 1
+                break if text_end == pos
+              end
             end
 
             raw = str.byteslice(pos, text_end - pos)
             pos = text_end
+
+            if raw.byteindex("\0")
+              raw = raw.delete("\0")
+              next if raw.empty?
+            end
+            raw = normalize_cr(raw) if raw.byteindex("\r")
 
             if @depth == 0
               # Outside any element: skip pure whitespace; non-whitespace opens <html><body>
@@ -409,6 +430,12 @@ module Nokogiri
         end
 
         @buffer = pos < len ? str.byteslice(pos, len - pos) : +""
+      end
+
+      def normalize_cr(s)
+        out = s.gsub("\r\n", "\n")
+        out.tr!("\r", "\n") if out.byteindex("\r")
+        out
       end
 
       def all_ws?(s)
@@ -483,7 +510,7 @@ module Nokogiri
             push_element("body", TAG_BODY, []) unless @seen_body
           end
         elsif @top_tag_id == TAG_HEAD
-          if (flags & FLAG_HEAD_ELEM) != 0 || tag_id == TAG_NOSCRIPT || tag_id == TAG_OBJECT
+          if (flags & FLAG_HEAD_ELEM) != 0 || tag_id == TAG_NOSCRIPT || tag_id == TAG_OBJECT || tag_id == TAG_UNKNOWN
             return
           elsif tag_id == TAG_BODY || tag_id == TAG_FRAMESET
             pop_one
@@ -653,6 +680,7 @@ module Nokogiri
         else
           tag_name = str.byteslice(name_start, nlen).downcase(:ascii)
         end
+        tag_name = tag_name.gsub("\0", "\uFFFD") if tag_name.byteindex("\0")
 
         attrs = []
         self_closing = false
@@ -686,9 +714,6 @@ module Nokogiri
               pos += 1
               next
             end
-          elsif b == 60 # '<'
-            @handler.error("error parsing attribute name")
-            break
           end
 
           # Scan attribute name
@@ -723,6 +748,7 @@ module Nokogiri
           else
             attr_name = str.byteslice(astart, alen).downcase(:ascii)
           end
+          attr_name = attr_name.gsub("\0", "\uFFFD") if attr_name.byteindex("\0")
 
           while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
             pos += 1
@@ -766,6 +792,8 @@ module Nokogiri
               val = str.byteslice(vstart, pos - vstart)
             end
 
+            val = val.gsub("\0", "\uFFFD") if val.byteindex("\0")
+            val = normalize_cr(val) if val.byteindex("\r")
             val = Html4Parser.decode_html_entities(val, true) if @replace_entities && val.byteindex("&")
             attrs << [attr_name, val]
           else
@@ -778,7 +806,10 @@ module Nokogiri
         unless @in_body
           ensure_implicit_structure(tag_id, flags)
         end
-        return pos if unclosed_eof && @push_mode
+        if unclosed_eof && @push_mode
+          ensure_implicit_structure(tag_id, flags) unless @in_body
+          return pos
+        end
         if @depth > 0 && ((flags & FLAG_AUTOCLOSE_SPECIAL) != 0 || (TAG_FLAGS[@top_tag_id] & FLAG_OPEN_CLOSABLE) != 0)
           keep = handle_autoclose(tag_id, flags)
           return pos unless keep
@@ -814,6 +845,33 @@ module Nokogiri
       def try_parse_end_tag(str, tag_start, len, eof)
         table = CHAR_CLASS
         pos = tag_start + 2
+        if pos >= len
+          return nil unless eof
+          ensure_body_for_text
+          @handler.characters("</")
+          return len
+        end
+        b2 = str.getbyte(pos)
+        if b2 == 62 # '</>'
+          return pos + 1
+        elsif (table[b2] & MASK_TAG_START) == 0
+          gt = str.byteindex(">", pos)
+          if gt
+            cmt = str.byteslice(pos, gt - pos)
+            cmt = cmt.gsub("\0", "\uFFFD") if cmt.byteindex("\0")
+            cmt = normalize_cr(cmt) if cmt.byteindex("\r")
+            @handler.comment(cmt)
+            return gt + 1
+          elsif eof
+            cmt = str.byteslice(pos, len - pos)
+            cmt = cmt.gsub("\0", "\uFFFD") if cmt.byteindex("\0")
+            cmt = normalize_cr(cmt) if cmt.byteindex("\r")
+            @handler.comment(cmt)
+            return len
+          else
+            return nil
+          end
+        end
         name_start = pos
 
         while pos < len && (table[str.getbyte(pos)] & MASK_TAG_CHAR) != 0
@@ -851,6 +909,7 @@ module Nokogiri
         return pos if name_len == 0
 
         closing_name = str.byteslice(name_start, name_len).downcase(:ascii)
+        closing_name = closing_name.gsub("\0", "\uFFFD") if closing_name.byteindex("\0")
         idx = @depth - 1
         while idx >= 0
           if @name_stack[idx] == closing_name
@@ -885,10 +944,18 @@ module Nokogiri
           if str.getbyte(pos + 3) == 45 # '<!--'
             close = str.byteindex("-->", pos + 4)
             if close
-              @handler.comment(str.byteslice(pos + 4, close - (pos + 4)))
+              cmt = str.byteslice(pos + 4, close - (pos + 4))
+              cmt = cmt.gsub("\0", "\uFFFD") if cmt.byteindex("\0")
+              cmt = normalize_cr(cmt) if cmt.byteindex("\r")
+              @handler.comment(cmt)
               return close + 3
             elsif eof
               @handler.error("Comment not terminated")
+              cmt = str.byteslice(pos + 4, len - (pos + 4))
+              cmt = cmt.gsub("\0", "\uFFFD") if cmt.byteindex("\0")
+              cmt = normalize_cr(cmt) if cmt.byteindex("\r")
+              cmt = cmt.sub(/--?\z/, "")
+              @handler.comment(cmt)
               return len
             else
               return nil
@@ -912,10 +979,16 @@ module Nokogiri
         # Bogus comment (including <!>, <!foo>, <![CDATA[...): per libxml2 >= 2.14, emit as comment up to '>'
         gt = str.byteindex(">", pos + 2)
         if gt
-          @handler.comment(str.byteslice(pos + 2, gt - (pos + 2)))
+          cmt = str.byteslice(pos + 2, gt - (pos + 2))
+          cmt = cmt.gsub("\0", "\uFFFD") if cmt.byteindex("\0")
+          cmt = normalize_cr(cmt) if cmt.byteindex("\r")
+          @handler.comment(cmt)
           gt + 1
         elsif eof
-          @handler.comment(str.byteslice(pos + 2, len - (pos + 2)))
+          cmt = str.byteslice(pos + 2, len - (pos + 2))
+          cmt = cmt.gsub("\0", "\uFFFD") if cmt.byteindex("\0")
+          cmt = normalize_cr(cmt) if cmt.byteindex("\r")
+          @handler.comment(cmt)
           len
         else
           nil

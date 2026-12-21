@@ -29,18 +29,10 @@ module Nokogiri
 
       def read_and_encode(string, encoding)
         if string.respond_to?(:read)
-          if encoding.nil?
-            string = string.read
-          elsif defined?(StringIO) && string.is_a?(StringIO)
-            string = string.read
-            string.force_encoding(encoding)
+          string = if encoding.nil?
+            string.read
           else
-            begin
-              string = string.read(encoding: encoding)
-            rescue ArgumentError
-              string = string.read
-              string.force_encoding(encoding)
-            end
+            string.read(encoding: encoding)
           end
         else
           string = string.to_s

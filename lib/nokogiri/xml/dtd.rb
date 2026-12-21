@@ -121,6 +121,10 @@ module Nokogiri
         @elem_attrs
       end
 
+      def _has_declarations?
+        !@entities.empty? || !@param_entities.empty? || !@elements.empty? || !@notations.empty? || !@elem_attrs.empty?
+      end
+
       def notations
         @notations.dup
       end

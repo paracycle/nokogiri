@@ -106,6 +106,12 @@ module Nokogiri
         end
       end
 
+      def at_css(*args)
+        if @first_child
+          children.at_css(*args)
+        end
+      end
+
       def search(*rules)
         rules, handler, ns, binds = extract_params(rules)
 

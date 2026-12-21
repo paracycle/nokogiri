@@ -16,6 +16,7 @@ module Nokogiri
           string.getbyte(1) == 0xBB && string.getbyte(2) == 0xBF
         string = string.byteslice(3, string.bytesize - 3)
       end
+      string = string.scrub("\uFFFD") if string && !string.valid_encoding?
       Nokogiri::Pure::Html5::TreeBuilder._parse_document_fast(
         string,
         url,
@@ -36,6 +37,7 @@ module Nokogiri
           string.getbyte(1) == 0xBB && string.getbyte(2) == 0xBF
         string = string.byteslice(3, string.bytesize - 3)
       end
+      string = string.scrub("\uFFFD") if string && !string.valid_encoding?
       Nokogiri::Pure::Html5::TreeBuilder._parse_fragment_fast(
         fragment,
         string,

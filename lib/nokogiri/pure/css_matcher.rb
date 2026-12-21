@@ -22,6 +22,8 @@ module Nokogiri
       COMB_CHILD      = 2
       COMB_ADJACENT   = 3
       COMB_SIBLING    = 4
+      PREFIX_CHILD_DESC = 5
+      PREFIX_SIB_TREE   = 6
 
       # Namespace matching modes
       NS_ANY  = 0 # Ignore namespace (HTML5 unprefixed, or * wildcard)
@@ -188,22 +190,30 @@ module Nokogiri
         private
 
         def _compute_prefixless(selectors)
-          first = _leftmost_prefixless(selectors[0])
-          return COMB_NONE if first == COMB_NONE
-
+          first = _prefixless_kind(selectors[0])
           i = 1
           len = selectors.length
           while i < len
-            return -1 if _leftmost_prefixless(selectors[i]) != first
+            return -1 if _prefixless_kind(selectors[i]) != first
             i += 1
           end
           first
         end
 
-        def _leftmost_prefixless(comp)
-          cur = comp
+        def _prefixless_kind(comp)
+          prev = comp.prev
+          return comp.combinator if prev.nil?
+
+          cur = prev
           cur = cur.prev while cur.prev
-          cur.combinator
+          lcomb = cur.combinator
+          if lcomb == COMB_NONE
+            COMB_NONE
+          elsif lcomb == COMB_CHILD
+            PREFIX_CHILD_DESC
+          else
+            PREFIX_SIB_TREE
+          end
         end
       end
 
@@ -681,56 +691,67 @@ module Nokogiri
         def exec_match_all(scope_root, plan, include_self)
           out = []
 
-          # Prefixless combinators (> a, + a, ~ a) walk only the relevant axis!
+          # Prefixless combinators (> a, + a, ~ a, > a b, + a b, ~ a b, mixed comma)
           pcomb = plan.prefixless_comb
-          if pcomb == COMB_CHILD
-            c = scope_root._first_child
-            single = plan.single
-            sels = plan.selectors
-            while c
-              if c._node_type == ELEMENT_NODE
+          if pcomb != COMB_NONE
+            if pcomb == COMB_CHILD
+              c = scope_root._first_child
+              single = plan.single
+              sels = plan.selectors
+              while c
+                if c._node_type == ELEMENT_NODE
+                  if single
+                    out << c if match_chain?(c, single, scope_root, include_self)
+                  else
+                    out << c if match_any_selector?(c, sels, scope_root, include_self)
+                  end
+                end
+                c = c._next_sibling
+              end
+              return out
+            elsif pcomb == COMB_ADJACENT
+              c = scope_root._next_sibling
+              while c && c._node_type != ELEMENT_NODE
+                c = c._next_sibling
+              end
+              if c
+                single = plan.single
                 if single
                   out << c if match_chain?(c, single, scope_root, include_self)
                 else
-                  out << c if match_any_selector?(c, sels, scope_root, include_self)
+                  out << c if match_any_selector?(c, plan.selectors, scope_root, include_self)
                 end
               end
-              c = c._next_sibling
-            end
-            return out
-          elsif pcomb == COMB_ADJACENT
-            c = scope_root._next_sibling
-            while c && c._node_type != ELEMENT_NODE
-              c = c._next_sibling
-            end
-            if c
+              return out
+            elsif pcomb == COMB_SIBLING
+              c = scope_root._next_sibling
+              single = plan.single
+              sels = plan.selectors
+              while c
+                if c._node_type == ELEMENT_NODE
+                  if single
+                    out << c if match_chain?(c, single, scope_root, include_self)
+                  else
+                    out << c if match_any_selector?(c, sels, scope_root, include_self)
+                  end
+                end
+                c = c._next_sibling
+              end
+              return out
+            elsif pcomb == PREFIX_CHILD_DESC
               single = plan.single
               if single
-                out << c if match_chain?(c, single, scope_root, include_self)
+                _scan_single_chain_all(scope_root, single, false, out)
               else
-                out << c if match_any_selector?(c, plan.selectors, scope_root, include_self)
+                _scan_multi_chain_all(scope_root, plan.selectors, false, out)
               end
+              return out
+            elsif pcomb == PREFIX_SIB_TREE
+              _scan_sib_tree_all(scope_root, plan, out)
+              return out
+            else
+              return _exec_mixed_all(scope_root, plan, include_self)
             end
-            return out
-          elsif pcomb == COMB_SIBLING
-            c = scope_root._next_sibling
-            single = plan.single
-            sels = plan.selectors
-            while c
-              if c._node_type == ELEMENT_NODE
-                if single
-                  out << c if match_chain?(c, single, scope_root, include_self)
-                else
-                  out << c if match_any_selector?(c, sels, scope_root, include_self)
-                end
-              end
-              c = c._next_sibling
-            end
-            return out
-          elsif pcomb == -1
-            # Mixed comma list containing a prefixless combinator -> handle each branch via XPath?
-            # Actually if mixed, fall back cleanly on compile or handle here; check descendants + siblings
-            return _exec_mixed_all(scope_root, plan, include_self)
           end
 
           # Ultra-tight specialized preorder scans for single tag / .class / #id / *
@@ -761,47 +782,55 @@ module Nokogiri
 
         def exec_match_first(scope_root, plan, include_self)
           pcomb = plan.prefixless_comb
-          if pcomb == COMB_CHILD
-            c = scope_root._first_child
-            single = plan.single
-            sels = plan.selectors
-            while c
-              if c._node_type == ELEMENT_NODE
-                if single
-                  return c if match_chain?(c, single, scope_root, include_self)
-                else
-                  return c if match_any_selector?(c, sels, scope_root, include_self)
+          if pcomb != COMB_NONE
+            if pcomb == COMB_CHILD
+              c = scope_root._first_child
+              single = plan.single
+              sels = plan.selectors
+              while c
+                if c._node_type == ELEMENT_NODE
+                  if single
+                    return c if match_chain?(c, single, scope_root, include_self)
+                  else
+                    return c if match_any_selector?(c, sels, scope_root, include_self)
+                  end
                 end
+                c = c._next_sibling
               end
-              c = c._next_sibling
-            end
-            return nil
-          elsif pcomb == COMB_ADJACENT
-            c = scope_root._next_sibling
-            c = c._next_sibling while c && c._node_type != ELEMENT_NODE
-            return nil unless c
-            single = plan.single
-            if single
-              return c if match_chain?(c, single, scope_root, include_self)
+              return nil
+            elsif pcomb == COMB_ADJACENT
+              c = scope_root._next_sibling
+              c = c._next_sibling while c && c._node_type != ELEMENT_NODE
+              return nil unless c
+              single = plan.single
+              if single
+                return c if match_chain?(c, single, scope_root, include_self)
+              else
+                return c if match_any_selector?(c, plan.selectors, scope_root, include_self)
+              end
+              return nil
+            elsif pcomb == COMB_SIBLING
+              c = scope_root._next_sibling
+              single = plan.single
+              sels = plan.selectors
+              while c
+                if c._node_type == ELEMENT_NODE
+                  if single
+                    return c if match_chain?(c, single, scope_root, include_self)
+                  else
+                    return c if match_any_selector?(c, sels, scope_root, include_self)
+                  end
+                end
+                c = c._next_sibling
+              end
+              return nil
+            elsif pcomb == PREFIX_CHILD_DESC
+              return _scan_descendants_first(scope_root, plan)
+            elsif pcomb == PREFIX_SIB_TREE
+              return _scan_sib_tree_first(scope_root, plan)
             else
-              return c if match_any_selector?(c, plan.selectors, scope_root, include_self)
+              return _exec_mixed_all(scope_root, plan, include_self)[0]
             end
-            return nil
-          elsif pcomb == COMB_SIBLING
-            c = scope_root._next_sibling
-            single = plan.single
-            sels = plan.selectors
-            while c
-              if c._node_type == ELEMENT_NODE
-                if single
-                  return c if match_chain?(c, single, scope_root, include_self)
-                else
-                  return c if match_any_selector?(c, sels, scope_root, include_self)
-                end
-              end
-              c = c._next_sibling
-            end
-            return nil
           end
 
           single = plan.single
@@ -1101,6 +1130,181 @@ module Nokogiri
               end
             end
           end
+        end
+
+        def _scan_descendants_first(scope_root, plan)
+          single = plan.single
+          sels = plan.selectors
+          cur = scope_root._first_child
+          depth = 0
+          while cur
+            if cur._node_type == ELEMENT_NODE
+              if single
+                return cur if match_chain?(cur, single, scope_root, false)
+              else
+                return cur if match_any_selector?(cur, sels, scope_root, false)
+              end
+              if (child = cur._first_child)
+                cur = child
+                depth += 1
+                next
+              end
+            end
+
+            sib = cur._next_sibling
+            if sib
+              cur = sib
+            else
+              while true
+                return nil if depth == 0
+                cur = cur._parent
+                depth -= 1
+                sib = cur._next_sibling
+                if sib
+                  cur = sib
+                  break
+                end
+              end
+            end
+          end
+          nil
+        end
+
+        def _scan_sib_tree_all(scope_root, plan, out)
+          single = plan.single
+          sels = plan.selectors
+          sib = scope_root._next_sibling
+          while sib
+            if sib._node_type == ELEMENT_NODE
+              if single
+                out << sib if match_chain?(sib, single, scope_root, false)
+                _scan_subtree_single_with_scope(sib, single, scope_root, out)
+              else
+                out << sib if match_any_selector?(sib, sels, scope_root, false)
+                _scan_subtree_multi_with_scope(sib, sels, scope_root, out)
+              end
+            end
+            sib = sib._next_sibling
+          end
+        end
+
+        def _scan_subtree_single_with_scope(root, single, scope_root, out)
+          has_tag = (single.cond_mask & MASK_TAG) != 0
+          tag  = single.tag
+          tlen = single.tag_len
+          tb0  = single.tag_b0
+          cur = root._first_child
+          depth = 0
+          while cur
+            if cur._node_type == ELEMENT_NODE
+              if !has_tag || ((nm = cur._name).equal?(tag) || (nm.bytesize == tlen && nm.getbyte(0) == tb0 && nm == tag))
+                out << cur if match_chain?(cur, single, scope_root, false)
+              end
+              if (child = cur._first_child)
+                cur = child
+                depth += 1
+                next
+              end
+            end
+
+            sib = cur._next_sibling
+            if sib
+              cur = sib
+            else
+              while true
+                return if depth == 0
+                cur = cur._parent
+                depth -= 1
+                sib = cur._next_sibling
+                if sib
+                  cur = sib
+                  break
+                end
+              end
+            end
+          end
+        end
+
+        def _scan_subtree_multi_with_scope(root, sels, scope_root, out)
+          cur = root._first_child
+          depth = 0
+          while cur
+            if cur._node_type == ELEMENT_NODE
+              out << cur if match_any_selector?(cur, sels, scope_root, false)
+              if (child = cur._first_child)
+                cur = child
+                depth += 1
+                next
+              end
+            end
+
+            sib = cur._next_sibling
+            if sib
+              cur = sib
+            else
+              while true
+                return if depth == 0
+                cur = cur._parent
+                depth -= 1
+                sib = cur._next_sibling
+                if sib
+                  cur = sib
+                  break
+                end
+              end
+            end
+          end
+        end
+
+        def _scan_sib_tree_first(scope_root, plan)
+          single = plan.single
+          sels = plan.selectors
+          sib = scope_root._next_sibling
+          while sib
+            if sib._node_type == ELEMENT_NODE
+              if single
+                return sib if match_chain?(sib, single, scope_root, false)
+              else
+                return sib if match_any_selector?(sib, sels, scope_root, false)
+              end
+
+              cur = sib._first_child
+              depth = 0
+              while cur
+                if cur._node_type == ELEMENT_NODE
+                  if single
+                    return cur if match_chain?(cur, single, scope_root, false)
+                  else
+                    return cur if match_any_selector?(cur, sels, scope_root, false)
+                  end
+                  if (child = cur._first_child)
+                    cur = child
+                    depth += 1
+                    next
+                  end
+                end
+
+                nxt = cur._next_sibling
+                if nxt
+                  cur = nxt
+                else
+                  while true
+                    break if depth == 0
+                    cur = cur._parent
+                    depth -= 1
+                    nxt = cur._next_sibling
+                    if nxt
+                      cur = nxt
+                      break
+                    end
+                  end
+                  break if depth == 0 && nxt.nil?
+                end
+              end
+            end
+            sib = sib._next_sibling
+          end
+          nil
         end
 
         def _exec_mixed_all(scope_root, plan, include_self)
@@ -1541,7 +1745,7 @@ module Nokogiri
                   c = c._next_sibling
                 end
               else
-                return true if _has_descendant_match?(el, comp)
+                return true if _has_descendant_match?(el, comp, el)
               end
             elsif lcomb == COMB_ADJACENT
               if cur.equal?(comp)
@@ -1549,9 +1753,7 @@ module Nokogiri
                 c = c._next_sibling while c && c._node_type != ELEMENT_NODE
                 return true if c && match_chain?(c, comp, el, false)
               else
-                c = el._next_sibling
-                c = c._next_sibling while c && c._node_type != ELEMENT_NODE
-                return true if c && _has_descendant_match?(c, comp)
+                return true if _has_sib_tree_match?(el, comp)
               end
             elsif lcomb == COMB_SIBLING
               if cur.equal?(comp)
@@ -1561,23 +1763,29 @@ module Nokogiri
                   c = c._next_sibling
                 end
               else
-                c = el._next_sibling
-                while c
-                  if c._node_type == ELEMENT_NODE
-                    return true if match_chain?(c, comp, el, false) || _has_descendant_match?(c, comp)
-                  end
-                  c = c._next_sibling
-                end
+                return true if _has_sib_tree_match?(el, comp)
               end
             else
-              return true if _has_descendant_match?(el, comp)
+              return true if _has_descendant_match?(el, comp, el)
             end
             i += 1
           end
           false
         end
 
-        def _has_descendant_match?(root, comp)
+        def _has_sib_tree_match?(el, comp)
+          sib = el._next_sibling
+          while sib
+            if sib._node_type == ELEMENT_NODE
+              return true if match_chain?(sib, comp, el, false)
+              return true if _has_descendant_match?(sib, comp, el)
+            end
+            sib = sib._next_sibling
+          end
+          false
+        end
+
+        def _has_descendant_match?(root, comp, scope_root)
           has_tag = (comp.cond_mask & MASK_TAG) != 0
           tag  = comp.tag
           tlen = comp.tag_len
@@ -1587,7 +1795,7 @@ module Nokogiri
           while cur
             if cur._node_type == ELEMENT_NODE
               if !has_tag || ((nm = cur._name).bytesize == tlen && nm.getbyte(0) == tb0 && nm == tag)
-                return true if match_chain?(cur, comp, root, false)
+                return true if match_chain?(cur, comp, scope_root, false)
               end
               if (child = cur._first_child)
                 cur = child

@@ -113,7 +113,7 @@ module Nokogiri
         while @cur && @cur[0] == :COMMA
           advance
           advance if @cur && @cur[0] == :S
-          list << parse_one_selector
+          list << parse_simple_selector_1toN
         end
 
         list

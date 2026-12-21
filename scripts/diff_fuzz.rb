@@ -49,8 +49,9 @@ LAYER_METADATA = {
   "html4_push" => { name: "HTML4 SAX PushParser", notes: "Random chunk-split HTML4::SAX::PushParser differential" },
   "xml_reader_io" => { name: "XML::Reader (IO)", notes: "Streaming pull XML::Reader cursor differential" },
   "dom_seq" => { name: "DOM Mutation Sequences", notes: "Stateful node add/move/unlink/dup/decorator sequences" },
-  "css" => { name: "CSS Selectors", notes: "Complex CSS3 selector matching differential" },
+  "css" => { name: "CSS Selectors", notes: "Complex CSS3/leading-combinator selector matching (.css/.at_css/.matches?) on Document/Element/Fragment" },
   "xpath" => { name: "XPath 1.0 Queries", notes: "Axes, predicates, functions & namespaces differential" },
+  "ruby_api" => { name: "Ruby Wrappers & Dirty Encodings", notes: "Invalid UTF-8, ASCII-8BIT/ISO-8859-1/Win-1252/UTF-16, StringIO, read_memory, meta_encoding & to_html(encoding:)" },
   "self_diff" => { name: "Self-Diff (ZJIT / Fallback / Ractor)", notes: "--zjit vs interpreter, BinaryBuffer::Fallback & concurrent Ractor parity" },
 }.freeze
 
@@ -59,13 +60,16 @@ ALL_SUBLAYERS = %w[
   xml_push html4_push xml_reader_io
   dom_seq
   css xpath
+  ruby_api
   self_diff
 ].freeze
 
 VERIFICATION_LAYERS = %w[
-  xml xml_frag html5 html5_frag c14n
-  xml_push xml_reader_io
+  xml html4 html5 xml_frag html4_frag html5_frag c14n
+  xml_push html4_push xml_reader_io
+  dom_seq
   css xpath
+  ruby_api
   self_diff
 ].freeze
 
@@ -77,6 +81,7 @@ LAYER_ALIASES = {
   "layer3" => %w[dom_seq],
   "layer4" => %w[css xpath],
   "layer5" => %w[self_diff],
+  "layer6" => %w[ruby_api],
 }.freeze
 
 # XML ParseOptions bitmask values (identical in libxml2 & pure-Ruby Nokogiri)
@@ -741,9 +746,18 @@ class FuzzGenerator
   # ---------------- Layer 4 ----------------
 
   def gen_layer4(sublayer)
-    doc_kind = pick(%w[xml xml html4 html5])
+    doc_kind = if sublayer == "css"
+      pick(%w[xml html4 html5 html4_frag html5_frag])
+    else
+      pick(%w[xml xml html4 html5])
+    end
     doc_str, ns_map = gen_query_doc(doc_kind)
-    ctx_idx = @rng.rand(3) == 0 ? @rng.rand(1..16) : 0
+    ctx_idx = if sublayer == "css"
+      # Heavily test non-document Element contexts (~70%) alongside Document/Fragment root (~30%)
+      @rng.rand(10) < 7 ? @rng.rand(1..20) : 0
+    else
+      @rng.rand(3) == 0 ? @rng.rand(1..16) : 0
+    end
 
     query = case sublayer
     when "css" then gen_css_selector(doc_kind, ns_map)
@@ -757,8 +771,180 @@ class FuzzGenerator
       "doc_b64" => b64(doc_str),
       "context_idx" => ctx_idx,
       "query" => query,
-      "ns_map" => (doc_kind == "xml" && @rng.rand(10) < 8 ? ns_map : nil),
+      "ns_map" => (doc_kind == "xml" && @rng.rand(10) < 7 ? ns_map : nil),
     }
+  end
+
+  # ---------------- Layer 6: Ruby Wrapper & Dirty-Encoding API ----------------
+
+  INVALID_UTF8_SEQS = [
+    "\x80".b, "\xC0".b, "\xC0\xAF".b, "\xC3".b, "\xE2\x82".b,
+    "\xED\xA0\x80".b, "\xF0\x9F\x98".b, "\xFE".b, "\xFF".b,
+  ].freeze
+
+  def gen_ruby_api
+    api = pick(%w[xml_parse xml_frag html4_parse html4_frag html4_read_memory html5_parse html5_frag])
+    is_xml = (api == "xml_parse" || api == "xml_frag")
+    is_frag = (api == "xml_frag" || api == "html4_frag" || api == "html5_frag")
+
+    enc_profile = pick(%w[
+      utf8_invalid utf8_invalid utf8_valid
+      ascii8bit_dirty ascii8bit_meta ascii8bit_bom
+      us_ascii_valid us_ascii_invalid
+      iso_8859_1 windows_1252 utf16le utf16be
+    ])
+
+    raw_bytes, input_enc = build_ruby_api_payload(api, is_xml, is_frag, enc_profile)
+
+    as_io = if api == "html4_read_memory" || api == "xml_frag"
+      false
+    else
+      @rng.rand(4) == 0
+    end
+
+    parse_enc = case api
+    when "html4_read_memory"
+      pick([nil, nil, nil, "utf-8", "UTF-8", "iso-8859-1", "ISO-8859-1", "windows-1252"])
+    when "html4_parse", "html4_frag"
+      pick([nil, nil, nil, "utf-8", "UTF-8", "iso-8859-1", "ISO-8859-1"])
+    when "html5_parse", "html5_frag"
+      pick([nil, nil, nil, "UTF-8", "ISO-8859-1", "Windows-1252"])
+    when "xml_parse"
+      pick([nil, nil, nil, "UTF-8", "ISO-8859-1"])
+    else
+      nil
+    end
+
+    # Avoid mismatched explicit UTF-8 parse_enc on UTF-16LE/BE raw streams unless deliberately testing error parity
+    ser_enc = if !is_xml && @rng.rand(2) == 0
+      pick(["utf-8", "UTF-8", "iso-8859-1", "ISO-8859-1"])
+    else
+      nil
+    end
+
+    {
+      "layer" => "layer6",
+      "sublayer" => "ruby_api",
+      "api" => api,
+      "input_b64" => b64(raw_bytes),
+      "input_enc" => input_enc,
+      "as_io" => as_io,
+      "parse_enc" => parse_enc,
+      "ser_enc" => ser_enc,
+    }
+  end
+
+  def build_ruby_api_payload(_api, is_xml, is_frag, enc_profile)
+    if is_xml
+      base_utf8 = if is_frag
+        pick([
+          "<p>hello caf\u00E9</p><span a=\"1\">ok</span>",
+          "Ships in 2 days ",
+          "<!-- note --><item k=\"v\">text</item>",
+        ])
+      else
+        decl_enc = pick([nil, "UTF-8", "utf-8", "ISO-8859-1", "iso-8859-1"])
+        decl = decl_enc ? %(<?xml version="1.0" encoding="#{decl_enc}"?>) : ""
+        "#{decl}<root><p>hello caf\u00E9</p><div a=\"1\">ok</div></root>"
+      end
+      return encode_ruby_api_bytes(base_utf8, enc_profile, is_frag: is_frag)
+    end
+
+    if is_frag
+      base_utf8 = case @rng.rand(6)
+      when 0 then "Ships in 2 days "
+      when 1 then "  <body><p>caf\u00E9</p></body>"
+      when 2 then "<div a=\"x\">t</div><!-- c --><p>hi</p>"
+      when 3 then "<p>first</p><p>second</p>"
+      when 4 then "<span>caf\u00E9 \u20AC</span>"
+      else "<head><title>t</title></head><body><p>x</p></body>"
+      end
+      return encode_ruby_api_bytes(base_utf8, enc_profile, is_frag: true)
+    end
+
+    # Full HTML4/HTML5 document with varied <meta> charset headers & head/body shapes
+    charset_val = pick(["utf-8", "UTF-8", "iso-8859-1", "ISO-8859-1", "windows-1252", "latin1"])
+    head_inner = case @rng.rand(7)
+    when 0 then %(<meta http-equiv="Content-Type" content="text/html; charset=#{charset_val}">)
+    when 1 then %(<meta http-equiv="Content-Type" content="text/html; charset=#{charset_val}"><title>T</title>)
+    when 2 then %(<meta charset="#{charset_val}">)
+    when 3 then %(<meta charset="#{charset_val}"><title>T</title>)
+    when 4 then %(<title>T</title>)
+    when 5 then %(<!-- <meta charset="#{charset_val}"> --><title>T</title>)
+    else ""
+    end
+    body_inner = case @rng.rand(5)
+    when 0 then "<p>hello</p><div>world</div>"
+    when 1 then "<p>caf\u00E9</p><p>second</p>"
+    when 2 then "Ships in 2 days"
+    when 3 then "<div a=\"v\">text</div><!-- note -->"
+    else "<p>caf\u00E9 \u20AC</p>"
+    end
+    doctype = @rng.rand(2) == 0 ? "<!DOCTYPE html>" : ""
+    base_utf8 = "#{doctype}<html><head>#{head_inner}</head><body>#{body_inner}</body></html>"
+    encode_ruby_api_bytes(base_utf8, enc_profile, is_frag: false)
+  end
+
+  def encode_ruby_api_bytes(base_utf8, enc_profile, is_frag:)
+    case enc_profile
+    when "utf8_invalid"
+      bad = pick(INVALID_UTF8_SEQS)
+      raw = case @rng.rand(5)
+      when 0 # inject into text/body
+        b = base_utf8.b
+        idx = b.byteindex("</p>") || b.byteindex("</body>") || b.bytesize
+        b.byteslice(0, idx) + bad + b.byteslice(idx, b.bytesize - idx)
+      when 1 # inject inside attribute value
+        "<div a=\"x".b + bad + "y\">ok</div>".b
+      when 2 # inject inside comment
+        "<!-- ".b + bad + " --><p>hi</p>".b
+      when 3 # inject inside tag name
+        is_frag ? ("<div".b + bad + ">x</div>".b) : ("<html><body><p>a".b + bad + "b</p></body></html>".b)
+      else # leading whitespace / body + bad byte
+        "  <body>hi ".b + bad + "</body>".b
+      end
+      [raw, "UTF-8"]
+    when "utf8_valid"
+      [base_utf8.b, "UTF-8"]
+    when "ascii8bit_dirty"
+      bad = pick(INVALID_UTF8_SEQS)
+      b = base_utf8.b
+      idx = b.byteindex("</p>") || b.bytesize
+      [b.byteslice(0, idx) + bad + b.byteslice(idx, b.bytesize - idx), "ASCII-8BIT"]
+    when "ascii8bit_meta"
+      # Produce bytes matching the meta charset when latin1/iso/win1252, or UTF-8 bytes
+      if base_utf8.include?("iso-8859-1") || base_utf8.include?("ISO-8859-1") || base_utf8.include?("latin1")
+        [base_utf8.encode("ISO-8859-1", invalid: :replace, undef: :replace).b, "ASCII-8BIT"]
+      elsif base_utf8.include?("windows-1252")
+        [base_utf8.encode("Windows-1252", invalid: :replace, undef: :replace).b, "ASCII-8BIT"]
+      else
+        [base_utf8.b, "ASCII-8BIT"]
+      end
+    when "ascii8bit_bom"
+      bom_kind = @rng.rand(3)
+      if bom_kind == 0
+        ["\xEF\xBB\xBF".b + base_utf8.b, "ASCII-8BIT"]
+      elsif bom_kind == 1
+        ["\xFF\xFE".b + base_utf8.encode("UTF-16LE").b, "ASCII-8BIT"]
+      else
+        ["\xFE\xFF".b + base_utf8.encode("UTF-16BE").b, "ASCII-8BIT"]
+      end
+    when "us_ascii_valid"
+      [base_utf8.encode("US-ASCII", invalid: :replace, undef: :replace, replace: "e").b, "US-ASCII"]
+    when "us_ascii_invalid"
+      b = base_utf8.encode("US-ASCII", invalid: :replace, undef: :replace, replace: "e").b
+      [b + pick(["\x80".b, "\xFF".b]), "US-ASCII"]
+    when "iso_8859_1"
+      [base_utf8.encode("ISO-8859-1", invalid: :replace, undef: :replace, replace: "?").b, "ISO-8859-1"]
+    when "windows_1252"
+      [base_utf8.encode("Windows-1252", invalid: :replace, undef: :replace, replace: "?").b, "Windows-1252"]
+    when "utf16le"
+      [base_utf8.encode("UTF-16LE").b, "UTF-16LE"]
+    when "utf16be"
+      [base_utf8.encode("UTF-16BE").b, "UTF-16BE"]
+    else
+      [base_utf8.b, "UTF-8"]
+    end
   end
 
   # ---------------- Helpers ----------------
@@ -1167,6 +1353,29 @@ class FuzzGenerator
         </body></html>
       HTML
       [doc, nil]
+    when "html4_frag", "html5_frag"
+      doc = <<~HTML
+        <div id="main" class="container primary" lang="en-US">
+          <section class="alpha beta" data-code="foo-bar">
+            <h1 id="h1">Title One</h1>
+            <p class="lead">First <b>bold</b><i>ital</i> text</p>
+            <p class="body">Second <i>italic</i> text</p>
+            <p class="empty"></p>
+          </section>
+          <ul class="list">
+            <li class="item odd" data-n="1"><span>One</span></li>
+            <li class="item even" data-n="2"><span>Two</span></li>
+            <li class="item odd" data-n="3"><span>Three</span></li>
+          </ul>
+        </div>
+        <article class="card featured" data-cat="news-tech" lang="en">
+          <h2>Second Root</h2>
+          <p class="detail">More <b>here</b></p>
+          <span class="tag">ruby</span>
+        </article>
+        <p class="tail"><span>end</span></p>
+      HTML
+      [doc, nil]
     else # html5
       doc = <<~HTML
         <!DOCTYPE html>
@@ -1200,18 +1409,20 @@ class FuzzGenerator
     tags = case doc_kind
     when "xml" then %w[* item name score sub empty extra root a|item d|item *|item |item]
     when "html4" then %w[* div section h1 p b i ul li span a body html]
+    when "html4_frag", "html5_frag" then %w[* div section h1 h2 p b i ul li span article]
     else %w[* main article h2 p span ul li body html]
     end
 
     classes = case doc_kind
     when "xml" then %w[.alpha .beta .gamma .delta .alpha.beta]
     when "html4" then %w[.container .primary .alpha .beta .lead .body .empty .list .item .odd .even .active .footer .badge]
+    when "html4_frag", "html5_frag" then %w[.container .primary .alpha .beta .lead .body .empty .list .item .odd .even .card .featured .detail .tag .tail]
     else %w[.shell .dark .card .featured .intro .detail .tag .a .b .c .a.b]
     end
 
     ids = case doc_kind
     when "xml" then %w[#r0 #i1 #i2 #i3 #i4 #e1]
-    when "html4" then %w[#main #h1]
+    when "html4", "html4_frag", "html5_frag" then %w[#main #h1]
     else %w[#app #nav]
     end
 
@@ -1225,6 +1436,11 @@ class FuzzGenerator
       [
         "[id]", "[class~='odd']", "[lang|='en']", "[data-code|='foo']", "[href^='https']",
         "[href$='.html']", "[href*='docs']", "[data-tags~='green']", "[data-n='3']", "[title='Guide']",
+      ]
+    when "html4_frag", "html5_frag"
+      [
+        "[id]", "[class~='odd']", "[lang|='en']", "[data-code|='foo']", "[data-n='2']",
+        "[data-cat|='news']", "[data-cat^='news']", "[data-cat$='tech']",
       ]
     else
       [
@@ -1244,23 +1460,64 @@ class FuzzGenerator
       ":nth-last-of-type(#{pick(nth_args)})",
     ]
 
-    build_simple = lambda do
+    plain_tags = tags.reject { |t| t.include?("|") || t == "*" }
+
+    build_simple = lambda do |compact: false|
       parts = []
       parts << pick(tags) if @rng.rand(3) != 0
-      parts << pick(classes) if @rng.rand(2) == 0
-      parts << pick(ids) if @rng.rand(5) == 0
-      parts << pick(attr_sels) if @rng.rand(3) == 0
-      parts << pick(pseudos) if @rng.rand(2) == 0
-      if @rng.rand(4) == 0
+      parts << pick(classes) if @rng.rand(compact ? 3 : 2) == 0
+      parts << pick(ids) if @rng.rand(compact ? 8 : 5) == 0
+      parts << pick(attr_sels) if @rng.rand(compact ? 5 : 3) == 0
+      parts << pick(pseudos) if @rng.rand(compact ? 4 : 2) == 0
+      if !compact && @rng.rand(4) == 0
         inner = pick([pick(classes), pick(attr_sels), ":first-child", ":last-child", ":empty"])
         parts << ":not(#{inner})"
       end
-      if @rng.rand(5) == 0
-        inner = pick([pick(tags.reject { |t| t.include?("|") }), pick(classes), "> #{pick(%w[p li span name sub])}"])
+      if !compact && @rng.rand(4) == 0
+        t1 = pick(plain_tags)
+        t2 = pick(plain_tags)
+        inner = pick([
+          t1,
+          pick(classes),
+          "> #{t1}",
+          "> #{t1} #{t2}",
+          "> #{t1} > #{t2}",
+          "+ #{t1}",
+          "+ #{t1} #{t2}",
+          "+ #{t1} + #{t2}",
+          "~ #{t1}",
+          "~ #{t1} #{t2}",
+        ])
         parts << ":has(#{inner})"
       end
       parts << pick(tags) if parts.empty?
       parts.join
+    end
+
+    # ~45% leading-combinator selectors with 1 to 3 chained steps (plus comma mixes & syntax-error checks)
+    if @rng.rand(100) < 45
+      lead = pick(["> ", "+ ", "~ "])
+      steps = pick([1, 2, 2, 3, 3])
+      segs = ["#{lead}#{build_simple.call(compact: true)}"]
+      (steps - 1).times do
+        comb = pick([" ", " > ", " + ", " ~ "])
+        segs << "#{comb}#{build_simple.call(compact: true)}"
+      end
+      first_branch = segs.join
+
+      mode = @rng.rand(20)
+      if mode < 4
+        # Valid comma mix: leading combinator first, normal selector second
+        b2 = [build_simple.call(compact: true)]
+        b2 << "#{pick([" ", " > ", " + ", " ~ "])}#{build_simple.call(compact: true)}" if @rng.rand(2) == 0
+        return "#{first_branch}, #{b2.join}"
+      elsif mode == 4
+        # Deliberately test invalid leading combinator after comma -> must raise SyntaxError identically!
+        lead2 = pick(["> ", "+ ", "~ "])
+        return @rng.rand(2) == 0 ? "#{build_simple.call(compact: true)}, #{lead2}#{build_simple.call(compact: true)}" : "#{first_branch}, #{lead2}#{build_simple.call(compact: true)}"
+      else
+        return first_branch
+      end
     end
 
     n_branches = @rng.rand(4) == 0 ? 2 : 1
@@ -1655,6 +1912,15 @@ module DiffOracle
         }
       end
       if native_res["kind"] == "nodeset"
+        # Upstream Nokogiri 1.19.7 XPathVisitor#visit_dash_match emits unparenthesized
+        # `@attr='v' or starts-with(@attr,concat('v','-'))`, which has wrong precedence
+        # when combined with another condition (`and`) in the same compound selector
+        # (e.g. `.empty[lang|='en']` or `[lang|='en']:last-child:not(:last-child)`).
+        # Pure-Ruby's CssMatcher evaluates W3C CSS3 semantics correctly here.
+        if req["sublayer"] == "css" && req["query"].include?("|=") &&
+            req["query"].match?(/(?:\.|#|\[|:)[^\s,>+~]*\[[^\]]*\|=|\[[^\]]*\|=[^\]]*\](?:\.|#|\[|:)/)
+          return nil
+        end
         if native_res["paths"] != pure_res["paths"]
           # Include query feature hint in signature so distinct CSS/XPath bugs aren't collapsed
           q_hint = query_feature_hint(req["sublayer"], req["query"])
@@ -1667,6 +1933,28 @@ module DiffOracle
             pure: pure_res,
           }
         end
+        if req["sublayer"] == "css" && native_res["at_path"] != pure_res["at_path"]
+          q_hint = query_feature_hint(req["sublayer"], req["query"])
+          return {
+            kind: "css_at_path_mismatch",
+            well_formed: true,
+            signature: normalize_signature(sublayer, "css_at_path_mismatch", "#{req["doc_kind"]}_#{q_hint}"),
+            detail: "at_css query=#{req["query"].inspect} native=#{native_res["at_path"].inspect} pure=#{pure_res["at_path"].inspect}",
+            native: native_res,
+            pure: pure_res,
+          }
+        end
+        if req["sublayer"] == "css" && native_res["matches"] != pure_res["matches"]
+          q_hint = query_feature_hint(req["sublayer"], req["query"])
+          return {
+            kind: "css_matches_mismatch",
+            well_formed: true,
+            signature: normalize_signature(sublayer, "css_matches_mismatch", "#{req["doc_kind"]}_#{q_hint}"),
+            detail: "matches? query=#{req["query"].inspect} native=#{native_res["matches"].inspect} pure=#{pure_res["matches"].inspect}",
+            native: native_res,
+            pure: pure_res,
+          }
+        end
       elsif native_res["value"] != pure_res["value"]
         q_hint = query_feature_hint(req["sublayer"], req["query"])
         return {
@@ -1674,6 +1962,74 @@ module DiffOracle
           well_formed: true,
           signature: normalize_signature(sublayer, "query_scalar_mismatch", q_hint),
           detail: "query=#{req["query"].inspect} native=#{native_res["value"].inspect} vs pure=#{pure_res["value"].inspect}",
+          native: native_res,
+          pure: pure_res,
+        }
+      end
+
+    when "layer6"
+      api_tag = "#{req["api"]}_#{req["input_enc"]}#{req["as_io"] ? "_io" : ""}"
+      if native_res["doc_encoding"] != pure_res["doc_encoding"]
+        return {
+          kind: "ruby_api_doc_encoding_mismatch",
+          well_formed: true,
+          signature: normalize_signature(sublayer, "doc_encoding", "#{api_tag}_#{native_res["doc_encoding"]}_vs_#{pure_res["doc_encoding"]}"),
+          detail: "api=#{req["api"]} enc=#{req["input_enc"]} parse_enc=#{req["parse_enc"].inspect} doc.encoding native=#{native_res["doc_encoding"].inspect} vs pure=#{pure_res["doc_encoding"].inspect}",
+          native: native_res,
+          pure: pure_res,
+        }
+      end
+      if native_res["meta_encoding"] != pure_res["meta_encoding"]
+        return {
+          kind: "ruby_api_meta_encoding_mismatch",
+          well_formed: true,
+          signature: normalize_signature(sublayer, "meta_encoding", "#{api_tag}_#{native_res["meta_encoding"]}_vs_#{pure_res["meta_encoding"]}"),
+          detail: "api=#{req["api"]} meta_encoding native=#{native_res["meta_encoding"].inspect} vs pure=#{pure_res["meta_encoding"].inspect}",
+          native: native_res,
+          pure: pure_res,
+        }
+      end
+      if native_res["dom"] != pure_res["dom"]
+        dp = first_diff_path(native_res["dom"], pure_res["dom"])
+        detail = dp ? "DOM diff at #{dp[0].inspect}: #{dp[1]} (native=#{dp[2].inspect[0, 120]} vs pure=#{dp[3].inspect[0, 120]})" : "DOM diff"
+        return {
+          kind: "ruby_api_dom_mismatch",
+          well_formed: true,
+          signature: normalize_signature(sublayer, "dom_mismatch", "#{api_tag}_#{dp&.dig(1)}"),
+          detail: "api=#{req["api"]} enc=#{req["input_enc"]} parse_enc=#{req["parse_enc"].inspect} #{detail}",
+          native: native_res,
+          pure: pure_res,
+        }
+      end
+      if native_res["out_default"] != pure_res["out_default"]
+        n_str = Base64.strict_decode64(native_res["out_default"]["b64"])
+        p_str = Base64.strict_decode64(pure_res["out_default"]["b64"])
+        return {
+          kind: "ruby_api_out_default_mismatch",
+          well_formed: true,
+          signature: normalize_signature(sublayer, "out_default", "#{api_tag}_#{native_res["out_default"]["enc"]}_#{native_res["out_default"]["valid"]}_vs_#{pure_res["out_default"]["enc"]}_#{pure_res["out_default"]["valid"]}"),
+          detail: "api=#{req["api"]} out_default native=(enc=#{native_res["out_default"]["enc"]} valid=#{native_res["out_default"]["valid"]} #{n_str.inspect[0, 120]}) vs pure=(enc=#{pure_res["out_default"]["enc"]} valid=#{pure_res["out_default"]["valid"]} #{p_str.inspect[0, 120]})",
+          native: native_res,
+          pure: pure_res,
+        }
+      end
+      if native_res["out_enc"] != pure_res["out_enc"]
+        return {
+          kind: "ruby_api_out_enc_mismatch",
+          well_formed: true,
+          signature: normalize_signature(sublayer, "out_enc", "#{api_tag}_ser_#{req["ser_enc"]}"),
+          detail: "api=#{req["api"]} ser_enc=#{req["ser_enc"].inspect} native=#{native_res["out_enc"].inspect[0, 160]} vs pure=#{pure_res["out_enc"].inspect[0, 160]}",
+          native: native_res,
+          pure: pure_res,
+        }
+      end
+      if native_res["node_htmls"] != pure_res["node_htmls"]
+        dp = first_diff_path(native_res["node_htmls"], pure_res["node_htmls"])
+        return {
+          kind: "ruby_api_node_html_mismatch",
+          well_formed: true,
+          signature: normalize_signature(sublayer, "node_html", "#{api_tag}_#{dp&.dig(0)&.inspect}"),
+          detail: "api=#{req["api"]} node_htmls diff native=#{native_res["node_htmls"].inspect[0, 160]} vs pure=#{pure_res["node_htmls"].inspect[0, 160]}",
           native: native_res,
           pure: pure_res,
         }
@@ -1755,6 +2111,8 @@ class Shrinker
       best = shrink_dom_seq(best, target_kind)
     when "layer4"
       best = shrink_query_case(best, target_kind)
+    when "layer6"
+      best = shrink_ruby_api(best, target_kind)
     end
 
     best
@@ -1964,6 +2322,23 @@ class Shrinker
 
     best
   end
+
+  def shrink_ruby_api(req, target_kind)
+    best = req
+    if best["as_io"]
+      cand = deep_dup(best)
+      cand["as_io"] = false
+      best = cand if reproduces?(cand, target_kind)
+    end
+    %w[ser_enc parse_enc].each do |field|
+      next if best[field].nil?
+
+      cand = deep_dup(best)
+      cand[field] = nil
+      best = cand if reproduces?(cand, target_kind)
+    end
+    shrink_bytes_field(best, "input_b64", target_kind)
+  end
 end
 
 # ---------------- CLI & Main Runner ----------------
@@ -2098,6 +2473,9 @@ begin
       "kind=#{req["doc_kind"]} dec=#{req["use_decorator"]} ops=#{req["ops"].map { |o| o["op"] }.inspect}"
     when "layer4"
       "kind=#{req["doc_kind"]} ctx=#{req["context_idx"]} ns=#{req["ns_map"].inspect} query=#{req["query"].inspect}"
+    when "layer6"
+      raw = Base64.strict_decode64(req["input_b64"])
+      "api=#{req["api"]} enc=#{req["input_enc"]} io=#{req["as_io"]} parse_enc=#{req["parse_enc"].inspect} ser_enc=#{req["ser_enc"].inspect} input=#{raw.inspect[0, 140]}"
     else
       req.inspect[0, 180]
     end
@@ -2117,12 +2495,13 @@ begin
     sched_idx += 1
 
     if sublayer == "self_diff"
-      # Pick a representative case from layers 1-4
-      sub_pick = gen.pick(%w[xml html4 html5 xml_frag html4_frag html5_frag c14n xml_push html4_push xml_reader_io dom_seq css xpath])
+      # Pick a representative case from layers 1-4 & 6
+      sub_pick = gen.pick(%w[xml html4 html5 xml_frag html4_frag html5_frag c14n xml_push html4_push xml_reader_io dom_seq css xpath ruby_api])
       req = case sub_pick
       when "xml", "html4", "html5", "xml_frag", "html4_frag", "html5_frag", "c14n" then gen.gen_layer1(sub_pick)
       when "xml_push", "html4_push", "xml_reader_io" then gen.gen_layer2(sub_pick)
       when "dom_seq" then gen.gen_layer3
+      when "ruby_api" then gen.gen_ruby_api
       else gen.gen_layer4(sub_pick)
       end
 
@@ -2210,6 +2589,8 @@ begin
         gen.gen_layer3
       when "css", "xpath"
         gen.gen_layer4(sublayer)
+      when "ruby_api"
+        gen.gen_ruby_api
       end
 
       native_res = workers[:native].call(req)

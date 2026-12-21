@@ -112,6 +112,7 @@ module Nokogiri
             writer.serialize_document(node)
           else
             writer.serialize_node(node, 0)
+            writer.append_top_level_node_newline(node)
             writer.finalize_buf
           end
         end
@@ -146,6 +147,18 @@ module Nokogiri
 
         def finalize_buf
           Pure::BinaryBuffer.to_utf8_string(@buf)
+        end
+
+        def append_top_level_node_newline(node)
+          return unless @as_html && @format && node._node_type == XML::Node::ELEMENT_NODE && node._namespace.nil?
+          return unless tag_flag?(node._name, TAG_NON_INLINE)
+
+          par = node._parent
+          return unless par && par._node_type == XML::Node::ELEMENT_NODE
+          return if par._namespace.nil? && tag_flag?(par._name, TAG_NO_CHILD_NL)
+
+          nxt = node._next_sibling
+          @buf << "\n" if nxt && nxt._node_type != XML::Node::TEXT_NODE && nxt._node_type != XML::Node::ENTITY_REF_NODE
         end
 
         def serialize_document(doc)
@@ -216,7 +229,11 @@ module Nokogiri
           elsif t == XML::Node::COMMENT_NODE
             s = node._content
             if s
-              @buf.append_as_bytes("<!--", s, "-->")
+              if @as_html && @escape_non_ascii && !s.ascii_only?
+                @buf.append_as_bytes("<!--", escape_comment_non_ascii(s), "-->")
+              else
+                @buf.append_as_bytes("<!--", s, "-->")
+              end
             else
               @buf << "<!---->"
             end
@@ -413,6 +430,18 @@ module Nokogiri
           else
             out << "&#" << cp.to_s << ";"
           end
+        end
+
+        def escape_comment_non_ascii(s)
+          out = String.new("", capacity: s.bytesize + 32, encoding: Encoding::UTF_8)
+          s.each_codepoint do |cp|
+            if cp >= 128
+              append_html_entity_reference(out, cp)
+            else
+              out << cp
+            end
+          end
+          out
         end
 
         def escape_html_attr_non_ascii(s)
@@ -617,7 +646,8 @@ module Nokogiri
 
         def serialize_attrs(elem_name, attrs)
           buf = @buf
-          is_meta_rewrite = @as_html && @encoding && !@encoding.empty? && elem_name == "meta"
+          is_meta_rewrite = @as_html && elem_name == "meta"
+          meta_enc = is_meta_rewrite ? ((@encoding && !@encoding.empty?) ? @encoding : "HTML") : nil
           is_content_type_meta = false
           if is_meta_rewrite
             j = 0
@@ -640,9 +670,9 @@ module Nokogiri
 
             if is_meta_rewrite
               if aname == "charset"
-                av = @encoding
+                av = meta_enc
               elsif is_content_type_meta && aname == "content" && av
-                av = av.sub(/(charset\s*=\s*)[\w-]+/i, "\\1#{@encoding}")
+                av = av.sub(/(charset\s*=\s*)[\w-]+/i, "\\1#{meta_enc}")
               end
             end
 
@@ -682,7 +712,10 @@ module Nokogiri
             is_void = (tflags & TAG_VOID) != 0
             in_raw  = @as_html && (tflags & TAG_RAW) != 0
 
-            inject_meta = @as_html && @in_doc && @encoding && !@encoding.empty? && name == "head" && !head_has_meta_encoding?(first)
+            inject_meta = @as_html && @encoding && !@encoding.empty? && name == "head" &&
+              (hp = elem._parent) && hp._node_type == XML::Node::ELEMENT_NODE && hp._name.casecmp?("html") &&
+              (hgp = hp._parent) && hgp._node_type == XML::Node::HTML_DOCUMENT_NODE &&
+              !head_has_meta_encoding?(first)
 
             if first.nil? && defs.nil? && attrs.nil? && !inject_meta
               if is_void

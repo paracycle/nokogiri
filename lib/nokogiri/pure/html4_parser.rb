@@ -17,31 +17,26 @@ module Nokogiri
       # Character class bitmasks for 256-entry lookup table
       MASK_WS            = 1  # \t \n \f \r ' '
       MASK_TAG_START     = 2  # A-Z a-z
-      MASK_TAG_CHAR      = 4  # A-Z a-z 0-9 - _ : .
-      MASK_ATTR_STOP     = 8  # WS, '=', '>', '/', '<'
+      MASK_TAG_CHAR      = 4  # Any byte except WS, '/', '>' (libxml2 htmlParseHTMLName)
+      MASK_ATTR_STOP     = 8  # WS, '=', '>', '/'
       MASK_UNQUOTED_STOP = 16 # WS, '>'
 
       CHAR_CLASS = begin
         tbl = Array.new(256, 0)
-        tbl[9]  |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \t
-        tbl[10] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \n
-        tbl[12] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \f
-        tbl[13] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \r
-        tbl[32] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # ' '
+        # libxml2 2.15 htmlParseHTMLName(ctxt, 0): stops only at WS (\t \n \f \r ' '), '/', '>'
+        (0..255).each { |b| tbl[b] |= MASK_TAG_CHAR }
+        tbl[9]  = MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \t
+        tbl[10] = MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \n
+        tbl[12] = MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \f
+        tbl[13] = MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \r
+        tbl[32] = MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # ' '
 
-        (65..90).each   { |b| tbl[b] |= MASK_TAG_START | MASK_TAG_CHAR } # A-Z
-        (97..122).each  { |b| tbl[b] |= MASK_TAG_START | MASK_TAG_CHAR } # a-z
-        (48..57).each   { |b| tbl[b] |= MASK_TAG_CHAR } # 0-9
-        tbl[0]  |= MASK_TAG_CHAR # NUL (replaced with U+FFFD in tag/attr names, libxml2 2.15+)
-        tbl[45] |= MASK_TAG_CHAR # -
-        tbl[46] |= MASK_TAG_CHAR # .
-        tbl[58] |= MASK_TAG_CHAR # :
-        tbl[95] |= MASK_TAG_CHAR # _
-        (128..255).each { |b| tbl[b] |= MASK_TAG_CHAR } # UTF-8 non-ASCII tag name bytes
+        (65..90).each  { |b| tbl[b] |= MASK_TAG_START } # A-Z
+        (97..122).each { |b| tbl[b] |= MASK_TAG_START } # a-z
 
-        tbl[47] |= MASK_ATTR_STOP # /
+        tbl[47] = MASK_ATTR_STOP # / (also clears MASK_TAG_CHAR)
         tbl[61] |= MASK_ATTR_STOP # =
-        tbl[62] |= MASK_ATTR_STOP | MASK_UNQUOTED_STOP # >
+        tbl[62] = MASK_ATTR_STOP | MASK_UNQUOTED_STOP # > (also clears MASK_TAG_CHAR)
         tbl.freeze
       end
 
@@ -249,10 +244,12 @@ module Nokogiri
         # Head elements
         [TAG_TITLE, TAG_META, TAG_LINK, TAG_BASE, TAG_ISINDEX, TAG_STYLE, TAG_SCRIPT].each { |id| f[id] |= FLAG_HEAD_ELEM }
 
-        # Elements that auto-close <p>
+        # Elements that auto-close <p> (matches libxml2 HTMLparser.c htmlStartClose)
         [TAG_P, TAG_DIV, TAG_PRE, TAG_BLOCKQUOTE, TAG_ADDRESS, TAG_CENTER, TAG_FIELDSET,
          TAG_NOSCRIPT, TAG_LISTING, TAG_TABLE, TAG_FORM, TAG_H1, TAG_H2, TAG_H3,
          TAG_H4, TAG_H5, TAG_H6, TAG_UL, TAG_OL, TAG_DL, TAG_DT, TAG_DD, TAG_DIR, TAG_MENU,
+         TAG_LI, TAG_CAPTION, TAG_COL, TAG_COLGROUP, TAG_TBODY, TAG_TD, TAG_TFOOT, TAG_TH, TAG_TR,
+         TAG_BODY, TAG_FRAMESET, TAG_HEAD, TAG_TITLE,
          TAG_HR, TAG_ISINDEX, TAG_NOFRAMES, TAG_XMP,
          TAG_ARTICLE, TAG_ASIDE, TAG_FOOTER, TAG_HEADER, TAG_HGROUP,
          TAG_MAIN, TAG_NAV, TAG_SECTION].each { |id| f[id] |= FLAG_CLOSES_P }
@@ -853,33 +850,57 @@ module Nokogiri
         err
       end
 
+      def sniff_meta_charset(bytes, limit)
+        raw = bytes.b
+        head = limit < raw.bytesize ? raw.byteslice(0, limit) : raw
+        return nil unless head.byteindex("<")
+
+        scan_str = head.byteindex("<!--") ? head.gsub(/<!--.*?(-->|\z)/m, "") : head
+        scan_str.scan(/<meta\b([^>]*)>/im) do |m|
+          attrs = m[0]
+          charset = nil
+          is_ct = false
+          content = nil
+          attrs.scan(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`\/]+))/) do |k, v1, v2, v3|
+            v = v1 || v2 || v3
+            if k.casecmp?("charset")
+              charset ||= v
+            elsif k.casecmp?("http-equiv")
+              is_ct = true if v.casecmp?("content-type")
+            elsif k.casecmp?("content")
+              content ||= v
+            end
+          end
+          if charset && !charset.empty?
+            return charset.force_encoding(Encoding::UTF_8)
+          elsif is_ct && content && (cs = content.match(/charset\s*=\s*([\w.-]+)/i))
+            return cs[1].force_encoding(Encoding::UTF_8)
+          end
+        end
+        nil
+      end
+
       def prepare_input(input, explicit_enc)
         return if input.nil? || input.bytesize == 0
 
         in_len = input.bytesize
         b0 = input.getbyte(0)
 
-        # Ultra-fast zero-copy path for UTF-8 / US-ASCII strings without BOM
-        if b0 != 0xEF && b0 != 0xFF && b0 != 0xFE && b0 != 0
+        # Ultra-fast zero-copy path for UTF-8 / US-ASCII strings with explicit UTF-8 encoding and no BOM
+        if explicit_enc && b0 != 0xEF && b0 != 0xFF && b0 != 0xFE && b0 != 0
           enc = input.encoding
           if (enc == Encoding::UTF_8 || enc == Encoding::US_ASCII) &&
-              (explicit_enc.nil? || explicit_enc == "UTF-8" || explicit_enc == "utf-8" || explicit_enc == "US-ASCII")
-            @doc._encoding = if explicit_enc.nil?
-              enc == Encoding::UTF_8 ? "UTF-8" : "US-ASCII"
-            elsif explicit_enc == "utf-8"
-              "UTF-8"
-            else
-              explicit_enc
-            end unless @is_fragment
+              (explicit_enc == "UTF-8" || explicit_enc == "utf-8")
+            @doc._encoding = "UTF-8" unless @is_fragment
             if input.valid_encoding?
-              @str = input
+              @str = (enc == Encoding::UTF_8) ? input : input.dup.force_encoding(Encoding::UTF_8)
               @len = in_len
               @pos = 0
-              @has_nul = !input.byteindex("\0").nil?
+              @has_nul = !@str.byteindex("\0").nil?
               return
             else
               record_error("Invalid bytes in character encoding", 81, 5, 2)
-              @str = input.scrub
+              @str = Nokogiri::EncodingHandler.scrub_utf8_per_byte(input)
               @len = @str.bytesize
               @pos = 0
               @has_nul = !@str.byteindex("\0").nil?
@@ -888,68 +909,104 @@ module Nokogiri
           end
         end
 
-        # General encoding / BOM / transcoding path
-        bom_skip = 0
-        bom_enc = nil
-        if b0 == 0xEF && in_len >= 3 && input.getbyte(1) == 0xBB && input.getbyte(2) == 0xBF
-          bom_enc = Encoding::UTF_8
-          bom_skip = 3
-        elsif b0 == 0xFF && in_len >= 2 && input.getbyte(1) == 0xFE
-          if in_len >= 4 && input.getbyte(2) == 0 && input.getbyte(3) == 0
-            bom_enc = Encoding::UTF_32LE
-            bom_skip = 4
-          else
-            bom_enc = Encoding::UTF_16LE
-            bom_skip = 2
-          end
-        elsif b0 == 0xFE && in_len >= 2 && input.getbyte(1) == 0xFF
-          bom_enc = Encoding::UTF_16BE
-          bom_skip = 2
-        elsif b0 == 0 && in_len >= 4 && input.getbyte(1) == 0 && input.getbyte(2) == 0xFE && input.getbyte(3) == 0xFF
-          bom_enc = Encoding::UTF_32BE
-          bom_skip = 4
-        end
-
-        work = bom_skip > 0 ? input.byteslice(bom_skip, in_len - bom_skip) : input
+        # General encoding / BOM / meta-sniffing / transcoding path
+        has_explicit = !explicit_enc.nil? && !explicit_enc.empty?
         source_enc = nil
-
-        if explicit_enc && !explicit_enc.empty?
+        if has_explicit
           enc_str = explicit_enc.to_s
           @doc._encoding = (enc_str.casecmp?("utf-8") || enc_str.casecmp?("utf8")) ? "UTF-8" : enc_str unless @is_fragment
           source_enc = Nokogiri::EncodingHandler.resolve_encoding(explicit_enc)
         end
 
-        if source_enc.nil? && bom_enc
-          source_enc = bom_enc
-          @doc._encoding ||= bom_enc.name unless @is_fragment
-        end
-
-        if source_enc.nil?
-          wenc = work.encoding
-          if wenc != Encoding::ASCII_8BIT && wenc != Encoding::UTF_8 && wenc != Encoding::US_ASCII
-            source_enc = wenc
-            @doc._encoding ||= wenc.name unless @is_fragment
+        # Only detect/strip BOM when no explicit encoding was given, or when the BOM matches source_enc
+        bom_skip = 0
+        bom_enc = nil
+        if b0 == 0xEF && in_len >= 3 && input.getbyte(1) == 0xBB && input.getbyte(2) == 0xBF
+          if !has_explicit || source_enc == Encoding::UTF_8
+            bom_enc = Encoding::UTF_8
+            bom_skip = 3
+          end
+        elsif b0 == 0xFF && in_len >= 2 && input.getbyte(1) == 0xFE
+          if in_len >= 4 && input.getbyte(2) == 0 && input.getbyte(3) == 0
+            if !has_explicit || source_enc == Encoding::UTF_32LE || source_enc == Encoding::UTF_32
+              bom_enc = Encoding::UTF_32LE
+              bom_skip = 4
+            end
+          elsif !has_explicit || source_enc == Encoding::UTF_16LE || source_enc == Encoding::UTF_16
+            bom_enc = Encoding::UTF_16LE
+            bom_skip = 2
+          end
+        elsif b0 == 0xFE && in_len >= 2 && input.getbyte(1) == 0xFF
+          if !has_explicit || source_enc == Encoding::UTF_16BE || source_enc == Encoding::UTF_16
+            bom_enc = Encoding::UTF_16BE
+            bom_skip = 2
+          end
+        elsif b0 == 0 && in_len >= 4 && input.getbyte(1) == 0 && input.getbyte(2) == 0xFE && input.getbyte(3) == 0xFF
+          if !has_explicit || source_enc == Encoding::UTF_32BE || source_enc == Encoding::UTF_32
+            bom_enc = Encoding::UTF_32BE
+            bom_skip = 4
           end
         end
 
-        if source_enc && source_enc != Encoding::UTF_8
-          @str = transcode_to_utf8(work, source_enc)
-          @len = @str.bytesize
-          @pos = 0
+        work = bom_skip > 0 ? input.byteslice(bom_skip, in_len - bom_skip) : input
+
+        if has_explicit
+          # source_enc already resolved above
+        elsif bom_enc
+          source_enc = bom_enc
         else
-          s = work.encoding == Encoding::UTF_8 ? work : work.dup.force_encoding(Encoding::UTF_8)
-          unless s.valid_encoding?
-            if source_enc.nil? && bom_enc.nil? && (explicit_enc.nil? || explicit_enc.empty?) &&
-                work.encoding == Encoding::ASCII_8BIT
+          work_bin = work.b
+          first_high = work_bin.index(/[^\x00-\x7F]/n)
+          meta_enc = @is_fragment ? nil : sniff_meta_charset(work_bin, first_high || work_bin.bytesize)
+          if meta_enc
+            resolved = Nokogiri::EncodingHandler.resolve_encoding(meta_enc)
+            if resolved
+              @doc._encoding = meta_enc
+              # Per WHATWG / libxml2 2.15 HTML4 meta-charset decoding, ISO-8859-1 maps to Windows-1252
+              source_enc = (resolved == Encoding::ISO_8859_1) ? Encoding::Windows_1252 : resolved
+            else
+              record_error("Unsupported encoding #{meta_enc}", 32, 1, 2)
+            end
+          end
+
+          if source_enc.nil?
+            if first_high.nil?
+              @str = (work.encoding == Encoding::UTF_8) ? work : work_bin.dup.force_encoding(Encoding::UTF_8)
+              @len = @str.bytesize
+              @pos = 0
+              @has_nul = !@str.byteindex("\0").nil?
+              return
+            else
               @doc._encoding = "windows-1252" unless @is_fragment
-              @str = transcode_to_utf8(work, Encoding::Windows_1252)
+              @str = transcode_to_utf8(work_bin, Encoding::Windows_1252)
               @len = @str.bytesize
               @pos = 0
               @has_nul = !@str.byteindex("\0").nil?
               return
             end
+          end
+        end
+
+        if source_enc == Encoding::US_ASCII
+          work_bin = work.b
+          first_high = work_bin.index(/[^\x00-\x7F]/n)
+          if first_high
+            record_error("Invalid bytes in character encoding", 81, 8, 3)
+            @str = work_bin.byteslice(0, first_high).force_encoding(Encoding::UTF_8)
+          else
+            @str = (work.encoding == Encoding::UTF_8) ? work : work_bin.dup.force_encoding(Encoding::UTF_8)
+          end
+          @len = @str.bytesize
+          @pos = 0
+        elsif source_enc && source_enc != Encoding::UTF_8
+          @str = transcode_to_utf8(work, source_enc)
+          @len = @str.bytesize
+          @pos = 0
+        else
+          s = work.encoding == Encoding::UTF_8 ? work : work.b.dup.force_encoding(Encoding::UTF_8)
+          unless s.valid_encoding?
             record_error("Invalid bytes in character encoding", 81, 5, 2)
-            s = s.scrub
+            s = Nokogiri::EncodingHandler.scrub_utf8_per_byte(s)
           end
           @str = s
           @len = s.bytesize
@@ -1152,7 +1209,11 @@ module Nokogiri
               parent = ensure_body_for_text(parent)
               @next_amp = str.byteindex("&", pos) || len if @next_amp < pos
               raw = if @next_amp < text_end
-                Html4Parser.decode_html_entities_slice(str, pos, text_end, @next_amp)
+                if @noblanks
+                  decode_html_entities_noblanks(str, pos, text_end, @next_amp)
+                else
+                  Html4Parser.decode_html_entities_slice(str, pos, text_end, @next_amp)
+                end
               else
                 str.byteslice(pos, text_len)
               end
@@ -1208,7 +1269,11 @@ module Nokogiri
               @pos = text_end
               @next_amp = str.byteindex("&", pos) || len if @next_amp < pos
               raw = if @next_amp < text_end
-                Html4Parser.decode_html_entities_slice(str, pos, text_end, @next_amp)
+                if @noblanks
+                  decode_html_entities_noblanks(str, pos, text_end, @next_amp)
+                else
+                  Html4Parser.decode_html_entities_slice(str, pos, text_end, @next_amp)
+                end
               else
                 str.byteslice(pos, text_len)
               end
@@ -1226,6 +1291,77 @@ module Nokogiri
           end
         end
         parent
+      end
+
+      def decode_html_entities_noblanks(str, pos, text_end, first_amp)
+        # In libxml2 HTML4 with NOBLANKS, each decoded entity flushes surrounding text chunks;
+        # whitespace-only chunks before/between/after entities are dropped by areBlanks.
+        table = CHAR_CLASS
+        out = String.new(capacity: text_end - pos, encoding: Encoding::UTF_8)
+        cur = pos
+        amp = first_amp
+        while amp && amp < text_end
+          # Look ahead to check if `&...` is an actual entity
+          seg_end = amp + 1
+          if seg_end < text_end
+            b1 = str.getbyte(seg_end)
+            if b1 == 35 # '#'
+              seg_end += 1
+              if seg_end < text_end && (str.getbyte(seg_end) == 120 || str.getbyte(seg_end) == 88)
+                seg_end += 1
+                seg_end += 1 while seg_end < text_end && (
+                  (c = str.getbyte(seg_end); (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)))
+              else
+                seg_end += 1 while seg_end < text_end && (c = str.getbyte(seg_end); c >= 48 && c <= 57)
+              end
+              seg_end += 1 if seg_end < text_end && str.getbyte(seg_end) == 59
+            else
+              seg_end += 1 while seg_end < text_end && (
+                (c = str.getbyte(seg_end); (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)))
+              seg_end += 1 if seg_end < text_end && str.getbyte(seg_end) == 59
+            end
+          end
+
+          decoded = Html4Parser.decode_html_entities_slice(str, amp, seg_end, amp)
+          raw_ent = str.byteslice(amp, seg_end - amp)
+          if decoded != raw_ent
+            # Flush preceding plain text; only drop leading whitespace before first content
+            if amp > cur
+              drop = false
+              if out.empty?
+                drop = true
+                k = cur
+                while k < amp
+                  if (table[str.getbyte(k)] & MASK_WS) == 0
+                    drop = false
+                    break
+                  end
+                  k += 1
+                end
+              end
+              out << str.byteslice(cur, amp - cur) unless drop
+            end
+            out << decoded
+            cur = seg_end
+            amp = str.byteindex("&", cur)
+          else
+            amp = str.byteindex("&", amp + 1)
+          end
+        end
+
+        if cur < text_end
+          all_ws = true
+          k = cur
+          while k < text_end
+            if (table[str.getbyte(k)] & MASK_WS) == 0
+              all_ws = false
+              break
+            end
+            k += 1
+          end
+          out << str.byteslice(cur, text_end - cur) unless all_ws
+        end
+        out
       end
 
       def append_text_node(parent, text, line)
@@ -1321,7 +1457,7 @@ module Nokogiri
         end
 
         if @top_tag_id == TAG_HEAD
-          if (flags & FLAG_HEAD_ELEM) != 0 || tag_id == TAG_NOSCRIPT || tag_id == TAG_OBJECT
+          if (flags & FLAG_HEAD_ELEM) != 0 || tag_id == TAG_NOSCRIPT || tag_id == TAG_OBJECT || tag_id == TAG_UNKNOWN
             return parent
           elsif tag_id == TAG_BODY || tag_id == TAG_FRAMESET
             return pop_one
@@ -1365,12 +1501,13 @@ module Nokogiri
           return parent
         end
 
-        # Block element closing an open <p>
+        # Block element closing an open <p> (per libxml2 HTMLparser.c htmlAutoClose:
+        # <p> on top closes for any FLAG_CLOSES_P; walking past inline tags like <b>/<i>/<u>
+        # only happens for tags that also auto-close those inline tags: <p>, <td>, <th>, <center>).
         if (flags & FLAG_CLOSES_P) != 0
           if @top_tag_id == TAG_P
             parent = pop_one
-          else
-            # Search up to nearest block boundary for an open <p>
+          elsif tag_id == TAG_P || tag_id == TAG_TD || tag_id == TAG_TH || tag_id == TAG_CENTER
             i = @depth - 1
             while i >= min_d
               tid = ids[i]
@@ -1508,13 +1645,13 @@ module Nokogiri
           elsif key1 == KEY_P
             tag_name = "p"; tag_id = TAG_P; flags = FLAG_CLOSES_P | FLAG_OPEN_CLOSABLE
           elsif key1 == KEY_LI
-            tag_name = "li"; tag_id = TAG_LI; flags = FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
+            tag_name = "li"; tag_id = TAG_LI; flags = FLAG_CLOSES_P | FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
           elsif key1 == KEY_DIV
             tag_name = "div"; tag_id = TAG_DIV; flags = FLAG_CLOSES_P | FLAG_BLOCK_BOUNDARY
           elsif key1 == KEY_TD
-            tag_name = "td"; tag_id = TAG_TD; flags = FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
+            tag_name = "td"; tag_id = TAG_TD; flags = FLAG_CLOSES_P | FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
           elsif key1 == KEY_TR
-            tag_name = "tr"; tag_id = TAG_TR; flags = FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
+            tag_name = "tr"; tag_id = TAG_TR; flags = FLAG_CLOSES_P | FLAG_AUTOCLOSE_SPECIAL | FLAG_OPEN_CLOSABLE | FLAG_BLOCK_BOUNDARY
           elsif key1 == KEY_LINK
             tag_name = "link"; tag_id = TAG_LINK; flags = FLAG_VOID | FLAG_HEAD_ELEM
           elsif key1 == KEY_H2
@@ -1837,13 +1974,8 @@ module Nokogiri
                   script_state = 1
                   search = after_name
                   next
-                elsif solidus
-                  close_pos = cand
-                  after_end = len
-                  break
                 else
-                  search = after_name
-                  next
+                  break
                 end
               end
               ab = str.getbyte(after_name)
@@ -1911,6 +2043,7 @@ module Nokogiri
         b0 = str.getbyte(pos)
         if b0 == 62 # '</>'
           @pos = pos + 1
+          @can_merge_text = 1
           return parent
         elsif (table[b0] & MASK_TAG_START) == 0
           # Bogus comment for '</' followed by non-letter (e.g. '</3', '</ ') per libxml2 >= 2.14
@@ -2111,7 +2244,7 @@ module Nokogiri
 
         skip_ws
         name_start = @pos
-        while @pos < len && (table[str.getbyte(@pos)] & MASK_TAG_CHAR) != 0
+        while @pos < len && (table[str.getbyte(@pos)] & MASK_UNQUOTED_STOP) == 0
           @pos += 1
         end
         name = @pos > name_start ? str.byteslice(name_start, @pos - name_start) : nil
@@ -2138,7 +2271,7 @@ module Nokogiri
         gt = str.byteindex(">", @pos)
         @pos = gt ? gt + 1 : len
 
-        unless @has_doctype || @is_fragment
+        unless @has_doctype || @is_fragment || @depth > 0
           dtd = XML::DTD._fast_new(@doc, name, external_id, system_id)
           @doc._internal_subset = dtd
           @doc._append_child_fast(dtd)

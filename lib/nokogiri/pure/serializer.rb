@@ -1288,18 +1288,10 @@ module Nokogiri
         def serialize_ns_defs(elem, defs, buf)
           i = 0
           dlen = defs.length
-          parent_el = elem._parent
           while i < dlen
             d = defs[i]
             dp = d.prefix
             dh = d.href
-            if parent_el && parent_el._node_type == XML::Node::ELEMENT_NODE
-              anc = parent_el._lookup_namespace(dp)
-              if anc && anc.href == dh
-                i += 1
-                next
-              end
-            end
             edh = (dh && !dh.empty?) ? escape_attr_val(dh) : ""
             if dp
               buf.append_as_bytes(" xmlns:", dp, '="', edh, '"')
@@ -1603,7 +1595,7 @@ module Nokogiri
 
           notations = dtd._notations_hash
           first_child = dtd._first_child
-          if (notations && !notations.empty?) || first_child
+          if (notations && !notations.empty?) || first_child || dtd._has_declarations?
             buf << " [\n"
             if notations && !notations.empty?
               notations.each_value do |n|

@@ -52,19 +52,9 @@ module Nokogiri
           end
           self.errors = document.errors - preexisting_errors
         else
-          body_tag = begin
-            /^\s*?<body/i.match?(input)
-          rescue Encoding::CompatibilityError, ArgumentError
-            /^\s*?<body/i.match?(input.b)
-          end
+          body_tag = /^\s*?<body/i.match?(input)
 
-          wrapped = begin
-            "<html><body>#{input}"
-          rescue Encoding::CompatibilityError
-            "<html><body>".b + input.b
-          end
-
-          temp_doc = HTML4::Document.parse(wrapped, nil, document.encoding, options)
+          temp_doc = HTML4::Document.parse("<html><body>#{input}", nil, document.encoding, options)
 
           # Collect all /html/body elements directly (O(N), zero XPath overhead)
           bodies = []

@@ -1108,10 +1108,12 @@ module Nokogiri
       def serialize(*args, &block)
         if args.empty? && !block
           enc_name = @document.encoding
+          enc = if enc_name && !enc_name.equal?("UTF-8") && !enc_name.casecmp?("UTF-8")
+            Encoding.find(enc_name)
+          end
           out = Pure::Serializer.serialize_to_string(self, enc_name, "  ", SaveOptions::FORMAT)
-          if enc_name && !enc_name.casecmp?("UTF-8") && !enc_name.casecmp?("UTF8")
-            enc = EncodingHandler.resolve_encoding(enc_name)
-            out = _encode_serialized_output(out, enc) if enc && out.encoding != enc
+          if enc && out.encoding != enc
+            out = _encode_serialized_output(out, enc)
           end
           return out
         end
@@ -1126,6 +1128,15 @@ module Nokogiri
         end
 
         enc_name = options[:encoding] || @document.encoding
+        encoding = if enc_name
+          if enc_name.is_a?(Encoding)
+            enc_name
+          elsif enc_name.equal?("UTF-8") || enc_name.casecmp?("UTF-8")
+            Encoding::UTF_8
+          else
+            Encoding.find(enc_name)
+          end
+        end
         save_options = options[:save_with] || SaveOptions::FORMAT
         indent_times = options[:indent] || 2
         indent_text = options[:indent_text] || " "
@@ -1141,11 +1152,8 @@ module Nokogiri
 
         enc_str = enc_name.is_a?(Encoding) ? enc_name.name : enc_name
         out = Pure::Serializer.serialize_to_string(self, enc_str, indentation, opts_int)
-        if enc_name
-          encoding = enc_name.is_a?(Encoding) ? enc_name : EncodingHandler.resolve_encoding(enc_name)
-          if encoding && out.encoding != encoding
-            out = _encode_serialized_output(out, encoding)
-          end
+        if encoding && out.encoding != encoding
+          out = _encode_serialized_output(out, encoding)
         end
         out
       end
@@ -1153,10 +1161,12 @@ module Nokogiri
       def to_xml(options = nil)
         if options.nil?
           enc_name = @document.encoding
+          enc = if enc_name && !enc_name.equal?("UTF-8") && !enc_name.casecmp?("UTF-8")
+            Encoding.find(enc_name)
+          end
           out = Pure::Serializer.serialize_to_string(self, enc_name, "  ", SaveOptions::DEFAULT_XML)
-          if enc_name && !enc_name.casecmp?("UTF-8") && !enc_name.casecmp?("UTF8")
-            enc = EncodingHandler.resolve_encoding(enc_name)
-            out = _encode_serialized_output(out, enc) if enc && out.encoding != enc
+          if enc && out.encoding != enc
+            out = _encode_serialized_output(out, enc)
           end
           return out
         end
@@ -1407,7 +1417,7 @@ module Nokogiri
         end
       end
 
-      def _adopt_into_document(target_doc, ns_map = nil)
+      def _adopt_into_document(target_doc, ns_map = nil, top = self)
         return if @document.equal?(target_doc)
 
         target_doc._mark_has_ctrl_attr if target_doc && @document && @document._has_ctrl_attr?
@@ -1427,7 +1437,22 @@ module Nokogiri
         end
 
         if @namespace
-          @namespace = ns_map[@namespace] ||= Namespace.new(target_doc, @namespace.prefix, @namespace.href)
+          mapped = ns_map[@namespace]
+          if mapped
+            @namespace = mapped
+          else
+            cns = Namespace.new(target_doc, @namespace.prefix, @namespace.href)
+            ns_map[@namespace] = cns
+            @namespace = cns
+            if @node_type == ELEMENT_NODE
+              if !equal?(top) && top._node_type == ELEMENT_NODE &&
+                  !(top._ns_defs && top._ns_defs.any? { |d| d.prefix == cns.prefix })
+                top._ns_defs = (top._ns_defs || []) << cns
+              else
+                (@ns_defs ||= []) << cns
+              end
+            end
+          end
         end
 
         if @node_type == ENTITY_REF_NODE
@@ -1441,7 +1466,24 @@ module Nokogiri
           len = @attrs.length
           while i < len
             if (ans = @attrs[i + 2])
-              @attrs[i + 2] = ns_map[ans] ||= Namespace.new(target_doc, ans.prefix, ans.href)
+              mapped = ns_map[ans]
+              if mapped
+                @attrs[i + 2] = mapped
+              elsif ans.prefix == "xml" && ans.href == XML_NS_URI
+                @attrs[i + 2] = target_doc._xml_namespace
+              else
+                cns = Namespace.new(target_doc, ans.prefix, ans.href)
+                ns_map[ans] = cns
+                @attrs[i + 2] = cns
+                if @node_type == ELEMENT_NODE
+                  if cns.prefix && !equal?(top) && top._node_type == ELEMENT_NODE &&
+                      !(top._ns_defs && top._ns_defs.any? { |d| d.prefix == cns.prefix })
+                    top._ns_defs = (top._ns_defs || []) << cns
+                  else
+                    (@ns_defs ||= []) << cns
+                  end
+                end
+              end
             end
             if (aobj = @attrs[i + 3])
               aobj._document = target_doc
@@ -1454,7 +1496,7 @@ module Nokogiri
 
         c = @first_child
         while c
-          c._adopt_into_document(target_doc, ns_map)
+          c._adopt_into_document(target_doc, ns_map, top)
           c = c._next_sibling
         end
       end
@@ -1620,8 +1662,20 @@ module Nokogiri
               sv = src[i + 1]
               dst[i + 1] = (sv && !sv.frozen?) ? sv.dup : sv
               ans = src[i + 2]
-              dst[i + 2] = if ans
-                ns_map[ans] || (same_doc ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
+              if ans
+                mapped = ns_map[ans]
+                if mapped
+                  dst[i + 2] = mapped
+                elsif ans.prefix == "xml" && ans.href == XML_NS_URI
+                  dst[i + 2] = target_doc ? target_doc._xml_namespace : ans
+                else
+                  cns = Namespace.new(target_doc, ans.prefix, ans.href)
+                  ns_map[ans] = cns
+                  dst[i + 2] = cns
+                  if @node_type == ELEMENT_NODE
+                    (@ns_defs ||= []) << cns
+                  end
+                end
               end
               dst[i + 3] = nil
               i += 4
@@ -1854,8 +1908,10 @@ module Nokogiri
               node._namespace = found
             end
           elsif parent_is_elem
-            has_explicit_default_def = node._ns_defs && node._ns_defs.any? { |d| d.prefix.nil? }
-            unless has_explicit_default_def
+            explicit_default_def = node._ns_defs && node._ns_defs.find { |d| d.prefix.nil? }
+            if explicit_default_def
+              node._namespace = explicit_default_def
+            else
               def_ns = p._lookup_namespace(nil)
               if def_ns
                 node._namespace = def_ns
@@ -1927,7 +1983,7 @@ module Nokogiri
           end
           return
         end
-        unless pt == ELEMENT_NODE || pt == DOCUMENT_NODE || pt == HTML_DOCUMENT_NODE || pt == DOCUMENT_FRAG_NODE
+        unless pt == ELEMENT_NODE || pt == DOCUMENT_NODE || pt == HTML_DOCUMENT_NODE || pt == DOCUMENT_FRAG_NODE || pt == ENTITY_REF_NODE
           raise ArgumentError, "cannot reparent #{child_node.class} there"
         end
         if ct == ENTITY_DECL || ct == ELEMENT_DECL || ct == ATTRIBUTE_DECL ||
