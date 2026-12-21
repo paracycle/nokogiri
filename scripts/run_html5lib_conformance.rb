@@ -1485,6 +1485,14 @@ module Orchestrator
     cmd << "--file=#{file_filter}" if file_filter
 
     stdout, stderr, status = Open3.capture3(*cmd)
+    if !status.success? && mode == "native" && stderr =~ /lib(?:e)?xslt\.so/
+      nix_lib = Dir.glob("/nix/store/*-libxslt-*/lib").select { |d| File.exist?(File.join(d, "libexslt.so.0")) }.sort.last
+      if nix_lib
+        cur_ld = ENV["LD_LIBRARY_PATH"].to_s
+        merged = cur_ld.empty? ? nix_lib : "#{nix_lib}:#{cur_ld}"
+        stdout, stderr, status = Open3.capture3({ "LD_LIBRARY_PATH" => merged }, *cmd)
+      end
+    end
     unless status.success?
       return {
         "available" => false,

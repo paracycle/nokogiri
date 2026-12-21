@@ -13,6 +13,7 @@ require_relative "../bench/workloads"
 ROOT = File.expand_path("..", __dir__)
 PURE_LIB = File.join(ROOT, "lib")
 METRICS_DIR = File.join(ROOT, "metrics")
+BASELINE_PATH = File.join(METRICS_DIR, "benchmark_baseline.json")
 WORKER_SCRIPT = File.join(ROOT, "bench", "worker.rb")
 DEFAULT_RUBY = ENV.fetch("RUBY_HEAD", RbConfig.ruby)
 
@@ -62,11 +63,27 @@ rescue StandardError
   RUBY_DESCRIPTION
 end
 
-def native_nokogiri_version(ruby_bin)
-  out = IO.popen([ruby_bin, "-rnokogiri", "-e", "print Nokogiri::VERSION"], err: File::NULL, &:read)
-  $?.success? ? out.strip : "unknown"
+def detect_native_env(ruby_bin)
+  out, err, status = Open3.capture3(ruby_bin, "-rnokogiri", "-e", "print Nokogiri::VERSION")
+  return [{}, out.strip] if status.success? && !out.strip.empty?
+
+  if err =~ /lib(?:e)?xslt\.so/
+    nix_lib = Dir.glob("/nix/store/*-libxslt-*/lib").select { |d| File.exist?(File.join(d, "libexslt.so.0")) }.sort.last
+    if nix_lib
+      cur_ld = ENV["LD_LIBRARY_PATH"].to_s
+      merged = cur_ld.empty? ? nix_lib : "#{nix_lib}:#{cur_ld}"
+      env = { "LD_LIBRARY_PATH" => merged }
+      out2, _, status2 = Open3.capture3(env, ruby_bin, "-rnokogiri", "-e", "print Nokogiri::VERSION")
+      return [env, out2.strip] if status2.success? && !out2.strip.empty?
+    end
+  end
+  [{}, "unknown"]
 rescue StandardError
-  "unknown"
+  [{}, "unknown"]
+end
+
+def native_nokogiri_version(ruby_bin)
+  detect_native_env(ruby_bin)[1]
 end
 
 def benchmark_ips_version(ruby_bin)
@@ -99,7 +116,55 @@ def median(values)
   med.round(4)
 end
 
-def invoke_worker(ruby_bin:, jit_flags:, mode:, phase:, workload_id:, warmup_s:, time_s:)
+def load_baseline(path)
+  return nil unless File.exist?(path)
+
+  raw = JSON.parse(File.read(path))
+  return nil unless raw.is_a?(Hash) && raw["runner"] == "benchmark-ips"
+
+  by_id = {}
+  Array(raw["benchmarks"]).each do |b|
+    next unless b.is_a?(Hash) && b["id"].is_a?(String) && !b["id"].empty?
+
+    by_id[b["id"]] = b
+  end
+  { raw: raw, by_id: by_id }
+rescue StandardError
+  nil
+end
+
+def baseline_delta_fields(pure_zjit_ips:, status:, base_entry:)
+  if base_entry.nil?
+    return {
+      "baseline_pure_zjit_ips" => nil,
+      "baseline_status" => "missing",
+      "baseline_error" => nil,
+      "ratio_vs_baseline_zjit" => nil,
+      "delta_vs_baseline_pct" => nil,
+    }
+  end
+
+  base_status = base_entry["status"] || "missing"
+  base_error = base_entry["error"]
+  base_ips = base_entry["pure_zjit_ips"]
+  comparable = status == "ok" &&
+    pure_zjit_ips.is_a?(Numeric) && pure_zjit_ips.finite? && pure_zjit_ips > 0 &&
+    base_status == "ok" &&
+    base_ips.is_a?(Numeric) && base_ips.finite? && base_ips > 0
+
+  ratio = comparable ? (pure_zjit_ips.to_f / base_ips).round(4) : nil
+  delta_pct = comparable ? (((pure_zjit_ips.to_f / base_ips) - 1.0) * 100.0).round(2) : nil
+
+  {
+    "baseline_pure_zjit_ips" => base_ips,
+    "baseline_status" => base_status,
+    "baseline_error" => base_error,
+    "ratio_vs_baseline_zjit" => ratio,
+    "delta_vs_baseline_pct" => delta_pct,
+  }
+end
+
+def invoke_worker(ruby_bin:, jit_flags:, mode:, phase:, workload_id:, warmup_s:, time_s:, env: {})
   cmd = [ruby_bin, *jit_flags]
   cmd << "-I#{PURE_LIB}" if mode == "pure"
   cmd << WORKER_SCRIPT
@@ -109,7 +174,7 @@ def invoke_worker(ruby_bin:, jit_flags:, mode:, phase:, workload_id:, warmup_s:,
   cmd << warmup_s.to_s
   cmd << time_s.to_s
 
-  stdout, stderr, status = Open3.capture3(*cmd)
+  stdout, stderr, status = env.empty? ? Open3.capture3(*cmd) : Open3.capture3(env, *cmd)
   json_line = stdout.lines.reverse.find { |l| l.start_with?("__BENCH_JSON__") }
   if json_line
     JSON.parse(json_line.delete_prefix("__BENCH_JSON__"))
@@ -148,13 +213,18 @@ if File.exist?(benchmarks_path)
 end
 
 ruby_ver = ruby_description(options[:ruby])
-native_ver = native_nokogiri_version(options[:ruby])
+native_env, native_ver = detect_native_env(options[:ruby])
 bips_ver = benchmark_ips_version(options[:ruby])
 commit = git_short_commit
+baseline = load_baseline(BASELINE_PATH)
 
 puts "Running #{selected.length}/#{all_workloads.length} head-to-head Nokogiri benchmarks via benchmark-ips #{bips_ver}..."
 puts "  Ruby: #{ruby_ver}"
 puts "  Native Nokogiri: #{native_ver} | JIT warmup=#{options[:warmup_jit]}s time=#{options[:time_jit]}s | Interp warmup=#{options[:warmup_interp]}s time=#{options[:time_interp]}s"
+if baseline
+  b_raw = baseline[:raw]
+  puts "  Baseline (immutable): #{b_raw["label"] || "baseline"} · #{b_raw["runner"]} #{b_raw["benchmark_ips_version"]} · warmup=#{b_raw["warmup_s"]}s time=#{b_raw["time_s"]}s · commit #{b_raw["commit"]}"
+end
 puts
 
 suite_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -184,6 +254,7 @@ selected.each_with_index do |w, idx|
       workload_id: w.id,
       warmup_s: options[:warmup_jit],
       time_s: options[:time_jit],
+      env: native_env,
     )
     native_status = native_res["status"]
     native_ips = native_res["ops_per_sec"] || native_res["ips"]
@@ -217,6 +288,7 @@ selected.each_with_index do |w, idx|
   pure_interp_stddev_pct = nil
   pure_allocs = nil
   zjit_side_exits = nil
+  zjit_probe_capped = nil
   ratio_vs_native = nil
   zjit_speedup = nil
   error_msg = nil
@@ -278,7 +350,10 @@ selected.each_with_index do |w, idx|
       warmup_s: options[:warmup_jit],
       time_s: 0.25,
     )
-    zjit_side_exits = stats_res["zjit_side_exits"] if stats_res["status"] == "ok"
+    if stats_res["status"] == "ok"
+      zjit_side_exits = stats_res["zjit_side_exits"]
+      zjit_probe_capped = stats_res["zjit_probe_capped"]
+    end
 
     ratio_vs_native = (pure_zjit_ips / native_ips).round(4) if native_ips && native_ips > 0
     zjit_speedup = (pure_zjit_ips / pure_interp_ips).round(4) if pure_interp_ips && pure_interp_ips > 0
@@ -309,24 +384,40 @@ selected.each_with_index do |w, idx|
     "pure_allocs_per_op" => pure_allocs,
     "native_allocs_per_op" => native_allocs,
     "zjit_side_exits" => zjit_side_exits,
+    "zjit_probe_capped" => zjit_probe_capped,
     "status" => final_status,
     "error" => error_msg,
   }
+  if baseline
+    entry.merge!(baseline_delta_fields(
+      pure_zjit_ips: pure_zjit_ips,
+      status: final_status,
+      base_entry: baseline[:by_id][w.id],
+    ))
+  end
   results << entry
 
   if final_status == "ok"
+    vs_base_str = if baseline
+      r = entry["ratio_vs_baseline_zjit"]
+      r ? format("  vs_base=%5.2fx", r) : "  vs_base=  n/a"
+    else
+      ""
+    end
+    exits_str = zjit_probe_capped ? "#{zjit_side_exits.inspect}(cap)" : zjit_side_exits.inspect
     puts format(
-      "native=%9.1f (±%4.1f%%)  pure_zjit=%9.1f (±%4.1f%%) [%5.2fx]  yjit=%9.1f  interp=%8.1f (zjit %5.2fx)  allocs=%s  exits=%s",
+      "native=%9.1f (±%4.1f%%)  pure_zjit=%9.1f (±%4.1f%%) [%5.2fx native]%s  yjit=%9.1f  interp=%8.1f (zjit %5.2fx)  allocs=%s  exits=%s",
       native_ips,
       native_stddev_pct || 0.0,
       pure_zjit_ips,
       pure_zjit_stddev_pct || 0.0,
       ratio_vs_native || 0.0,
+      vs_base_str,
       pure_yjit_ips || 0.0,
       pure_interp_ips || 0.0,
       zjit_speedup || 0.0,
       pure_allocs.inspect,
-      zjit_side_exits.inspect,
+      exits_str,
     )
   elsif final_status == "pending"
     puts format("native=%9.1f (±%4.1f%%)  [PENDING: %s]", native_ips || 0.0, native_stddev_pct || 0.0, error_msg)
@@ -345,6 +436,16 @@ else
   merged = existing_by_id.dup
   results.each { |r| merged[r["id"]] = r }
   all_workloads.filter_map { |w| merged[w.id] }
+end
+
+if baseline
+  final_list = final_list.map do |entry|
+    entry.merge(baseline_delta_fields(
+      pure_zjit_ips: entry["pure_zjit_ips"],
+      status: entry["status"],
+      base_entry: baseline[:by_id][entry["id"]],
+    ))
+  end
 end
 
 ok_entries = final_list.select { |b| b["status"] == "ok" }
@@ -388,6 +489,24 @@ payload = {
   },
   "benchmarks" => final_list,
 }
+
+if baseline
+  b_raw = baseline[:raw]
+  matched_count = final_list.count { |b| b["ratio_vs_baseline_zjit"].is_a?(Numeric) }
+  payload["baseline"] = {
+    "label" => b_raw["label"] || "Pre-fix baseline",
+    "commit" => b_raw["commit"],
+    "recorded_in_commit" => b_raw["recorded_in_commit"],
+    "updated_at" => b_raw["updated_at"],
+    "runner" => b_raw["runner"],
+    "benchmark_ips_version" => b_raw["benchmark_ips_version"],
+    "warmup_s" => b_raw["warmup_s"],
+    "time_s" => b_raw["time_s"],
+    "config_matched" => (b_raw["warmup_s"] == options[:warmup_jit] && b_raw["time_s"] == options[:time_jit]),
+    "matched" => matched_count,
+    "total" => baseline[:by_id].length,
+  }
+end
 
 puts
 puts format(

@@ -83,54 +83,93 @@ begin
 
   if phase == "zjit_stats"
     unless defined?(RubyVM::ZJIT) && RubyVM::ZJIT.respond_to?(:stats_enabled?) && RubyVM::ZJIT.stats_enabled?
-      emit("status" => "ok", "zjit_side_exits" => nil, "stats_iters" => 0)
+      emit("status" => "ok", "zjit_side_exits" => nil, "zjit_probe_capped" => false, "stats_iters" => 0, "warmup_iters" => 0)
       exit 0
     end
 
     # Warm up ZJIT past DEFAULT_CALL_THRESHOLD=30 AND the v1->v2 recompile window
-    # (~60 calls, since num_exits_until_invalidate = max(5, call_threshold) = 30)
-    # so we measure true steady-state side exits rather than cold warmup exits.
-    # Under --zjit-stats-quiet, multi-MB workloads (>0.4s/call) are bounded by
-    # a 12s wall-time budget.
-    t_first = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    runner.call(ctx)
-    single_call_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t_first
+    # (~60 calls, since num_exits_until_invalidate = max(5, call_threshold) = 30),
+    # then probe steady-state side exits. If exits are still settling (e.g. rotating
+    # selectors or polymorphic paths), continue warming in bursts up to the call/time
+    # cap so warmup artifacts do not masquerade as steady-state exits.
+    min_warmup = 65
+    max_warmup = 650
+    warmup_budget_s = 14.5
 
-    warmup_target = if single_call_s < 0.15
-      80
-    elsif single_call_s < 0.4
-      50
-    else
-      6
+    run_probe = lambda do
+      RubyVM::ZJIT.reset_stats!
+      p_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      p_iters = 0
+      loop do
+        runner.call(ctx)
+        p_iters += 1
+        elapsed_p = Process.clock_gettime(Process::CLOCK_MONOTONIC) - p_start
+        break if p_iters >= 20
+        break if p_iters >= 5 && elapsed_p >= 0.2
+        break if p_iters >= 2 && elapsed_p >= 0.5
+        break if p_iters >= 1 && elapsed_p >= 1.0
+      end
+      [RubyVM::ZJIT.stats[:side_exit_count].to_i, p_iters]
     end
+
     warmup_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    w = 2
-    while w < warmup_target
-      break if w >= 3 && (Process.clock_gettime(Process::CLOCK_MONOTONIC) - warmup_start) >= 12.0
+    warmup_iters = 1 # smoke check above already ran call #1
+    capped = false
 
+    # Phase 1: reach the v1->v2 recompile window (min_warmup calls, bounded by wall time)
+    while warmup_iters < min_warmup
+      if warmup_iters >= 3 && (Process.clock_gettime(Process::CLOCK_MONOTONIC) - warmup_start) >= warmup_budget_s
+        capped = true
+        break
+      end
       runner.call(ctx)
-      w += 1
+      warmup_iters += 1
     end
 
-    # Separate post-warmup steady-state side-exit probe (5-20 iters, bounded on slow ops).
-    RubyVM::ZJIT.reset_stats!
-    probe_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    probe_iters = 0
-    loop do
-      runner.call(ctx)
-      probe_iters += 1
-      elapsed_p = Process.clock_gettime(Process::CLOCK_MONOTONIC) - probe_start
-      break if probe_iters >= 20
-      break if probe_iters >= 5 && elapsed_p >= 0.2
-      break if probe_iters >= 2 && elapsed_p >= 0.5
-      break if probe_iters >= 1 && elapsed_p >= 1.0
+    # Phase 2: measure steady-state exits; if non-zero and budget remains, keep warming
+    # in adaptive bursts until exits drop to 0 or stabilize across consecutive windows.
+    side_exits, probe_iters = run_probe.call
+    prev_rate = nil
+    stable_nonzero = 0
+
+    while side_exits > 0 && !capped && warmup_iters < max_warmup
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - warmup_start
+      if elapsed >= warmup_budget_s
+        capped = true
+        break
+      end
+
+      rate = side_exits.to_f / probe_iters
+      if rate >= 0.8 && prev_rate && (rate - prev_rate).abs <= 0.1
+        stable_nonzero += 1
+        break if stable_nonzero >= 2
+      else
+        stable_nonzero = 0
+      end
+      prev_rate = rate
+
+      # Estimate per-call cost to pick an appropriately sized next burst
+      avg_call_s = elapsed / warmup_iters
+      burst = avg_call_s < 0.005 ? 120 : (avg_call_s < 0.05 ? 30 : 10)
+      burst_target = [warmup_iters + burst, max_warmup].min
+      while warmup_iters < burst_target
+        if (Process.clock_gettime(Process::CLOCK_MONOTONIC) - warmup_start) >= warmup_budget_s
+          capped = true
+          break
+        end
+        runner.call(ctx)
+        warmup_iters += 1
+      end
+
+      side_exits, probe_iters = run_probe.call
     end
 
-    stats = RubyVM::ZJIT.stats
     emit(
       "status" => "ok",
-      "zjit_side_exits" => stats[:side_exit_count].to_i,
+      "zjit_side_exits" => side_exits,
+      "zjit_probe_capped" => capped,
       "stats_iters" => probe_iters,
+      "warmup_iters" => warmup_iters,
     )
     exit 0
   end

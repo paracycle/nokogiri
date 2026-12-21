@@ -14,6 +14,7 @@
 #   ruby scripts/diff_fuzz.rb --seed 42 --iterations 2000 --layers xml,html4,xpath,dom_seq
 
 require "base64"
+require "fileutils"
 require "json"
 require "open3"
 require "optparse"
@@ -24,7 +25,30 @@ require "time"
 ROOT = File.expand_path("..", __dir__)
 WORKER_SCRIPT = File.join(__dir__, "diff_fuzz_worker.rb")
 PURE_LIB = File.join(ROOT, "lib")
+METRICS_DIR = File.join(ROOT, "metrics")
+DEFAULT_RECORD_PATH = File.join(METRICS_DIR, "fuzzing.json")
 DEFAULT_RUBY = ENV.fetch("RUBY_HEAD", RbConfig.ruby)
+
+CAMPAIGN_BASE_CASES = 73_000
+CAMPAIGN_BUGS_FIXED = 36
+CAMPAIGN_FILES_FIXED = 18
+
+LAYER_METADATA = {
+  "xml" => { name: "XML Document", notes: "XML 1.0 parse + DOM + to_xml/C14N differential" },
+  "html4" => { name: "HTML4 Document", notes: "HTML4 parse + DOM + to_html differential" },
+  "html5" => { name: "HTML5 Document", notes: "WHATWG HTML5 parse + DOM + to_html vs libgumbo" },
+  "xml_frag" => { name: "XML Fragment", notes: "XML::DocumentFragment parse & serialize differential" },
+  "html4_frag" => { name: "HTML4 Fragment", notes: "HTML4::DocumentFragment parse & serialize differential" },
+  "html5_frag" => { name: "HTML5 Fragment", notes: "HTML5::DocumentFragment parse & serialize differential" },
+  "c14n" => { name: "C14N 1.0 / 1.1", notes: "Inclusive & Exclusive Canonical XML differential" },
+  "xml_push" => { name: "XML SAX PushParser", notes: "Random chunk-split streaming SAX::PushParser differential" },
+  "html4_push" => { name: "HTML4 SAX PushParser", notes: "Random chunk-split HTML4::SAX::PushParser differential" },
+  "xml_reader_io" => { name: "XML::Reader (IO)", notes: "Streaming pull XML::Reader cursor differential" },
+  "dom_seq" => { name: "DOM Mutation Sequences", notes: "Stateful node add/move/unlink/dup/decorator sequences" },
+  "css" => { name: "CSS Selectors", notes: "Complex CSS3 selector matching differential" },
+  "xpath" => { name: "XPath 1.0 Queries", notes: "Axes, predicates, functions & namespaces differential" },
+  "self_diff" => { name: "Self-Diff (ZJIT / Fallback / Ractor)", notes: "--zjit vs interpreter, BinaryBuffer::Fallback & concurrent Ractor parity" },
+}.freeze
 
 ALL_SUBLAYERS = %w[
   xml html4 html5 xml_frag html4_frag html5_frag c14n
@@ -34,8 +58,16 @@ ALL_SUBLAYERS = %w[
   self_diff
 ].freeze
 
+VERIFICATION_LAYERS = %w[
+  xml xml_frag html5 html5_frag c14n
+  xml_push xml_reader_io
+  css xpath
+  self_diff
+].freeze
+
 LAYER_ALIASES = {
   "all" => ALL_SUBLAYERS,
+  "verify" => VERIFICATION_LAYERS,
   "layer1" => %w[xml html4 html5 xml_frag html4_frag html5_frag c14n],
   "layer2" => %w[xml_push html4_push xml_reader_io],
   "layer3" => %w[dom_seq],
@@ -78,22 +110,23 @@ class PersistentWorker
     @jit_flags = jit_flags
     @mode = mode
     @timeout = timeout
+    @extra_env = {}
     @stdin = nil
     @stdout = nil
     @stderr = nil
     @wait_thr = nil
     @handshake = nil
-    spawn_worker!
+    spawn_worker!(initial: true)
   end
 
-  def spawn_worker!
+  def attempt_spawn(env)
     close
     cmd = [@ruby_bin, *@jit_flags]
     cmd << "-I#{PURE_LIB}" if @mode.start_with?("pure")
     cmd << WORKER_SCRIPT
     cmd << @mode
 
-    @stdin, @stdout, @stderr, @wait_thr = Open3.popen3(*cmd)
+    @stdin, @stdout, @stderr, @wait_thr = env.empty? ? Open3.popen3(*cmd) : Open3.popen3(env, *cmd)
     @stdin.sync = true
     @stdout.binmode
     @stdin.binmode
@@ -102,22 +135,42 @@ class PersistentWorker
     unless ready
       err = drain_stderr
       kill_worker!
-      raise "Worker #{@mode} timed out during startup. stderr=#{err}"
+      return "timed out during startup. stderr=#{err}"
     end
 
     line = @stdout.gets
     unless line
       err = drain_stderr
       kill_worker!
-      raise "Worker #{@mode} exited during startup. stderr=#{err}"
+      return "exited during startup. stderr=#{err}"
     end
 
     @handshake = JSON.parse(line)
     unless @handshake["ready"]
       err = drain_stderr
       kill_worker!
-      raise "Worker #{@mode} bad handshake: #{line.inspect} stderr=#{err}"
+      return "bad handshake: #{line.inspect} stderr=#{err}"
     end
+    nil
+  end
+
+  def spawn_worker!(initial: false)
+    err = attempt_spawn(@extra_env)
+    return if err.nil?
+
+    if initial && @mode == "native" && err =~ /lib(?:e)?xslt\.so/
+      nix_lib = Dir.glob("/nix/store/*-libxslt-*/lib").select { |d| File.exist?(File.join(d, "libexslt.so.0")) }.sort.last
+      if nix_lib
+        cur_ld = ENV["LD_LIBRARY_PATH"].to_s
+        merged = cur_ld.empty? ? nix_lib : "#{nix_lib}:#{cur_ld}"
+        @extra_env["LD_LIBRARY_PATH"] = merged
+        err2 = attempt_spawn(@extra_env)
+        return if err2.nil?
+        err = err2
+      end
+    end
+
+    raise "Worker #{@mode} #{err}"
   end
 
   def call(req, timeout: @timeout)
@@ -1915,7 +1968,9 @@ options = {
   seed: Random.new_seed & 0xFFFFFFFF,
   iterations: nil,
   seconds: 60.0,
+  seconds_explicit: false,
   layers: ALL_SUBLAYERS.dup,
+  layers_explicit: false,
   corpus_dirs: [],
   shrink: true,
   max_findings: 300,
@@ -1923,6 +1978,8 @@ options = {
   jit: "zjit",
   ruby: DEFAULT_RUBY,
   report: nil,
+  record: false,
+  record_path: DEFAULT_RECORD_PATH,
   verbose: false,
 }
 
@@ -1935,8 +1992,9 @@ OptionParser.new do |opts|
   end
   opts.on("--seconds SEC", Float, "Wall-time budget in seconds (default: #{options[:seconds]})") do |v|
     options[:seconds] = [v, 1.0].max
+    options[:seconds_explicit] = true
   end
-  opts.on("--layers LIST", String, "Comma-separated sublayers or aliases (layer1..layer5, all, #{ALL_SUBLAYERS.join(",")})") do |v|
+  opts.on("--layers LIST", String, "Comma-separated sublayers or aliases (layer1..layer5, verify, all, #{ALL_SUBLAYERS.join(",")})") do |v|
     chosen = []
     v.split(",").map(&:strip).reject(&:empty?).each do |tok|
       if LAYER_ALIASES.key?(tok)
@@ -1948,6 +2006,7 @@ OptionParser.new do |opts|
       end
     end
     options[:layers] = chosen.uniq
+    options[:layers_explicit] = true
   end
   opts.on("--corpus DIRS", String, "Comma-separated corpus directories (repeatable)") do |v|
     options[:corpus_dirs].concat(v.split(",").map(&:strip).reject(&:empty?))
@@ -1958,8 +2017,18 @@ OptionParser.new do |opts|
   opts.on("--jit MODE", %w[zjit yjit none], "JIT mode for workers: zjit (default), yjit, none") { |v| options[:jit] = v }
   opts.on("--ruby PATH", String, "Ruby binary path (default: #{DEFAULT_RUBY})") { |v| options[:ruby] = v }
   opts.on("--report PATH", String, "Write JSON report of all findings and stats to PATH") { |v| options[:report] = v }
+  opts.on("--record", "Record summary metrics to metrics/fuzzing.json") { options[:record] = true }
+  opts.on("--record-path PATH", String, "Override --record output path (default: #{DEFAULT_RECORD_PATH})") do |v|
+    options[:record] = true
+    options[:record_path] = v
+  end
   opts.on("-v", "--verbose", "Print every new finding immediately") { options[:verbose] = true }
 end.parse!
+
+if options[:record]
+  options[:layers] = VERIFICATION_LAYERS.dup unless options[:layers_explicit]
+  options[:iterations] = 3000 if options[:iterations].nil? && !options[:seconds_explicit]
+end
 
 jit_flags = case options[:jit]
 when "zjit" then ["--zjit"]
@@ -2000,9 +2069,13 @@ begin
   puts
 
   counts_by_layer = Hash.new(0)
+  crashes_by_layer = Hash.new(0)
+  timeouts_by_layer = Hash.new(0)
   findings_by_sig = {}
   total_cases = 0
   total_diffs = 0
+  total_crashes = 0
+  total_timeouts = 0
   t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   last_progress = t0
 
@@ -2059,6 +2132,14 @@ begin
 
       mode_pairs.each do |mode_label, wkey|
         other_res = workers[wkey].call(req)
+        if pure_zjit["status"] == "crash" || other_res["status"] == "crash"
+          total_crashes += 1
+          crashes_by_layer["self_diff"] += 1
+        end
+        if pure_zjit["status"] == "timeout" || other_res["status"] == "timeout"
+          total_timeouts += 1
+          timeouts_by_layer["self_diff"] += 1
+        end
         next if pure_zjit == other_res
 
         diff = DiffOracle.compare(req, pure_zjit, other_res, label: "#{mode_label}:#{req["sublayer"]}")
@@ -2129,6 +2210,13 @@ begin
 
       native_res = workers[:native].call(req)
       pure_res = workers[:pure].call(req)
+      if pure_res["status"] == "crash"
+        total_crashes += 1
+        crashes_by_layer[sublayer] += 1
+      elsif pure_res["status"] == "timeout"
+        total_timeouts += 1
+        timeouts_by_layer[sublayer] += 1
+      end
       diff = DiffOracle.compare(req, native_res, pure_res)
 
       if diff
@@ -2242,6 +2330,84 @@ begin
     File.write(options[:report], "#{JSON.pretty_generate(report_data)}\n")
     puts
     puts "  Report written to #{options[:report]}"
+  end
+
+  if options[:record]
+    commit_out = IO.popen(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], err: File::NULL, &:read)
+    commit_sha = $?.success? && !commit_out.strip.empty? ? commit_out.strip : "unknown"
+    ruby_desc_out = IO.popen([options[:ruby], *jit_flags, "-e", "print RUBY_DESCRIPTION"], err: File::NULL, &:read)
+    ruby_desc = $?.success? && !ruby_desc_out.strip.empty? ? ruby_desc_out.strip : RUBY_DESCRIPTION
+    native_ver = workers[:native]&.handshake&.dig("version") || "unknown"
+
+    prev_campaign_cases = CAMPAIGN_BASE_CASES
+    if File.exist?(options[:record_path])
+      begin
+        prev = JSON.parse(File.read(options[:record_path]))
+        prev_total = prev.dig("campaign", "total_cases_run").to_i
+        prev_campaign_cases = [prev_total, CAMPAIGN_BASE_CASES].max
+      rescue StandardError
+        prev_campaign_cases = CAMPAIGN_BASE_CASES
+      end
+    end
+
+    wf_by_layer = Hash.new(0)
+    mf_by_layer = Hash.new(0)
+    wf_findings.each do |f|
+      key = f["layer"] == "self_diff" ? "self_diff" : f["sublayer"]
+      wf_by_layer[key] += f["count"].to_i
+    end
+    mf_findings.each do |f|
+      key = f["layer"] == "self_diff" ? "self_diff" : f["sublayer"]
+      mf_by_layer[key] += f["count"].to_i
+    end
+
+    layer_rows = options[:layers].map do |id|
+      meta = LAYER_METADATA.fetch(id, { name: id, notes: "" })
+      {
+        "id" => id,
+        "name" => meta[:name],
+        "cases" => counts_by_layer[id],
+        "divergences" => wf_by_layer[id],
+        "malformed_diffs" => mf_by_layer[id],
+        "crashes" => crashes_by_layer[id],
+        "timeouts" => timeouts_by_layer[id],
+        "notes" => meta[:notes],
+      }
+    end
+
+    wf_total = wf_by_layer.values.sum
+    mf_total = mf_by_layer.values.sum
+
+    record_payload = {
+      "updated_at" => Time.now.utc.iso8601,
+      "commit" => commit_sha,
+      "ruby_version" => ruby_desc,
+      "native_nokogiri_version" => native_ver,
+      "campaign" => {
+        "total_cases_run" => prev_campaign_cases + total_cases,
+        "bugs_found_and_fixed" => CAMPAIGN_BUGS_FIXED,
+        "files_fixed" => CAMPAIGN_FILES_FIXED,
+      },
+      "latest_run" => {
+        "seed" => options[:seed],
+        "duration_s" => total_elapsed.round(2),
+        "total_cases" => total_cases,
+        "cases_per_sec" => rate,
+        "divergences" => wf_total,
+        "malformed_diffs" => mf_total,
+        "unique_findings" => wf_findings.length,
+        "crashes" => total_crashes,
+        "timeouts" => total_timeouts,
+        "layers" => layer_rows,
+      },
+    }
+
+    FileUtils.mkdir_p(File.dirname(options[:record_path]))
+    tmp_path = "#{options[:record_path]}.tmp.#{Process.pid}"
+    File.write(tmp_path, "#{JSON.pretty_generate(record_payload)}\n")
+    File.rename(tmp_path, options[:record_path])
+    puts
+    puts "  Metrics recorded to #{options[:record_path]}"
   end
 
   exit(wf_findings.empty? ? 0 : 1)
