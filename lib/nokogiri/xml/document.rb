@@ -308,6 +308,7 @@ module Nokogiri
           raise RuntimeError, "Document already has an internal subset"
         end
         dtd = DTD._fast_new(self, name.to_s, external_id, system_id)
+        decorate(dtd) if @decorators
         @internal_subset = dtd
         # Insert DTD before root element if one exists, otherwise append
         if (r = root)
@@ -323,12 +324,14 @@ module Nokogiri
           raise RuntimeError, "Document already has an external subset"
         end
         dtd = DTD._fast_new(self, name.to_s, external_id, system_id)
+        decorate(dtd) if @decorators
         @external_subset = dtd
         dtd
       end
 
       def create_entity(name, type = EntityDecl::INTERNAL_GENERAL, external_id = nil, system_id = nil, content = nil)
         decl = EntityDecl._fast_new(self, name.to_s, type, external_id, system_id, content)
+        decorate(decl) if @decorators
         _set_entity(name.to_s, decl)
         if @internal_subset
           @internal_subset._register_entity(decl)
@@ -482,6 +485,17 @@ module Nokogiri
 
       def decorate!
         traverse { |n| decorate(n) }
+        self
+      end
+
+      def _decorate_children
+        return self unless @decorators
+
+        c = @first_child
+        while c
+          c.traverse { |n| decorate(n) }
+          c = c._next_sibling
+        end
         self
       end
 

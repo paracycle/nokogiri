@@ -37,29 +37,34 @@ module Nokogiri
         tbl.freeze
       end
 
-      BLOCK_ELEMENTS = {
-        "html" => true, "head" => true, "body" => true, "frameset" => true,
-        "div" => true, "p" => true, "ul" => true, "ol" => true, "li" => true,
-        "dl" => true, "dt" => true, "dd" => true, "table" => true, "thead" => true,
-        "tbody" => true, "tfoot" => true, "tr" => true, "td" => true, "th" => true,
-        "colgroup" => true, "caption" => true, "form" => true, "fieldset" => true,
-        "blockquote" => true, "address" => true, "center" => true, "pre" => true,
-        "h1" => true, "h2" => true, "h3" => true, "h4" => true, "h5" => true, "h6" => true,
-        "hr" => true, "noscript" => true, "noframes" => true, "select" => true,
-        "optgroup" => true, "option" => true, "title" => true, "meta" => true,
-        "link" => true, "base" => true, "style" => true, "script" => true,
-        "section" => true, "article" => true, "nav" => true, "header" => true,
-        "footer" => true, "main" => true, "aside" => true,
+      # Exact libxml2 HTML4 non-inline element set (!info->isinline in HTMLtree.c)
+      NON_INLINE_ELEMENTS = {
+        "address" => true, "area" => true, "base" => true, "blockquote" => true,
+        "body" => true, "caption" => true, "center" => true, "col" => true,
+        "colgroup" => true, "dd" => true, "dir" => true, "div" => true,
+        "dl" => true, "dt" => true, "fieldset" => true, "form" => true,
+        "frame" => true, "frameset" => true, "h1" => true, "h2" => true,
+        "h3" => true, "h4" => true, "h5" => true, "h6" => true,
+        "head" => true, "hr" => true, "html" => true, "isindex" => true,
+        "legend" => true, "li" => true, "link" => true, "menu" => true,
+        "meta" => true, "noframes" => true, "noscript" => true, "ol" => true,
+        "optgroup" => true, "option" => true, "p" => true, "param" => true,
+        "pre" => true, "style" => true, "table" => true, "tbody" => true,
+        "td" => true, "tfoot" => true, "th" => true, "thead" => true,
+        "title" => true, "tr" => true, "ul" => true,
       }.freeze
 
-      TAG_VOID = 1
-      TAG_RAW = 2
-      TAG_BLOCK = 4
+      TAG_VOID        = 1
+      TAG_RAW         = 2
+      TAG_NON_INLINE  = 4
+      TAG_NO_CHILD_NL = 8 # p, pre: libxml2 suppresses formatting newlines inside direct children
       TAG_META = begin
         tags = {}
         VOID_ELEMENTS.each_key { |name| tags[name] = (tags[name] || 0) | TAG_VOID }
         RAW_TEXT_ELEMENTS.each_key { |name| tags[name] = (tags[name] || 0) | TAG_RAW }
-        BLOCK_ELEMENTS.each_key { |name| tags[name] = (tags[name] || 0) | TAG_BLOCK }
+        NON_INLINE_ELEMENTS.each_key { |name| tags[name] = (tags[name] || 0) | TAG_NON_INLINE }
+        tags["p"]   = (tags["p"] || 0) | TAG_NO_CHILD_NL
+        tags["pre"] = (tags["pre"] || 0) | TAG_NO_CHILD_NL
         tags.freeze
       end
 
@@ -204,7 +209,7 @@ module Nokogiri
         def cached_name_slot(name)
           nlen = name.bytesize
           return -1 if nlen == 0
-          slot = ((name.getbyte(0) * 33) ^ (name.getbyte(nlen - 1) * 7) ^ nlen) & 255
+          slot = ((name.getbyte(0) * 33) ^ (name.getbyte(nlen >> 1) * 13) ^ (name.getbyte(nlen - 1) * 7) ^ nlen) & 255
           return slot if @name_keys[slot].equal?(name)
 
           populate_name_slot(slot, name)
@@ -332,18 +337,15 @@ module Nokogiri
           if @as_html
             if Serializer::HAS_ERB_ESCAPE && len > 12
               escaped = Serializer::ERB_ESCAPE.html_escape(s)
-              if escaped.equal?(s) || (s.byteindex("'").nil? && (s.byteindex('"').nil? || s.byteindex("<!--").nil?))
-                return escaped
-              end
+              return escaped if escaped.equal?(s) || s.byteindex("'").nil?
             end
 
             i = 0
             while i < len
               b = s.getbyte(i)
               if b <= 62 && (b == 38 || b == 34 || b == 60 || b == 62)
-                has_ssi = s.byteindex('"') && s.byteindex("<!--")
                 out = Pure::BinaryBuffer.new(len + 16)
-                append_html_attr_slow_into(out, s, i, len, !has_ssi.nil?)
+                append_html_attr_slow_into(out, s, i, len)
                 return out
               end
               i += 1
@@ -361,7 +363,7 @@ module Nokogiri
           @buf.append_as_bytes(escape_attr_val(s))
         end
 
-        def append_html_attr_slow_into(buf, s, first_esc, len, escape_ssi_quote)
+        def append_html_attr_slow_into(buf, s, first_esc, len)
           buf.append_as_bytes(s.byteslice(0, first_esc)) if first_esc > 0
           seg_start = first_esc
           i = first_esc
@@ -376,7 +378,7 @@ module Nokogiri
               elsif b == 62 # >
                 buf << "&gt;"
               else # "
-                buf << (escape_ssi_quote ? "%22" : "&quot;")
+                buf << "&quot;"
               end
               seg_start = i + 1
             end
@@ -517,28 +519,33 @@ module Nokogiri
             end
 
             if defs.nil? && attrs.nil?
+              close_s = slot >= 0 ? @close_strs[slot] : nil
               if first && first._node_type == XML::Node::TEXT_NODE && first._next_sibling.nil? && !is_void
                 s = first._content
                 open_s = slot >= 0 ? @open_strs[slot] : "<#{name}>"
-                close_s = slot >= 0 ? @close_strs[slot] : "</#{name}>"
+                c_str = close_s || "</#{name}>"
                 if s && !s.empty?
                   txt = in_raw ? s : escape_html_text_val(s)
-                  buf.append_as_bytes(open_s, txt, close_s)
+                  buf.append_as_bytes(open_s, txt, c_str)
                 else
-                  buf.append_as_bytes(open_s, close_s)
+                  buf.append_as_bytes(open_s, c_str)
                 end
                 return
               end
               buf.append_as_bytes(slot >= 0 ? @open_strs[slot] : "<#{name}>")
             else
+              # Capture close_s BEFORE serialize_attrs, because boolean_attr? shares the
+              # direct-mapped NameCache and an attribute colliding on `slot` (e.g. table/title)
+              # would overwrite @close_strs[slot].
+              close_s = slot >= 0 ? @close_strs[slot] : nil
               buf.append_as_bytes(slot >= 0 ? @attr_open_strs[slot] : "<#{name}")
               serialize_ns_defs(elem, defs) if defs
               serialize_attrs(name, attrs) if attrs
               if first.nil?
                 if is_void
                   buf << (@as_xhtml ? " />" : ">")
-                elsif slot >= 0
-                  buf.append_as_bytes(">", @close_strs[slot])
+                elsif close_s
+                  buf.append_as_bytes(">", close_s)
                 else
                   buf.append_as_bytes("></", name, ">")
                 end
@@ -546,8 +553,6 @@ module Nokogiri
               end
               buf << ">"
             end
-
-            close_s = slot >= 0 ? @close_strs[slot] : nil
           else
             tflags = 0
             in_raw = false
@@ -600,40 +605,34 @@ module Nokogiri
                 c = c._next_sibling
               end
             end
-          elsif @as_html && @format && (tflags & TAG_BLOCK) != 0
-            # HTML4 formatting: only separate block element siblings with newlines (never indent inline elements!)
-            should_break = false
-            if first._next_sibling
-              should_break = true
-              c = first
-              while c
-                ct = c._node_type
-                if ct == XML::Node::TEXT_NODE || ct == XML::Node::CDATA_SECTION_NODE || ct == XML::Node::ENTITY_REF_NODE
-                  should_break = false
-                  break
-                elsif ct == XML::Node::ELEMENT_NODE && !tag_flag?(c._name, TAG_BLOCK)
-                  should_break = false
-                  break
-                end
-                c = c._next_sibling
-              end
+          elsif @as_html && @format
+            # Exact libxml2 HTMLtree.c htmlNodeDumpFormatOutput newline formatting
+            is_non_inline  = (tflags & TAG_NON_INLINE) != 0
+            allow_child_nl = (tflags & TAG_NO_CHILD_NL) == 0
+            has_multi      = !first._next_sibling.nil?
+            if is_non_inline && allow_child_nl && has_multi
+              ft = first._node_type
+              buf << "\n" if ft != XML::Node::TEXT_NODE && ft != XML::Node::ENTITY_REF_NODE
             end
 
             next_depth = depth + 1
-            if should_break
-              c = first
-              while c
-                buf << "\n"
-                serialize_node(c, next_depth, in_raw)
-                c = c._next_sibling
+            last_c = first
+            c = first
+            while c
+              serialize_node(c, next_depth, in_raw)
+              nxt = c._next_sibling
+              if nxt && allow_child_nl && c._node_type == XML::Node::ELEMENT_NODE &&
+                  c._namespace.nil? && tag_flag?(c._name, TAG_NON_INLINE)
+                nt = nxt._node_type
+                buf << "\n" if nt != XML::Node::TEXT_NODE && nt != XML::Node::ENTITY_REF_NODE
               end
-              buf << "\n"
-            else
-              c = first
-              while c
-                serialize_node(c, next_depth, in_raw)
-                c = c._next_sibling
-              end
+              last_c = c
+              c = nxt
+            end
+
+            if is_non_inline && allow_child_nl && has_multi
+              lt = last_c._node_type
+              buf << "\n" if lt != XML::Node::TEXT_NODE && lt != XML::Node::ENTITY_REF_NODE
             end
           else
             next_depth = depth + 1

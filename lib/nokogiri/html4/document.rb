@@ -34,6 +34,7 @@ module Nokogiri
           end
 
           doc.send(:initialize, *args)
+          doc.decorate(dtd) if doc._has_decorators?
           yield doc if block_given?
           doc
         end

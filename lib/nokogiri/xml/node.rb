@@ -415,7 +415,11 @@ module Nokogiri
           _sync_attr_to_parent
         else
           _unlink_all_children
-          _append_child_fast(Text._fast_new(@document, str, 0)) unless str.empty?
+          unless str.empty?
+            txt = Text._fast_new(@document, str, 0)
+            @document.decorate(txt) if @document._has_decorators?
+            _append_child_fast(txt)
+          end
         end
         str
       end
@@ -433,7 +437,9 @@ module Nokogiri
           _unlink_all_children
           unless str.empty?
             decoded = _decode_entities_basic(str)
-            _append_child_fast(Text._fast_new(@document, decoded, 0))
+            txt = Text._fast_new(@document, decoded, 0)
+            @document.decorate(txt) if @document._has_decorators?
+            _append_child_fast(txt)
           end
         end
         str
@@ -1382,6 +1388,8 @@ module Nokogiri
 
         target_doc._mark_has_ctrl_attr if target_doc && @document && @document._has_ctrl_attr?
         @document = target_doc
+        has_dec = target_doc && target_doc._has_decorators?
+        target_doc.decorate(self) if has_dec
         ns_map ||= {}.compare_by_identity
 
         # Clone namespace definitions into target_doc
@@ -1408,6 +1416,7 @@ module Nokogiri
             if (aobj = @attrs[i + 3])
               aobj._document = target_doc
               aobj._namespace = @attrs[i + 2]
+              target_doc.decorate(aobj) if has_dec
             end
             i += 4
           end

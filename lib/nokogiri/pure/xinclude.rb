@@ -108,7 +108,9 @@ module Nokogiri
                   enc = encoding ? (EncodingHandler.resolve_encoding(encoding) || Encoding::UTF_8) : Encoding::UTF_8
                   content = File.read(resolved_path, encoding: enc)
                   content = content.encode(Encoding::UTF_8) unless content.encoding == Encoding::UTF_8
-                  replacement_nodes = [XML::Text._fast_new(doc, content, 0)]
+                  txt = XML::Text._fast_new(doc, content, 0)
+                  doc.decorate(txt) if doc._has_decorators?
+                  replacement_nodes = [txt]
                 elsif parse_mode == "xml"
                   abs_path = File.expand_path(resolved_path)
                   if seen[abs_path] && (xpointer.nil? || xpointer.empty?)

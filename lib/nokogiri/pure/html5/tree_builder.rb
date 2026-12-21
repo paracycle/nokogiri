@@ -75,6 +75,7 @@ module Nokogiri
               builder.attach_foreign_namespaces(root)
             end
             doc._quirks_mode = builder.quirks_mode
+            doc._decorate_children if doc._has_decorators?
             doc
           end
 
@@ -85,7 +86,8 @@ module Nokogiri
           end
 
           def _parse_fragment_fast(fragment, input, context, max_attributes, max_errors, max_tree_depth, scripting)
-            builder = new(fragment.document, fragment, input, nil, max_attributes, max_errors, max_tree_depth,
+            doc = fragment.document
+            builder = new(doc, fragment, input, nil, max_attributes, max_errors, max_tree_depth,
               scripting)
             builder.setup_fragment_context(context)
             builder.run
@@ -104,6 +106,13 @@ module Nokogiri
               child = fragment._first_child
               while child
                 builder.attach_foreign_namespaces(child) if child._node_type == ELEMENT_NODE
+                child = child._next_sibling
+              end
+            end
+            if doc._has_decorators?
+              child = fragment._first_child
+              while child
+                child.traverse { |n| doc.decorate(n) }
                 child = child._next_sibling
               end
             end

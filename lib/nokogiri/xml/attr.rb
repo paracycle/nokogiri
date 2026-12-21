@@ -83,12 +83,15 @@ module Nokogiri
         if raw
           _populate_children_from_raw(raw)
         elsif !@content.empty?
-          _append_child_fast(Text._fast_new(@document, @content, @line))
+          txt = Text._fast_new(@document, @content, @line)
+          @document.decorate(txt) if @document && @document._has_decorators?
+          _append_child_fast(txt)
         end
       end
 
       def _populate_children_from_raw(raw)
         entities = @document._entities
+        has_dec = @document._has_decorators?
         len = raw.bytesize
         pos = 0
         buf = +""
@@ -116,11 +119,15 @@ module Nokogiri
                 next
               elsif entities && (decl = entities[ename])
                 unless buf.empty?
-                  _append_child_fast(Text._fast_new(@document, buf, @line))
+                  txt = Text._fast_new(@document, buf, @line)
+                  @document.decorate(txt) if has_dec
+                  _append_child_fast(txt)
                   buf = +""
                 end
                 resolved = decl.content ? Pure::XmlParser._decode_entities_into(decl.content, @document, true, nil) : nil
-                _append_child_fast(EntityReference._fast_new(@document, ename, resolved, @line))
+                eref = EntityReference._fast_new(@document, ename, resolved, @line)
+                @document.decorate(eref) if has_dec
+                _append_child_fast(eref)
                 pos = semi + 1
                 amp = raw.byteindex("&", pos)
                 next
@@ -132,7 +139,11 @@ module Nokogiri
           amp = raw.byteindex("&", pos)
         end
         buf << raw.byteslice(pos, len - pos) if pos < len
-        _append_child_fast(Text._fast_new(@document, buf, @line)) unless buf.empty?
+        unless buf.empty?
+          txt = Text._fast_new(@document, buf, @line)
+          @document.decorate(txt) if has_dec
+          _append_child_fast(txt)
+        end
       end
 
       def inspect_attributes

@@ -110,6 +110,7 @@ module Nokogiri
             c = c._next_sibling
           end
         end
+        target_doc.decorate(copy) if target_doc && target_doc._has_decorators?
         copy
       end
 

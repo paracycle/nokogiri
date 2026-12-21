@@ -130,6 +130,7 @@ module Nokogiri
 
           parser = new(doc, input, url, encoding, options_int)
           parser.parse_document
+          doc._decorate_children if doc._has_decorators?
           doc
         end
 
@@ -141,12 +142,14 @@ module Nokogiri
           parser.parse_fragment_into(wrapper, context_node)
 
           arr = []
+          has_dec = doc._has_decorators?
           c = wrapper._first_child
           while c
             nxt = c._next_sibling
             c._parent = nil
             c._prev_sibling = nil
             c._next_sibling = nil
+            c.traverse { |n| doc.decorate(n) } if has_dec
             arr << c
             c = nxt
           end

@@ -155,7 +155,11 @@ module Nokogiri
             end
           else
             s = String === arg ? arg : arg.to_s
-            elm._append_child_fast(Text._fast_new(doc, s, 0)) unless s.empty?
+            unless s.empty?
+              txt = Text._fast_new(doc, s, 0)
+              doc.decorate(txt) if doc._has_decorators?
+              elm._append_child_fast(txt)
+            end
           end
           i += 1
         end

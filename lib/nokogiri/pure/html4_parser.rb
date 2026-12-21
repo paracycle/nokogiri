@@ -27,13 +27,15 @@ module Nokogiri
         tbl[13] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # \r
         tbl[32] |= MASK_WS | MASK_ATTR_STOP | MASK_UNQUOTED_STOP # ' '
 
-        (65..90).each  { |b| tbl[b] |= MASK_TAG_START | MASK_TAG_CHAR } # A-Z
-        (97..122).each { |b| tbl[b] |= MASK_TAG_START | MASK_TAG_CHAR } # a-z
-        (48..57).each  { |b| tbl[b] |= MASK_TAG_CHAR } # 0-9
+        (65..90).each   { |b| tbl[b] |= MASK_TAG_START | MASK_TAG_CHAR } # A-Z
+        (97..122).each  { |b| tbl[b] |= MASK_TAG_START | MASK_TAG_CHAR } # a-z
+        (48..57).each   { |b| tbl[b] |= MASK_TAG_CHAR } # 0-9
+        tbl[0]  |= MASK_TAG_CHAR # NUL (replaced with U+FFFD in tag/attr names, libxml2 2.15+)
         tbl[45] |= MASK_TAG_CHAR # -
         tbl[46] |= MASK_TAG_CHAR # .
         tbl[58] |= MASK_TAG_CHAR # :
         tbl[95] |= MASK_TAG_CHAR # _
+        (128..255).each { |b| tbl[b] |= MASK_TAG_CHAR } # UTF-8 non-ASCII tag name bytes
 
         tbl[47] |= MASK_ATTR_STOP # /
         tbl[61] |= MASK_ATTR_STOP # =
@@ -429,6 +431,7 @@ module Nokogiri
 
           parser = new(doc, input, url, encoding, options_int, false)
           parser.parse_document
+          doc._decorate_children if doc._has_decorators?
           doc
         end
 
@@ -440,12 +443,14 @@ module Nokogiri
           parser.parse_fragment_into(wrapper)
 
           arr = []
+          has_dec = doc._has_decorators?
           c = wrapper._first_child
           while c
             nxt = c._next_sibling
             c._parent = nil
             c._prev_sibling = nil
             c._next_sibling = nil
+            c.traverse { |n| doc.decorate(n) } if has_dec
             arr << c
             c = nxt
           end
@@ -678,6 +683,7 @@ module Nokogiri
         @next_nl           = 0
         @next_amp          = 0
         @next_cr           = 0
+        @has_nul           = false
 
         @elem_stack        = []
         @tag_id_stack      = []
@@ -778,12 +784,14 @@ module Nokogiri
               @str = input
               @len = in_len
               @pos = 0
+              @has_nul = !input.byteindex("\0").nil?
               return
             else
               record_error("Invalid byte sequence in UTF-8")
               @str = input.scrub
               @len = @str.bytesize
               @pos = 0
+              @has_nul = !@str.byteindex("\0").nil?
               return
             end
           end
@@ -846,6 +854,7 @@ module Nokogiri
           @len = s.bytesize
           @pos = 0
         end
+        @has_nul = !@str.byteindex("\0").nil?
       end
 
       def transcode_to_utf8(bytes, source_enc)
@@ -1050,10 +1059,11 @@ module Nokogiri
               if @next_cr < text_end
                 raw = normalize_cr(raw)
               end
+              raw = raw.delete("\0") if @has_nul && raw.byteindex("\0")
               @pos = text_end
               if @can_merge_text != 0
                 merge_or_append_text(parent, raw, start_line)
-              else
+              elsif !raw.empty?
                 parent._link_text_child(@doc, raw, start_line)
               end
             else
@@ -1100,9 +1110,10 @@ module Nokogiri
               if @next_cr < text_end
                 raw = normalize_cr(raw)
               end
+              raw = raw.delete("\0") if @has_nul && raw.byteindex("\0")
               if @can_merge_text != 0
                 merge_or_append_text(parent, raw, start_line)
-              else
+              elsif !raw.empty?
                 parent._link_text_child(@doc, raw, start_line)
               end
             end
@@ -1430,6 +1441,7 @@ module Nokogiri
         # Fast-scan attributes directly into flat stride-4 array (nil if no attributes!)
         attrs_arr = nil
         self_closing = false
+        tag_closed = false
 
         while @pos < len
           pos = @pos
@@ -1444,11 +1456,13 @@ module Nokogiri
 
           if b == 62 # '>'
             @pos = pos + 1
+            tag_closed = true
             break
           elsif b == 47 # '/'
             if pos + 1 < len && str.getbyte(pos + 1) == 62 # '/>'
               @pos = pos + 2
               self_closing = true
+              tag_closed = true
               break
             else
               @pos = pos + 1
@@ -1560,6 +1574,7 @@ module Nokogiri
                 if @next_cr < vend
                   attr_val = normalize_cr(attr_val)
                 end
+                attr_val = replace_nul(attr_val) if @has_nul
               else
                 attr_val = ""
               end
@@ -1585,6 +1600,12 @@ module Nokogiri
           else
             attrs_arr = [attr_name, attr_val, nil, nil]
           end
+        end
+
+        # Unclosed start tag hitting EOF before '>' is discarded (matches libxml2 2.15+ / WHATWG)
+        unless tag_closed
+          parent = ensure_implicit_structure(parent, tag_id, flags, start_line) unless @in_body
+          return parent
         end
 
         # Implicit structure & auto-close (O(1) fast path when inside body!)
@@ -1701,6 +1722,7 @@ module Nokogiri
           else
             str.byteslice(content_start, content_end - content_start)
           end
+          raw = replace_nul(raw) if @has_nul
           if !decode_entities && !@nocdata
             elem._append_child_fast(XML::CDATA._fast_new(@doc, raw, start_line))
           else
@@ -1761,7 +1783,7 @@ module Nokogiri
         # Fast-path zero-alloc check against top of @elem_stack (inlined pop_one -> 0 calls!)
         top_idx = @depth - 1
         expected = @elem_stack[top_idx]._name
-        if expected.bytesize == name_len
+        if !@has_nul && expected.bytesize == name_len
           match = true
           k = 0
           while k < name_len
@@ -1786,7 +1808,7 @@ module Nokogiri
 
         # Mismatched closing tag: search stack for a matching open element
         closing_name = lowercase_slice(name_start, name_len)
-        idx = top_idx - 1
+        idx = @has_nul ? top_idx : top_idx - 1
         while idx >= min_depth
           if @elem_stack[idx]._name == closing_name
             # Unwind down to and including idx
@@ -1843,6 +1865,7 @@ module Nokogiri
               @pos = len
             end
           end
+          content = replace_nul(content) if @has_nul
           @can_merge_text = 0
           cmt = XML::Comment._fast_new(@doc, content, start_line)
           if @depth == 0
@@ -1892,6 +1915,7 @@ module Nokogiri
         # Per WHATWG HTML / libxml2 >= 2.14, emit as a Comment node up to '>' (or EOF).
         gt = str.byteindex(">", pos + 2)
         content = gt ? str.byteslice(pos + 2, gt - (pos + 2)) : str.byteslice(pos + 2, len - (pos + 2))
+        content = replace_nul(content) if @has_nul
         @pos = gt ? gt + 1 : len
         @can_merge_text = 0
         cmt = XML::Comment._fast_new(@doc, content, start_line)
@@ -2022,6 +2046,12 @@ module Nokogiri
         @pos = pos
       end
 
+      def replace_nul(s)
+        return s unless s.byteindex("\0")
+
+        s.gsub("\0", "\uFFFD")
+      end
+
       def lowercase_slice(start, nlen)
         s = @str.byteslice(start, nlen)
         # Fast check if any uppercase ASCII byte exists before calling downcase!
@@ -2034,6 +2064,7 @@ module Nokogiri
           end
           i += 1
         end
+        s = replace_nul(s) if @has_nul
         s
       end
 
