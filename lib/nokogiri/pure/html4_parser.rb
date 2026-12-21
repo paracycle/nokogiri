@@ -248,7 +248,7 @@ module Nokogiri
         # Elements that auto-close <p>
         [TAG_P, TAG_DIV, TAG_PRE, TAG_BLOCKQUOTE, TAG_ADDRESS, TAG_CENTER, TAG_FIELDSET,
          TAG_NOSCRIPT, TAG_LISTING, TAG_TABLE, TAG_FORM, TAG_H1, TAG_H2, TAG_H3,
-         TAG_H4, TAG_H5, TAG_H6, TAG_UL, TAG_OL, TAG_DL, TAG_DIR, TAG_MENU,
+         TAG_H4, TAG_H5, TAG_H6, TAG_UL, TAG_OL, TAG_DL, TAG_DT, TAG_DD, TAG_DIR, TAG_MENU,
          TAG_HR, TAG_ISINDEX, TAG_NOFRAMES, TAG_XMP,
          TAG_ARTICLE, TAG_ASIDE, TAG_FOOTER, TAG_HEADER, TAG_HGROUP,
          TAG_MAIN, TAG_NAV, TAG_SECTION].each { |id| f[id] |= FLAG_CLOSES_P }
@@ -348,6 +348,16 @@ module Nokogiri
       # Frozen ASCII single-character strings for zero-alloc numeric entity decoding (e.g. &#40; -> "(")
       ASCII_CHARS = Array.new(128) { |i| -i.chr(Encoding::UTF_8) }.freeze
 
+      # Windows-1252 C1 replacement table (0x80..0x9F) per WHATWG / libxml2 >= 2.14
+      WIN1252_C1 = [
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+      ].freeze
+
+      REPLACEMENT_CHAR = -"\uFFFD"
+
       # Pre-packed Fixnum lookup table for common HTML attribute names (<= 7 bytes)
       COMMON_ATTRS = %w[
         id class href src alt title style rel type name value target action method
@@ -417,7 +427,11 @@ module Nokogiri
       OPT_NOWARNING = XML::ParseOptions::NOWARNING
       OPT_NOBLANKS  = XML::ParseOptions::NOBLANKS
       OPT_NOCDATA   = XML::ParseOptions::NOCDATA
+      OPT_HUGE      = XML::ParseOptions::HUGE
       OPT_NOIMPLIED = 1 << 13 # libxml2 HTML_PARSE_NOIMPLIED
+
+      MAX_DEPTH      = 256
+      MAX_DEPTH_HUGE = 2048
 
       ENTITY_CHARS        = HTML4::EntityLookup::ENTITY_CHARS
       ENTITY_CHARS_PACKED = HTML4::EntityLookup::ENTITY_CHARS_PACKED
@@ -529,10 +543,11 @@ module Nokogiri
                   end
                   if i == end_pos && digits > 0
                     if val == 0 || val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF)
-                      return "\uFFFD"
+                      return REPLACEMENT_CHAR
                     end
                     return ascii_chars[val] if val < 128
-                    out_single = "".dup
+                    val = WIN1252_C1[val - 0x80] if val <= 0x9F
+                    out_single = +""
                     out_single << val
                     return out_single
                   end
@@ -615,10 +630,11 @@ module Nokogiri
                   end
                   if digits > 0
                     if val == 0 || val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF)
-                      out << "\uFFFD"
-                    else
-                      out << val
+                      val = 0xFFFD
+                    elsif val >= 0x80 && val <= 0x9F
+                      val = WIN1252_C1[val - 0x80]
                     end
+                    out << val
                     pos = i
                     amp = str.byteindex("&", pos)
                     next
@@ -715,6 +731,7 @@ module Nokogiri
         @noblanks          = (options_int & OPT_NOBLANKS) != 0
         @nocdata           = (options_int & OPT_NOCDATA) != 0
         @noimplied         = is_fragment || (options_int & OPT_NOIMPLIED) != 0
+        @max_depth         = (options_int & OPT_HUGE) != 0 ? MAX_DEPTH_HUGE : MAX_DEPTH
         @is_fragment       = is_fragment
 
         @str               = ""
@@ -732,6 +749,8 @@ module Nokogiri
         @depth             = 0
         @top_tag_id        = TAG_UNKNOWN
         @in_body           = is_fragment
+        @seen_head         = is_fragment
+        @seen_body         = is_fragment
         @has_doctype       = false
         @can_merge_text    = 0
 
@@ -1194,7 +1213,11 @@ module Nokogiri
         @tag_id_stack[@depth] = tag_id
         @depth += 1
         @top_tag_id = tag_id
-        @in_body = true if tag_id == TAG_BODY
+        @seen_head = true if tag_id == TAG_HEAD
+        if tag_id == TAG_BODY || tag_id == TAG_FRAMESET
+          @in_body = true
+          @seen_body = true
+        end
         elem
       end
 
@@ -1214,13 +1237,13 @@ module Nokogiri
         return parent if @noimplied || @in_body
 
         if @depth == 0
-          parent = push_implicit(@doc, "html", TAG_HTML, @line)
-          push_implicit(parent, "body", TAG_BODY, @line)
+          h = push_implicit(@doc, "html", TAG_HTML, @line)
+          @seen_body ? h : push_implicit(h, "body", TAG_BODY, @line)
         elsif @top_tag_id == TAG_HEAD
           parent = pop_one
-          push_implicit(parent, "body", TAG_BODY, @line)
+          @seen_body ? parent : push_implicit(parent, "body", TAG_BODY, @line)
         elsif @top_tag_id == TAG_HTML
-          push_implicit(parent, "body", TAG_BODY, @line)
+          @seen_body ? parent : push_implicit(parent, "body", TAG_BODY, @line)
         else
           parent
         end
@@ -1232,16 +1255,14 @@ module Nokogiri
         if @depth == 0
           if tag_id == TAG_HTML
             return @doc
-          elsif tag_id == TAG_HEAD
-            return push_implicit(@doc, "html", TAG_HTML, line)
-          elsif tag_id == TAG_BODY || tag_id == TAG_FRAMESET
+          elsif tag_id == TAG_HEAD || tag_id == TAG_BODY || tag_id == TAG_FRAMESET
             return push_implicit(@doc, "html", TAG_HTML, line)
           elsif (flags & FLAG_HEAD_ELEM) != 0
             h = push_implicit(@doc, "html", TAG_HTML, line)
-            return push_implicit(h, "head", TAG_HEAD, line)
+            return (@seen_head || @seen_body) ? h : push_implicit(h, "head", TAG_HEAD, line)
           else
             h = push_implicit(@doc, "html", TAG_HTML, line)
-            return push_implicit(h, "body", TAG_BODY, line)
+            return @seen_body ? h : push_implicit(h, "body", TAG_BODY, line)
           end
         end
 
@@ -1249,9 +1270,9 @@ module Nokogiri
           if tag_id == TAG_HEAD || tag_id == TAG_BODY || tag_id == TAG_FRAMESET
             return parent
           elsif (flags & FLAG_HEAD_ELEM) != 0
-            return push_implicit(parent, "head", TAG_HEAD, line)
+            return (@seen_head || @seen_body) ? parent : push_implicit(parent, "head", TAG_HEAD, line)
           else
-            return push_implicit(parent, "body", TAG_BODY, line)
+            return @seen_body ? parent : push_implicit(parent, "body", TAG_BODY, line)
           end
         end
 
@@ -1262,7 +1283,7 @@ module Nokogiri
             return pop_one
           else
             parent = pop_one
-            return push_implicit(parent, "body", TAG_BODY, line)
+            return @seen_body ? parent : push_implicit(parent, "body", TAG_BODY, line)
           end
         end
 
@@ -1335,19 +1356,10 @@ module Nokogiri
             break if tid == TAG_UL || tid == TAG_OL || tid == TAG_DIR || tid == TAG_MENU || tid == TAG_TABLE || tid == TAG_BODY
             i -= 1
           end
-        elsif tag_id == TAG_DT || tag_id == TAG_DD
-          i = @depth - 1
-          while i >= min_d
-            tid = ids[i]
-            if tid == TAG_DT || tid == TAG_DD
-              while @depth > i
-                parent = pop_one
-              end
-              break
-            end
-            break if tid == TAG_DL || tid == TAG_TABLE || tid == TAG_BODY
-            i -= 1
-          end
+        elsif tag_id == TAG_DT
+          parent = pop_one while @depth > min_d && @top_tag_id == TAG_DD
+        elsif tag_id == TAG_DD
+          parent = pop_one while @depth > min_d && @top_tag_id == TAG_DT
         elsif tag_id == TAG_OPTION
           parent = pop_one if @top_tag_id == TAG_OPTION
         elsif tag_id == TAG_OPTGROUP
@@ -1669,6 +1681,12 @@ module Nokogiri
           end
         end
 
+        if @depth >= @max_depth
+          record_error("Excessive depth in document: #{@max_depth}, use XML_PARSE_HUGE option", 114, 1, 3)
+          @pos = @len
+          return parent
+        end
+
         if @depth == 0
           elem = XML::Element._fast_new(@doc, tag_name, start_line)
           elem._attrs = attrs_arr if attrs_arr
@@ -1698,7 +1716,11 @@ module Nokogiri
         @tag_id_stack[@depth] = tag_id
         @depth += 1
         @top_tag_id = tag_id
-        @in_body = true if tag_id == TAG_BODY
+        @seen_head = true if tag_id == TAG_HEAD
+        if tag_id == TAG_BODY || tag_id == TAG_FRAMESET
+          @in_body = true
+          @seen_body = true
+        end
         elem
       end
 

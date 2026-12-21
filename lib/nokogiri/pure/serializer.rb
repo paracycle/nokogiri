@@ -24,6 +24,57 @@ module Nokogiri
       end
 
       class << self
+        def encode_special_chars(str)
+          len = str.bytesize
+          return +"" if len == 0
+
+          i = 0
+          while i < len
+            b = str.getbyte(i)
+            if b <= 62 && (b == 38 || b == 60 || b == 62 || b == 34 || b == 13 || (b < 32 && b != 9 && b != 10))
+              out = String.new("", capacity: len + 16)
+              out.force_encoding(str.encoding) if str.encoding != Encoding::UTF_8
+              encode_special_chars_slow(out, str, i, len)
+              out.force_encoding(Encoding::UTF_8) if out.encoding != Encoding::UTF_8
+              return out
+            end
+            i += 1
+          end
+          out = str.dup
+          out.force_encoding(Encoding::UTF_8) if out.encoding != Encoding::UTF_8
+          out
+        end
+
+        def encode_special_chars_slow(buf, str, first_esc, len)
+          buf << str.byteslice(0, first_esc) if first_esc > 0
+          seg_start = first_esc
+          i = first_esc
+          while i < len
+            b = str.getbyte(i)
+            if b <= 62 && (b == 38 || b == 60 || b == 62 || b == 34 || b == 13 || (b < 32 && b != 9 && b != 10))
+              buf << str.byteslice(seg_start, i - seg_start) if i > seg_start
+              if b == 38 # &
+                buf << "&amp;"
+              elsif b == 60 # <
+                buf << "&lt;"
+              elsif b == 62 # >
+                buf << "&gt;"
+              elsif b == 34 # "
+                buf << "&quot;"
+              elsif b == 13 # \r
+                buf << "&#13;"
+              elsif b == 0
+                raise ArgumentError, "string contains null byte"
+              else # invalid XML 1.0 C0 control
+                buf << "&#xFFFD;"
+              end
+              seg_start = i + 1
+            end
+            i += 1
+          end
+          buf << str.byteslice(seg_start, len - seg_start) if seg_start < len
+        end
+
         def escape_text(str)
           len = str.bytesize
           return str if len == 0

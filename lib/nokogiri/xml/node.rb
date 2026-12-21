@@ -385,16 +385,21 @@ module Nokogiri
       def content
         t = @node_type
         if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == COMMENT_NODE || t == PI_NODE || t == ATTRIBUTE_NODE
-          @content || ""
+          c = @content
+          c ? (c.frozen? ? +c : c) : +""
         elsif t == ENTITY_REF_NODE
-          @content || ""
+          c = @content
+          c ? (c.frozen? ? +c : c) : +""
         else
           fc = @first_child
-          return "" unless fc
+          return +"" unless fc
 
           if fc.equal?(@last_child)
             ft = fc._node_type
-            return fc._content || "" if ft == TEXT_NODE || ft == CDATA_SECTION_NODE
+            if ft == TEXT_NODE || ft == CDATA_SECTION_NODE
+              c = fc._content
+              return c ? (c.frozen? ? +c : c) : +""
+            end
           end
 
           _extract_subtree_content
@@ -450,7 +455,7 @@ module Nokogiri
 
       def encode_special_chars(string)
         str = string.to_s
-        Pure::Serializer.escape_text(str)
+        Pure::Serializer.encode_special_chars(str)
       end
 
       # Language attribute (xml:lang)

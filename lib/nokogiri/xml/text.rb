@@ -22,7 +22,7 @@ module Nokogiri
           end
           doc = doc_or_node.document
           node = allocate
-          node._init_node(doc, Node::TEXT_NODE, "text", content.to_s, 0)
+          node._init_node(doc, Node::TEXT_NODE, "text", +content.to_s, 0)
           node.send(:initialize, content, doc, *rest)
           doc.decorate(node) if doc._has_decorators?
           yield node if block_given?

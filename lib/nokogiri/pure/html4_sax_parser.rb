@@ -70,6 +70,8 @@ module Nokogiri
         @depth            = 0
         @top_tag_id       = TAG_UNKNOWN
         @in_body          = false
+        @seen_head        = false
+        @seen_body        = false
 
         # Incremental buffer for PushParser
         @buffer           = +""
@@ -425,7 +427,11 @@ module Nokogiri
         @tag_id_stack[@depth] = tag_id
         @depth += 1
         @top_tag_id = tag_id
-        @in_body = true if tag_id == TAG_BODY
+        @seen_head = true if tag_id == TAG_HEAD
+        if tag_id == TAG_BODY || tag_id == TAG_FRAMESET
+          @in_body = true
+          @seen_body = true
+        end
         @handler.start_element(name, attrs)
       end
 
@@ -446,12 +452,12 @@ module Nokogiri
 
         if @depth == 0
           push_element("html", TAG_HTML, [])
-          push_element("body", TAG_BODY, [])
+          push_element("body", TAG_BODY, []) unless @seen_body
         elsif @top_tag_id == TAG_HEAD
           pop_one
-          push_element("body", TAG_BODY, [])
+          push_element("body", TAG_BODY, []) unless @seen_body
         elsif @top_tag_id == TAG_HTML
-          push_element("body", TAG_BODY, [])
+          push_element("body", TAG_BODY, []) unless @seen_body
         end
       end
 
@@ -463,18 +469,18 @@ module Nokogiri
             push_element("html", TAG_HTML, [])
           elsif (flags & FLAG_HEAD_ELEM) != 0
             push_element("html", TAG_HTML, [])
-            push_element("head", TAG_HEAD, [])
+            push_element("head", TAG_HEAD, []) unless @seen_head || @seen_body
           else
             push_element("html", TAG_HTML, [])
-            push_element("body", TAG_BODY, [])
+            push_element("body", TAG_BODY, []) unless @seen_body
           end
         elsif @top_tag_id == TAG_HTML
           if tag_id == TAG_HEAD || tag_id == TAG_BODY || tag_id == TAG_FRAMESET
             return
           elsif (flags & FLAG_HEAD_ELEM) != 0
-            push_element("head", TAG_HEAD, [])
+            push_element("head", TAG_HEAD, []) unless @seen_head || @seen_body
           else
-            push_element("body", TAG_BODY, [])
+            push_element("body", TAG_BODY, []) unless @seen_body
           end
         elsif @top_tag_id == TAG_HEAD
           if (flags & FLAG_HEAD_ELEM) != 0 || tag_id == TAG_NOSCRIPT || tag_id == TAG_OBJECT
@@ -483,7 +489,7 @@ module Nokogiri
             pop_one
           else
             pop_one
-            push_element("body", TAG_BODY, [])
+            push_element("body", TAG_BODY, []) unless @seen_body
           end
         end
       end
@@ -541,17 +547,10 @@ module Nokogiri
             break if tid == TAG_UL || tid == TAG_OL || tid == TAG_DIR || tid == TAG_MENU || tid == TAG_TABLE || tid == TAG_BODY
             i -= 1
           end
-        elsif tag_id == TAG_DT || tag_id == TAG_DD
-          i = @depth - 1
-          while i >= 0
-            tid = ids[i]
-            if tid == TAG_DT || tid == TAG_DD
-              pop_one while @depth > i
-              break
-            end
-            break if tid == TAG_DL || tid == TAG_TABLE || tid == TAG_BODY
-            i -= 1
-          end
+        elsif tag_id == TAG_DT
+          pop_one while @depth > 0 && @top_tag_id == TAG_DD
+        elsif tag_id == TAG_DD
+          pop_one while @depth > 0 && @top_tag_id == TAG_DT
         elsif tag_id == TAG_OPTION
           pop_one if @top_tag_id == TAG_OPTION
         elsif tag_id == TAG_OPTGROUP

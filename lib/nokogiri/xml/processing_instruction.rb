@@ -23,13 +23,6 @@ module Nokogiri
 
       def initialize(_document, _name, _content = "", *_rest)
       end
-
-      def content
-        @content || ""
-      end
-      alias_method :text, :content
-      alias_method :inner_text, :content
-      alias_method :to_str, :content
     end
   end
 end

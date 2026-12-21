@@ -361,11 +361,6 @@ module Nokogiri
           Node.new(:PSEUDO_CLASS, [fn])
         elsif @cur[0] == :IDENT
           Node.new(:PSEUDO_CLASS, [advance[1]])
-        elsif @cur[0] == ":"
-          # Double-colon pseudo-element ::first-line etc.
-          advance
-          unexpected! unless @cur && @cur[0] == :IDENT
-          Node.new(:PSEUDO_CLASS, [advance[1]])
         else
           unexpected!
         end
