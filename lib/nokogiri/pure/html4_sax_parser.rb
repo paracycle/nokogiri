@@ -56,10 +56,12 @@ module Nokogiri
       TAG_NOSCRIPT           = Html4Parser::TAG_NOSCRIPT
       TAG_OBJECT             = Html4Parser::TAG_OBJECT
 
-      def initialize(handler, encoding = nil, replace_entities: true)
+      def initialize(handler, encoding = nil, replace_entities: true, push_mode: false)
         @handler          = handler
         @encoding         = encoding # Ruby Encoding or nil (autodetect)
         @replace_entities = replace_entities
+        @push_mode        = push_mode
+        @options          = 0
         @started          = false
         @finished         = false
 
@@ -71,6 +73,7 @@ module Nokogiri
 
         # Incremental buffer for PushParser
         @buffer           = +""
+        @raw_buf          = String.new(encoding: Encoding::ASCII_8BIT)
         @raw_mode_tag     = nil # Tag name if paused inside <script>/<style>/<title>/<textarea>
         @raw_mode_rcdata  = false
         @line             = 1
@@ -78,6 +81,7 @@ module Nokogiri
       end
 
       attr_reader :line, :column
+      attr_accessor :options
 
       def parse_complete(raw_input)
         return if raw_input.nil?
@@ -95,7 +99,10 @@ module Nokogiri
         start_doc_once
 
         if chunk && !chunk.empty?
-          decoded = decode_chunk(chunk)
+          decoded = decode_chunk(chunk, last_chunk)
+          @buffer << decoded if decoded && !decoded.empty?
+        elsif last_chunk && !@raw_buf.empty?
+          decoded = decode_chunk("".b, true)
           @buffer << decoded if decoded && !decoded.empty?
         end
 
@@ -118,8 +125,12 @@ module Nokogiri
         # Close any remaining open raw-text element
         if @raw_mode_tag
           unless @buffer.empty?
-            text = @raw_mode_rcdata ? Html4Parser.decode_html_entities(@buffer) : @buffer
-            @handler.characters(text) unless text.empty?
+            if @raw_mode_rcdata
+              text = Html4Parser.decode_html_entities(@buffer)
+              @handler.characters(text) unless text.empty?
+            else
+              @handler.cdata_block(@buffer)
+            end
             @buffer = +""
           end
           @handler.end_element(@raw_mode_tag)
@@ -157,23 +168,56 @@ module Nokogiri
         transcode_with_errors(raw_input, source_enc)
       end
 
-      def decode_chunk(chunk)
+      def decode_chunk(chunk, last_chunk = true)
         source_enc = @encoding
-        if source_enc
-          transcode_with_errors(chunk, source_enc)
-        elsif chunk.encoding == Encoding::UTF_8 || chunk.encoding == Encoding::US_ASCII
-          if chunk.valid_encoding?
-            chunk
-          else
-            @handler.error("Invalid bytes in character encoding")
-            chunk.scrub
+        if source_enc.nil? || source_enc == Encoding::UTF_8 || source_enc == Encoding::US_ASCII
+          if chunk.encoding != Encoding::ASCII_8BIT && chunk.encoding != Encoding::UTF_8 && chunk.encoding != Encoding::US_ASCII
+            return transcode_with_errors(chunk, chunk.encoding)
           end
-        elsif chunk.encoding == Encoding::ASCII_8BIT
-          s = chunk.dup.force_encoding(Encoding::UTF_8)
-          s.valid_encoding? ? s : s.scrub
+          @raw_buf << (chunk.encoding == Encoding::ASCII_8BIT ? chunk : chunk.b)
+          rlen = @raw_buf.bytesize
+          return "" if rlen == 0
+
+          take = rlen
+          unless last_chunk
+            tail = incomplete_utf8_tail_bytes(@raw_buf, rlen)
+            take = rlen - tail
+            return "" if take == 0
+          end
+          slice = take == rlen ? @raw_buf : @raw_buf.byteslice(0, take)
+          @raw_buf = take == rlen ? String.new(encoding: Encoding::ASCII_8BIT) : @raw_buf.byteslice(take, rlen - take)
+          s = slice.force_encoding(Encoding::UTF_8)
+          unless s.valid_encoding?
+            msg = "Invalid bytes in character encoding"
+            @handler.error(msg)
+            if @push_mode && @encoding && (@options & XML::ParseOptions::RECOVER) == 0
+              raise XML::SyntaxError.new(msg, line: @line, column: @column, level: 2)
+            end
+            s = s.scrub
+          end
+          s
         else
-          transcode_with_errors(chunk, chunk.encoding)
+          transcode_with_errors(chunk, source_enc)
         end
+      end
+
+      def incomplete_utf8_tail_bytes(raw, rlen)
+        return 0 if rlen == 0
+        last = raw.getbyte(rlen - 1)
+        return 0 if last < 0x80
+
+        i = rlen - 1
+        min_i = rlen > 4 ? rlen - 4 : 0
+        while i >= min_i
+          b = raw.getbyte(i)
+          if (b & 0xC0) != 0x80
+            expected = b < 0xE0 ? 2 : (b < 0xF0 ? 3 : (b < 0xF8 ? 4 : 1))
+            have = rlen - i
+            return have < expected ? have : 0
+          end
+          i -= 1
+        end
+        0
       end
 
       def transcode_with_errors(raw, source_enc)
@@ -232,8 +276,12 @@ module Nokogiri
             if close_pos
               if close_pos > pos
                 raw = str.byteslice(pos, close_pos - pos)
-                raw = Html4Parser.decode_html_entities(raw) if @raw_mode_rcdata && raw.byteindex("&")
-                @handler.characters(raw) unless raw.empty?
+                if @raw_mode_rcdata
+                  raw = Html4Parser.decode_html_entities(raw) if raw.byteindex("&")
+                  @handler.characters(raw) unless raw.empty?
+                else
+                  @handler.cdata_block(raw) unless raw.empty?
+                end
               end
               @handler.end_element(@raw_mode_tag)
               @raw_mode_tag = nil
@@ -241,20 +289,45 @@ module Nokogiri
               next
             elsif eof
               raw = str.byteslice(pos, len - pos)
-              raw = Html4Parser.decode_html_entities(raw) if @raw_mode_rcdata && raw.byteindex("&")
-              @handler.characters(raw) unless raw.empty?
+              if @raw_mode_rcdata
+                raw = Html4Parser.decode_html_entities(raw) if raw.byteindex("&")
+                @handler.characters(raw) unless raw.empty?
+              else
+                @handler.cdata_block(raw) unless raw.empty?
+              end
               @handler.end_element(@raw_mode_tag)
               @raw_mode_tag = nil
               pos = len
               break
             else
-              # Keep tail in buffer in case '</script>' straddles chunk boundary
+              # Keep tail in buffer in case '</script>' (or '&entity' in RCDATA) straddles chunk boundary
               keep = @raw_mode_tag.bytesize + 4
               safe_end = len - keep
+              while safe_end > pos && (str.getbyte(safe_end) & 0xC0) == 0x80
+                safe_end -= 1
+              end
+              if @raw_mode_rcdata && safe_end > pos
+                bi = safe_end - 1
+                min_bi = safe_end - 12
+                min_bi = pos if min_bi < pos
+                while bi >= min_bi
+                  cb = str.getbyte(bi)
+                  break if cb == 59 # ';'
+                  if cb == 38 # '&'
+                    safe_end = bi
+                    break
+                  end
+                  bi -= 1
+                end
+              end
               if safe_end > pos
                 raw = str.byteslice(pos, safe_end - pos)
-                raw = Html4Parser.decode_html_entities(raw) if @raw_mode_rcdata && raw.byteindex("&")
-                @handler.characters(raw) unless raw.empty?
+                if @raw_mode_rcdata
+                  raw = Html4Parser.decode_html_entities(raw) if raw.byteindex("&")
+                  @handler.characters(raw) unless raw.empty?
+                else
+                  @handler.cdata_block(raw) unless raw.empty?
+                end
                 pos = safe_end
               end
               break
@@ -306,7 +379,7 @@ module Nokogiri
 
             # If streaming (not eof) and there's a dangling '&' near the end, hold it back
             if !eof && lt.nil?
-              amp_tail = str.rindex("&")
+              amp_tail = str.byterindex("&")
               if amp_tail && amp_tail >= pos && (len - amp_tail) <= 12 && !str.byteindex(";", amp_tail)
                 text_end = amp_tail
                 break if text_end == pos
@@ -584,6 +657,7 @@ module Nokogiri
 
         attrs = []
         self_closing = false
+        unclosed_eof = false
 
         while true
           while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
@@ -592,6 +666,7 @@ module Nokogiri
           if pos >= len
             return nil unless eof
             @handler.error("Couldn't find end of Start Tag #{tag_name}")
+            unclosed_eof = true
             break
           end
 
@@ -692,7 +767,7 @@ module Nokogiri
               val = str.byteslice(vstart, pos - vstart)
             end
 
-            val = Html4Parser.decode_html_entities(val) if @replace_entities && val.byteindex("&")
+            val = Html4Parser.decode_html_entities(val, true) if @replace_entities && val.byteindex("&")
             attrs << [attr_name, val]
           else
             # Boolean / valueless attribute in HTML4 SAX passes nil as value (libxml2 compatible)
@@ -704,6 +779,7 @@ module Nokogiri
         unless @in_body
           ensure_implicit_structure(tag_id, flags)
         end
+        return pos if unclosed_eof && @push_mode
         if @depth > 0 && ((flags & FLAG_AUTOCLOSE_SPECIAL) != 0 || (TAG_FLAGS[@top_tag_id] & FLAG_OPEN_CLOSABLE) != 0)
           keep = handle_autoclose(tag_id, flags)
           return pos unless keep
@@ -753,6 +829,7 @@ module Nokogiri
         if pos >= len
           return nil unless eof
           @handler.error("expected '>'")
+          return pos if @push_mode
         elsif str.getbyte(pos) == 62 # '>'
           pos += 1
         else
@@ -784,7 +861,11 @@ module Nokogiri
           idx -= 1
         end
 
-        @handler.error("Unexpected end tag : #{closing_name}")
+        msg = "Unexpected end tag : #{closing_name}"
+        @handler.error(msg)
+        if @push_mode && (@options & XML::ParseOptions::RECOVER) == 0
+          raise XML::SyntaxError.new(msg, line: @line, column: pos, level: 2)
+        end
         pos
       end
 

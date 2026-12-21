@@ -203,7 +203,7 @@ class PureAuditRegressionsTest < Minitest::Test
     el.content = "Notes \"quoted\" & 'single' <tag> > \r café 日本語 €5"
     root.add_child(el)
 
-    xml = doc.to_xml(save_with: Nokogiri::XML::Node::SaveOptions::AS_XML)
+    xml = doc.to_xml(encoding: "UTF-8", save_with: Nokogiri::XML::Node::SaveOptions::AS_XML)
     assert_includes(xml, %(url="https://example.org/p?a=1&amp;b=2&amp;c=&lt;tag&gt;&amp;d=&quot;q&quot;&amp;e='apos'&#10;&#9;&#13;"))
     assert_includes(xml, %(short="a&amp;b'c&quot;d"))
     assert_includes(xml, %(>Notes "quoted" &amp; 'single' &lt;tag&gt; &gt; &#13; café 日本語 €5</item>))
@@ -258,7 +258,7 @@ class PureAuditRegressionsTest < Minitest::Test
     assert(deep_out.valid_encoding?)
     assert_equal("東京 <大阪> 🚀", Nokogiri::XML(deep_out).text.strip)
 
-    ns_doc = Nokogiri::XML(%(<s:Env xmlns:s="urn:s" xmlns:m="urn:m"><s:Item m:id="café &amp; 日本" s:n="1">値 &lt;1&gt;</s:Item></s:Env>))
+    ns_doc = Nokogiri::XML(%(<s:Env xmlns:s="urn:s" xmlns:m="urn:m"><s:Item m:id="café &amp; 日本" s:n="1">値 &lt;1&gt;</s:Item></s:Env>), nil, "UTF-8")
     ns_out = ns_doc.to_xml
     assert_equal(Encoding::UTF_8, ns_out.encoding)
     assert(ns_out.valid_encoding?)
@@ -357,7 +357,7 @@ class PureAuditRegressionsTest < Minitest::Test
     assert_equal(Encoding::UTF_8, plain.encoding)
 
     # 1. XML document & element serialization with multibyte UTF-8 + escapes + CR/LF/tab
-    xml_doc = Nokogiri::XML("<root xmlns:p='urn:café'><p:item attr='a &amp; &quot;café 日本語 🎉&quot;'>hello &lt;日本語&gt; &amp; café&#13;\n</p:item></root>")
+    xml_doc = Nokogiri::XML("<root xmlns:p='urn:café'><p:item attr='a &amp; &quot;café 日本語 🎉&quot;'>hello &lt;日本語&gt; &amp; café&#13;\n</p:item></root>", nil, "UTF-8")
     xml_doc.at_xpath("//p:item")["ctrl"] = "x\ty\nz\rw\u00a0é"
     xml_out = xml_doc.to_xml
     assert_equal(String, xml_out.class)

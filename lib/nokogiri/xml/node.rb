@@ -37,7 +37,6 @@ module Nokogiri
       IMPLIED_XPATH_CONTEXTS = [".//"].freeze # :nodoc:
       DECONSTRUCT_KEYS = [:name, :attributes, :children, :namespace, :content, :elements, :inner_html].freeze # :nodoc:
       DECONSTRUCT_METHODS = { attributes: :attribute_nodes }.freeze # :nodoc:
-      OBJ_DUP = Object.instance_method(:dup) # :nodoc:
 
       # Shape-stable initialization of ALL 13 core instance variables in one fixed order.
       # Every Node subclass MUST call _init_node first so ZJIT maintains monomorphic shapes.
@@ -408,11 +407,15 @@ module Nokogiri
       def content=(string)
         str = string.to_s
         t = @node_type
-        if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == COMMENT_NODE || t == PI_NODE
+        if t == TEXT_NODE || t == CDATA_SECTION_NODE
           @content = str
+        elsif t == COMMENT_NODE || t == PI_NODE
+          @content = Pure::Serializer.escape_text(str)
         elsif t == ATTRIBUTE_NODE
           @content = str
           _sync_attr_to_parent
+        elsif t == DTD_NODE || t == ENTITY_DECL || t == ELEMENT_DECL || t == ATTRIBUTE_DECL || t == ENTITY_REF_NODE
+          _unlink_all_children if t == DTD_NODE
         else
           _unlink_all_children
           unless str.empty?
@@ -921,42 +924,33 @@ module Nokogiri
         prefix = prefix.to_s unless prefix.nil?
         href = href.to_s unless href.nil?
 
-        if @node_type == ATTRIBUTE_NODE
-          ns = if @parent && @parent._node_type == ELEMENT_NODE
-            @parent.add_namespace_definition(prefix, href)
-          else
-            Namespace.new(@document, prefix, href)
+        element = (@node_type == ELEMENT_NODE) ? self : @parent
+
+        # Match libxml2 rb_xml_node_add_namespace_definition (xml_node.c):
+        # 1. Search in-scope namespace first via xmlSearchNs (self + element ancestors)
+        existing = element && element._node_type == ELEMENT_NODE ? element._lookup_namespace(prefix) : nil
+        if existing
+          if prefix.nil? || !element.equal?(self)
+            @namespace = existing
+            _sync_attr_to_parent if @node_type == ATTRIBUTE_NODE
           end
-          @namespace = ns
-          _sync_attr_to_parent
-          return ns
+          return existing
         end
 
-        defs = @ns_defs
-        if defs
-          i = 0
-          len = defs.length
-          while i < len
-            existing = defs[i]
-            if existing.prefix == prefix
-              return existing if existing.href == href
-              # Replace existing definition with same prefix
-              ns = Namespace.new(@document, prefix, href)
-              defs[i] = ns
-              @namespace = ns if prefix.nil? && @namespace.nil?
-              return ns
-            end
-            i += 1
-          end
-        else
-          defs = []
-          @ns_defs = defs
-        end
+        return nil unless element && element._node_type == ELEMENT_NODE
 
+        # 2. Not in scope: define new namespace on `element`
         ns = Namespace.new(@document, prefix, href)
-        defs << ns
-        if prefix.nil? && @node_type == ELEMENT_NODE && @namespace.nil?
+        defs = element._ns_defs
+        if defs
+          defs << ns
+        else
+          element._ns_defs = [ns]
+        end
+
+        if prefix.nil? || !element.equal?(self)
           @namespace = ns
+          _sync_attr_to_parent if @node_type == ATTRIBUTE_NODE
         end
         ns
       end
@@ -1383,6 +1377,31 @@ module Nokogiri
         nil
       end
 
+      def _define_local_namespace(prefix, href)
+        defs = @ns_defs
+        if defs
+          i = 0
+          len = defs.length
+          while i < len
+            d = defs[i]
+            if d.prefix == prefix
+              return d if d.href == href
+              ns = Namespace.new(@document, prefix, href)
+              defs[i] = ns
+              return ns
+            end
+            i += 1
+          end
+          ns = Namespace.new(@document, prefix, href)
+          defs << ns
+          ns
+        else
+          ns = Namespace.new(@document, prefix, href)
+          @ns_defs = [ns]
+          ns
+        end
+      end
+
       def _adopt_into_document(target_doc, ns_map = nil)
         return if @document.equal?(target_doc)
 
@@ -1404,6 +1423,12 @@ module Nokogiri
 
         if @namespace
           @namespace = ns_map[@namespace] ||= Namespace.new(target_doc, @namespace.prefix, @namespace.href)
+        end
+
+        if @node_type == ENTITY_REF_NODE
+          ents = target_doc ? target_doc._entities : nil
+          decl = ents ? ents[@name] : nil
+          @content = decl ? (decl.content || "") : ""
         end
 
         if @attrs
@@ -1455,7 +1480,7 @@ module Nokogiri
         elsif XML::EntityReference.equal?(kc)
           copy = XML::EntityReference.allocate
         else
-          return OBJ_DUP.bind_call(self).initialize_copy_with_args(self, level, target_doc, ns_map)
+          return Object.instance_method(:dup).bind_call(self).initialize_copy_with_args(self, level, target_doc, ns_map)
         end
 
         nstr = @name
@@ -1468,48 +1493,64 @@ module Nokogiri
           @line,
         )
 
-        if (orig_defs = @ns_defs)
-          dlen = orig_defs.length
-          new_defs = Array.new(dlen)
-          di = 0
-          while di < dlen
-            ns = orig_defs[di]
-            cns = Namespace.new(target_doc, ns.prefix, ns.href)
-            ns_map[ns] = cns
-            new_defs[di] = cns
-            di += 1
-          end
-          copy._ns_defs = new_defs
-        end
-
-        if (orig_ns = @namespace)
-          copy._namespace = ns_map[orig_ns] ||
-            (target_doc.equal?(@document) ? orig_ns : Namespace.new(target_doc, orig_ns.prefix, orig_ns.href))
-        end
-
-        if (src = @attrs)
-          len = src.length
-          dst = Array.new(len)
-          same_doc = target_doc.equal?(@document)
-          i = 0
-          while i < len
-            dst[i] = src[i]
-            sv = src[i + 1]
-            dst[i + 1] = (sv && !sv.frozen?) ? sv.dup : sv
-            ans = src[i + 2]
-            if ans
-              dst[i + 2] = ns_map[ans] || (same_doc ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
-            end
-            i += 4
-          end
-          copy._attrs = dst
-        end
-
         if level != 0
-          c = @first_child
-          while c
-            copy._append_child_fast(c._copy_node_fast(level, target_doc, ns_map, has_dec))
-            c = c._next_sibling
+          if (orig_defs = @ns_defs)
+            dlen = orig_defs.length
+            new_defs = Array.new(dlen)
+            di = 0
+            while di < dlen
+              ns = orig_defs[di]
+              cns = Namespace.new(target_doc, ns.prefix, ns.href)
+              ns_map[ns] = cns
+              new_defs[di] = cns
+              di += 1
+            end
+            copy._ns_defs = new_defs
+          end
+
+          if (orig_ns = @namespace)
+            mapped = ns_map[orig_ns]
+            if mapped
+              copy._namespace = mapped
+            else
+              cns = Namespace.new(target_doc, orig_ns.prefix, orig_ns.href)
+              ns_map[orig_ns] = cns
+              copy._namespace = cns
+              if copy._node_type == ELEMENT_NODE
+                cdefs = copy._ns_defs
+                if cdefs
+                  cdefs << cns
+                else
+                  copy._ns_defs = [cns]
+                end
+              end
+            end
+          end
+
+          if (src = @attrs)
+            len = src.length
+            dst = Array.new(len)
+            same_doc = target_doc.equal?(@document)
+            i = 0
+            while i < len
+              dst[i] = src[i]
+              sv = src[i + 1]
+              dst[i + 1] = (sv && !sv.frozen?) ? sv.dup : sv
+              ans = src[i + 2]
+              if ans
+                dst[i + 2] = ns_map[ans] || (same_doc ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
+              end
+              i += 4
+            end
+            copy._attrs = dst
+          end
+
+          if level != 2
+            c = @first_child
+            while c
+              copy._append_child_fast(c._copy_node_fast(level, target_doc, ns_map, has_dec))
+              c = c._next_sibling
+            end
           end
         end
 
@@ -1524,7 +1565,7 @@ module Nokogiri
           raise TypeError, "expected Nokogiri::XML::Node, got #{orig.class}"
         end
 
-        deep = level != 0
+        deep = level != 0 && level != 2
         target_doc = new_parent_doc || orig._document
         ns_map ||= {}.compare_by_identity
         same_doc = target_doc.equal?(orig._document)
@@ -1540,37 +1581,48 @@ module Nokogiri
           orig._line,
         )
 
-        if (orig_defs = orig._ns_defs)
-          new_defs = []
-          orig_defs.each do |ns|
-            cns = Namespace.new(target_doc, ns.prefix, ns.href)
-            ns_map[ns] = cns
-            new_defs << cns
-          end
-          @ns_defs = new_defs
-        end
-
-        if (orig_ns = orig._namespace)
-          @namespace = ns_map[orig_ns] ||
-            (same_doc ? orig_ns : Namespace.new(target_doc, orig_ns.prefix, orig_ns.href))
-        end
-
-        if (src = orig._attrs)
-          len = src.length
-          dst = Array.new(len)
-          i = 0
-          while i < len
-            dst[i] = src[i]
-            sv = src[i + 1]
-            dst[i + 1] = (sv && !sv.frozen?) ? sv.dup : sv
-            ans = src[i + 2]
-            dst[i + 2] = if ans
-              ns_map[ans] || (same_doc ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
+        if level != 0
+          if (orig_defs = orig._ns_defs)
+            new_defs = []
+            orig_defs.each do |ns|
+              cns = Namespace.new(target_doc, ns.prefix, ns.href)
+              ns_map[ns] = cns
+              new_defs << cns
             end
-            dst[i + 3] = nil
-            i += 4
+            @ns_defs = new_defs
           end
-          @attrs = dst
+
+          if (orig_ns = orig._namespace)
+            mapped = ns_map[orig_ns]
+            if mapped
+              @namespace = mapped
+            else
+              cns = Namespace.new(target_doc, orig_ns.prefix, orig_ns.href)
+              ns_map[orig_ns] = cns
+              @namespace = cns
+              if @node_type == ELEMENT_NODE
+                (@ns_defs ||= []) << cns
+              end
+            end
+          end
+
+          if (src = orig._attrs)
+            len = src.length
+            dst = Array.new(len)
+            i = 0
+            while i < len
+              dst[i] = src[i]
+              sv = src[i + 1]
+              dst[i + 1] = (sv && !sv.frozen?) ? sv.dup : sv
+              ans = src[i + 2]
+              dst[i + 2] = if ans
+                ns_map[ans] || (same_doc ? ans : Namespace.new(target_doc, ans.prefix, ans.href))
+              end
+              dst[i + 3] = nil
+              i += 4
+            end
+            @attrs = dst
+          end
         end
 
         has_dec = target_doc && target_doc._has_decorators?
@@ -1663,20 +1715,12 @@ module Nokogiri
           prefix = name.byteslice(0, colon)
           local = name.byteslice(colon + 1, name.bytesize - colon - 1)
           if prefix == "xmlns"
-            if Document::NCNAME_RE.match?(name)
-              add_namespace_definition(local, value)
-              return value
-            else
-              return _set_attr_with_ns_raw(name, value, nil)
-            end
+            return _set_attr_with_ns_raw(name, value, nil)
           end
           ns = _lookup_namespace(prefix)
           if ns
             return _set_attr_with_ns_raw(local, value, ns)
           end
-        elsif name == "xmlns"
-          add_namespace_definition(nil, value)
-          return value
         end
 
         _set_attr_with_ns_raw(name, value, nil)
@@ -1745,7 +1789,7 @@ module Nokogiri
         end
       end
 
-      def _reconcile_namespaces_on_attach(node, remap = nil)
+      def _reconcile_namespaces_on_attach(node, remap = nil, top = node)
         return unless node._node_type == ELEMENT_NODE
 
         p = node._parent
@@ -1784,8 +1828,15 @@ module Nokogiri
           in_scope = node._lookup_namespace(ns.prefix)
           if in_scope && in_scope.href == ns.href
             node._namespace = in_scope
+          elsif ns.prefix.nil? && in_scope && !(node._ns_defs && node._ns_defs.any? { |d| d.prefix.nil? })
+            # Inherited default namespace adopts new parent's default namespace when reparented
+            node._namespace = in_scope
+          elsif ns.prefix && !node.equal?(top) && !(top._ns_defs && top._ns_defs.any? { |d| d.prefix == ns.prefix }) &&
+              node._lookup_namespace(ns.prefix).nil?
+            # Match libxml2 xmlReconciliateNs: hoist undeclared prefix onto root of reparented subtree
+            node._namespace = top._define_local_namespace(ns.prefix, ns.href)
           else
-            node._namespace = node.add_namespace_definition(ns.prefix, ns.href)
+            node._namespace = node._define_local_namespace(ns.prefix, ns.href)
           end
         else
           # Step C: Unnamespaced element: resolve prefix:local or inherit default / parent namespace
@@ -1801,7 +1852,7 @@ module Nokogiri
             has_explicit_default_def = node._ns_defs && node._ns_defs.any? { |d| d.prefix.nil? }
             unless has_explicit_default_def
               def_ns = p._lookup_namespace(nil)
-              if def_ns && !def_ns.href.empty?
+              if def_ns
                 node._namespace = def_ns
               elsif @document.namespace_inheritance && p._namespace
                 node._namespace = p._namespace
@@ -1826,8 +1877,13 @@ module Nokogiri
                 if in_scope && in_scope.href == ans.href
                   attrs[i + 2] = in_scope
                   attrs[i + 3]._namespace = in_scope if attrs[i + 3]
+                elsif ans.prefix && !node.equal?(top) && !(top._ns_defs && top._ns_defs.any? { |d| d.prefix == ans.prefix }) &&
+                    node._lookup_namespace(ans.prefix).nil?
+                  new_ns = top._define_local_namespace(ans.prefix, ans.href)
+                  attrs[i + 2] = new_ns
+                  attrs[i + 3]._namespace = new_ns if attrs[i + 3]
                 else
-                  new_ns = node.add_namespace_definition(ans.prefix, ans.href)
+                  new_ns = node._define_local_namespace(ans.prefix, ans.href)
                   attrs[i + 2] = new_ns
                   attrs[i + 3]._namespace = new_ns if attrs[i + 3]
                 end
@@ -1852,16 +1908,32 @@ module Nokogiri
         # Step E: Recurse on element children
         c = node._first_child
         while c
-          _reconcile_namespaces_on_attach(c, remap) if c._node_type == ELEMENT_NODE
+          _reconcile_namespaces_on_attach(c, remap, top) if c._node_type == ELEMENT_NODE
           c = c._next_sibling
         end
       end
 
-      def add_child_node(node)
-        t = @node_type
-        if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == COMMENT_NODE || t == PI_NODE || t == ENTITY_REF_NODE
-          raise ArgumentError, "cannot add child to a #{self.class}"
+      def _validate_reparent!(target_parent, child_node)
+        pt = target_parent._node_type
+        ct = child_node._node_type
+        if pt == ATTRIBUTE_NODE
+          unless ct == TEXT_NODE || ct == ENTITY_REF_NODE
+            raise ArgumentError, "cannot reparent #{child_node.class} there"
+          end
+          return
         end
+        unless pt == ELEMENT_NODE || pt == DOCUMENT_NODE || pt == HTML_DOCUMENT_NODE || pt == DOCUMENT_FRAG_NODE
+          raise ArgumentError, "cannot reparent #{child_node.class} there"
+        end
+        if ct == ENTITY_DECL || ct == ELEMENT_DECL || ct == ATTRIBUTE_DECL ||
+            ct == DOCUMENT_NODE || ct == HTML_DOCUMENT_NODE ||
+            (ct == DTD_NODE && pt != DOCUMENT_NODE && pt != HTML_DOCUMENT_NODE)
+          raise ArgumentError, "cannot reparent #{child_node.class} there"
+        end
+      end
+
+      def add_child_node(node)
+        _validate_reparent!(self, node)
         _check_cycle!(self, node)
 
         node.unlink if node._parent
@@ -1886,6 +1958,7 @@ module Nokogiri
 
       def add_next_sibling_node(node)
         raise("Cannot add sibling to a node with no parent") unless @parent
+        _validate_reparent!(@parent, node)
         return node if node.equal?(self)
         _check_cycle!(@parent, node)
 
@@ -1909,6 +1982,7 @@ module Nokogiri
 
       def add_previous_sibling_node(node)
         raise("Cannot add sibling to a node with no parent") unless @parent
+        _validate_reparent!(@parent, node)
         return node if node.equal?(self)
         _check_cycle!(@parent, node)
 
@@ -1933,6 +2007,7 @@ module Nokogiri
       def replace_node(node)
         p = @parent
         raise("Cannot replace a node with no parent") unless p
+        _validate_reparent!(p, node)
         return self if node.equal?(self)
         _check_cycle!(p, node)
 
@@ -2024,6 +2099,9 @@ module Nokogiri
       end
 
       def in_context(contents, options_int)
+        if @node_type == DTD_NODE || @node_type == ENTITY_DECL || @node_type == ELEMENT_DECL || @node_type == ATTRIBUTE_DECL
+          raise RuntimeError, "error parsing fragment (1)"
+        end
         if @document.html?
           Pure::Html4Parser.parse_in_context(self, contents, options_int)
         else

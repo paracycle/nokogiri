@@ -105,7 +105,7 @@ module Nokogiri
             if builder.has_foreign
               child = fragment._first_child
               while child
-                builder.attach_foreign_namespaces(child) if child._node_type == ELEMENT_NODE
+                builder.attach_used_foreign_namespaces(child) if child._node_type == ELEMENT_NODE
                 child = child._next_sibling
               end
             end
@@ -1552,7 +1552,7 @@ module Nokogiri
         def ascii_downcase(str)
           return str unless str
 
-          result = String.new(capacity: str.bytesize)
+          result = String.new("", capacity: str.bytesize, encoding: Encoding::UTF_8)
           index = 0
           while index < str.bytesize
             byte = str.getbyte(index)

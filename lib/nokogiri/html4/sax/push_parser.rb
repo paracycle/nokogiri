@@ -23,10 +23,11 @@ module Nokogiri
 
           @encoding   = resolved_enc
           @sax_parser = HTML4::SAX::Parser.new(doc, encoding)
-          @runner     = Pure::Html4SaxParser.new(doc, resolved_enc, replace_entities: true)
+          @runner     = Pure::Html4SaxParser.new(doc, resolved_enc, replace_entities: true, push_mode: true)
         end
 
         def write(chunk, last_chunk = false)
+          @runner.options = @options
           @runner.feed_chunk(chunk, last_chunk)
           self
         end

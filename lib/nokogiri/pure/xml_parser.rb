@@ -346,6 +346,11 @@ module Nokogiri
         return @doc if @len == 0
 
         @is_ascii = @str.ascii_only? ? 1 : 0
+        unless @recover
+          if (m = @str.match(/[\x00-\x08\x0B\x0C\x0E-\x1F]/))
+            record_error("PCDATA invalid Char value #{m[0].getbyte(0)}")
+          end
+        end
         @doc._source_bytesize = @len
         parse_loop(@doc, false)
 
@@ -420,7 +425,7 @@ module Nokogiri
             enc = input.encoding
             if enc == Encoding::UTF_8 || enc == Encoding::US_ASCII
               decl_enc = (b0 == 60 && in_len > 10 && input.getbyte(1) == 63) ? sniff_xml_decl_encoding(input, 0) : nil
-              if decl_enc.nil? || decl_enc.equal?("UTF-8") || decl_enc.casecmp?("UTF-8") || decl_enc.casecmp?("UTF8")
+              if decl_enc.nil? || decl_enc.equal?("UTF-8") || (decl_enc.ascii_only? && (decl_enc.casecmp?("UTF-8") || decl_enc.casecmp?("UTF8")))
                 @str = input
                 @len = in_len
                 @pos = 0
@@ -430,6 +435,12 @@ module Nokogiri
                   @str = @str.scrub
                   @len = @str.bytesize
                 end
+                return
+              elsif !decl_enc.ascii_only?
+                record_error("Invalid encoding name", level: 3, code: 81, domain: 8)
+                @str = input.valid_encoding? ? input : input.scrub
+                @len = @str.bytesize
+                @pos = 0
                 return
               else
                 @doc._encoding = decl_enc
@@ -441,13 +452,21 @@ module Nokogiri
               end
             elsif enc == Encoding::ASCII_8BIT
               decl_enc = (b0 == 60 && in_len > 10 && input.getbyte(1) == 63) ? sniff_xml_decl_encoding(input, 0) : nil
-              if decl_enc.nil? || decl_enc.equal?("UTF-8") || decl_enc.casecmp?("UTF-8") || decl_enc.casecmp?("UTF8")
+              if decl_enc.nil? || decl_enc.equal?("UTF-8") || (decl_enc.ascii_only? && (decl_enc.casecmp?("UTF-8") || decl_enc.casecmp?("UTF8")))
                 s = input.dup.force_encoding(Encoding::UTF_8)
                 @doc._encoding = decl_enc if decl_enc
                 unless s.valid_encoding?
                   record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
                   s = s.scrub
                 end
+                @str = s
+                @len = s.bytesize
+                @pos = 0
+                return
+              elsif !decl_enc.ascii_only?
+                record_error("Invalid encoding name", level: 3, code: 81, domain: 8)
+                s = input.dup.force_encoding(Encoding::UTF_8)
+                s = s.scrub unless s.valid_encoding?
                 @str = s
                 @len = s.bytesize
                 @pos = 0
@@ -554,6 +573,13 @@ module Nokogiri
           bytes
         else
           bytes.dup.force_encoding(source_enc)
+        end
+        if source_enc == Encoding::UTF_8
+          unless s.valid_encoding?
+            record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
+            s = s.scrub
+          end
+          return s
         end
         s.encode(Encoding::UTF_8)
       rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError
@@ -759,7 +785,7 @@ module Nokogiri
               str.getbyte(pos + 7) == 65 && str.getbyte(pos + 8) == 91
           @pos = pos + 9
           parse_cdata(parent)
-        elsif pos + 8 < len && str.getbyte(pos + 2) == 68 && # 'DOCTYPE'
+        elsif parent.equal?(@doc) && pos + 8 < len && str.getbyte(pos + 2) == 68 && # 'DOCTYPE'
               str.getbyte(pos + 3) == 79 && str.getbyte(pos + 4) == 67 &&
               str.getbyte(pos + 5) == 84 && str.getbyte(pos + 6) == 89 &&
               str.getbyte(pos + 7) == 80 && str.getbyte(pos + 8) == 69
@@ -1247,7 +1273,8 @@ module Nokogiri
       end
 
       def split_qname(qname, colon)
-        slot = ((qname.getbyte(0) * 31) ^ (qname.getbyte(colon + 1) * 7) ^ qname.bytesize) & 127
+        b1 = (colon + 1 < qname.bytesize) ? qname.getbyte(colon + 1) : 0
+        slot = ((qname.getbyte(0) * 31) ^ (b1 * 7) ^ qname.bytesize) & 127
         if @qname_keys[slot].equal?(qname)
           return slot
         end
@@ -1508,6 +1535,8 @@ module Nokogiri
               (raw_entity_attrs ||= []).push(attrs_arr.length - 4, @last_raw_attr_val)
               @last_raw_attr_val = nil
             end
+          elsif acolon == 0 || acolon + 1 >= attr_qname.bytesize
+            record_error("Failed to parse QName '#{attr_qname}'")
           else
             has_prefixed_attr = true
             qslot = split_qname(attr_qname, acolon)
@@ -2070,7 +2099,13 @@ module Nokogiri
             break unless wb == 32 || wb == 9 || wb == 10 || wb == 13
             dstart += 1
           end
-          data = dstart < close ? str.byteslice(dstart, close - dstart) : ""
+          data = if @pos == close
+            nil
+          elsif dstart < close
+            str.byteslice(dstart, close - dstart)
+          else
+            ""
+          end
           @pos = close + 2
         end
 

@@ -421,7 +421,16 @@ module Nokogiri
           current = eval_step_single(step0, start, false)
           is_antichain = false
         end
-        return current if current.empty?
+        if current.empty?
+          # Validate namespace prefixes on remaining steps even if earlier step matched nothing (libxml2 parity)
+          vi = 1
+          while vi < slen
+            vp = steps[vi].prefix
+            resolve_prefix_uri(vp) if vp
+            vi += 1
+          end
+          return current
+        end
 
         si = 1
         while si < slen
@@ -440,7 +449,20 @@ module Nokogiri
               ci += 1
             end
             current = out
-          elsif is_antichain && (axis == AXIS_CHILD || axis == AXIS_SELF || axis == AXIS_NAMESPACE)
+          elsif axis == AXIS_NAMESPACE
+            # Each element has its own distinct namespace nodes in XPath 1.0 (even when
+            # sharing the same XML::Namespace object such as @doc._xml_namespace), and
+            # namespace nodes of e_i strictly precede those of e_j for i < j.
+            out = []
+            ci = 0
+            clen = current.length
+            while ci < clen
+              res = eval_namespace_step(step, current[ci])
+              out.concat(res) unless res.empty?
+              ci += 1
+            end
+            current = out
+          elsif is_antichain && (axis == AXIS_CHILD || axis == AXIS_SELF)
             out = []
             ci = 0
             clen = current.length
@@ -494,7 +516,15 @@ module Nokogiri
             is_antichain = false
           end
 
-          return current if current.empty?
+          if current.empty?
+            vi = si + 1
+            while vi < slen
+              vp = steps[vi].prefix
+              resolve_prefix_uri(vp) if vp
+              vi += 1
+            end
+            return current
+          end
           si += 1
         end
 
@@ -774,11 +804,20 @@ module Nokogiri
         end
 
         # Non-element node tests: node(), text(), comment(), processing-instruction()
+        start_len = out.length
         cur = base._first_child
         depth = 0
+        matched_depth = -1
         while cur
           nt = cur._node_type
           if nt != DTD_NODE && nt != DOCUMENT_TYPE_NODE && match_non_element_test?(cur, nt, test_type, local)
+            if track_nested != 0
+              if matched_depth >= 0
+                @step_nested = true
+              else
+                matched_depth = depth
+              end
+            end
             out << cur
           end
 
@@ -788,6 +827,7 @@ module Nokogiri
           else
             sib = cur._next_sibling
             if sib
+              matched_depth = -1 if matched_depth == depth
               cur = sib
             else
               while true
@@ -795,10 +835,12 @@ module Nokogiri
                   cur = nil
                   break
                 end
+                matched_depth = -1 if matched_depth == depth
                 cur = cur._parent
                 depth -= 1
                 sib = cur._next_sibling
                 if sib
+                  matched_depth = -1 if matched_depth == depth
                   cur = sib
                   break
                 end
@@ -807,9 +849,14 @@ module Nokogiri
           end
         end
 
-        if fast_kind != FAST_NONE && !out.empty?
-          filtered = apply_step_predicates(out, step)
-          out.replace(filtered)
+        if fast_kind != FAST_NONE && out.length > start_len
+          sub = (start_len == 0) ? out : out.slice!(start_len, out.length - start_len)
+          filtered = apply_step_predicates(sub, step)
+          if start_len == 0
+            out.replace(filtered)
+          else
+            out.concat(filtered)
+          end
         end
       end
 
@@ -1373,36 +1420,34 @@ module Nokogiri
       end
 
       # Fused //tag[positional_pred]: evaluates child::tag[preds] on base and each descendant element
+      # in exact pre-order document order (zero sorting, zero hash dedup!).
       def eval_descendant_child_step(step, base)
         # Resolve prefix early so unregistered prefix raises even on empty doc
         resolve_prefix_uri(step.prefix) if step.prefix
 
         out = []
-        append_child_step(step, base, out)
-
-        cur = base._first_child
-        while cur
-          if cur._node_type == ELEMENT_NODE
-            append_child_step(step, cur, out)
-            if (child = cur._first_child)
-              cur = child
-              next
-            end
-          end
-
-          while true
-            if (sib = cur._next_sibling)
-              cur = sib
-              break
-            end
-            cur = cur._parent
-            if cur.nil? || cur.equal?(base)
-              cur = nil
-              break
-            end
-          end
-        end
+        _eval_descendant_child_preorder(step, base, out)
         out
+      end
+
+      def _eval_descendant_child_preorder(step, node, out)
+        c = node._first_child
+        return unless c
+
+        matched = []
+        append_child_step(step, node, matched)
+        mlen = matched.length
+        mi = 0
+        while c
+          if mi < mlen && c.equal?(matched[mi])
+            out << c
+            mi += 1
+          end
+          if c._node_type == ELEMENT_NODE && c._first_child
+            _eval_descendant_child_preorder(step, c, out)
+          end
+          c = c._next_sibling
+        end
       end
 
       def append_attribute_step(step, base, out)
@@ -1788,16 +1833,15 @@ module Nokogiri
           out << xml_ns
         end
         scopes = el.namespace_scopes
-        i = 0
-        len = scopes.length
-        while i < len
+        i = scopes.length - 1
+        while i >= 0
           ns = scopes[i]
           if ns.href && !ns.href.empty?
             if test_type != TEST_NAME || (ns.prefix || EMPTY_STR) == local
               out << ns
             end
           end
-          i += 1
+          i -= 1
         end
       end
 
@@ -2464,7 +2508,7 @@ module Nokogiri
           argc == 0 ? node_string_value(ctx_node) : eval_to_string(args[0], ctx_node, pos, size)
         elsif fid == FN_CONCAT
           _check_arity!(argc, 2, 999_999, "concat")
-          buf = String.new(capacity: 32)
+          buf = String.new("", capacity: 32, encoding: Encoding::UTF_8)
           i = 0
           while i < argc
             buf << eval_to_string(args[i], ctx_node, pos, size)
@@ -2538,11 +2582,11 @@ module Nokogiri
         elsif fid == FN_FLOOR
           _check_arity!(argc, 1, 1, "floor")
           n = to_number(eval_expr(args[0], ctx_node, pos, size))
-          (n.nan? || n.infinite?) ? n : n.floor.to_f
+          (n.nan? || n.infinite? || n == 0.0) ? n : n.floor.to_f
         elsif fid == FN_CEILING
           _check_arity!(argc, 1, 1, "ceiling")
           n = to_number(eval_expr(args[0], ctx_node, pos, size))
-          if n.nan? || n.infinite?
+          if n.nan? || n.infinite? || n == 0.0
             n
           else
             c = n.ceil.to_f
@@ -2955,7 +2999,7 @@ module Nokogiri
         len = s.bytesize
         return EMPTY_STR if len == 0
 
-        buf = String.new(capacity: len)
+        buf = String.new("", capacity: len, encoding: Encoding::UTF_8)
         i = 0
         # Skip leading XML whitespace
         while i < len
@@ -3030,7 +3074,7 @@ module Nokogiri
           i += 1
         end
 
-        buf = String.new(capacity: s.bytesize)
+        buf = String.new("", capacity: s.bytesize, encoding: Encoding::UTF_8)
         s.each_char do |ch|
           repl = map[ch]
           buf << (repl.nil? ? ch : repl)

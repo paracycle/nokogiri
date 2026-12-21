@@ -130,6 +130,10 @@ module Nokogiri
 
         # DTD entity declarations: name => [:internal | :external, value_or_sysid]
         @entities          = nil
+        @default_attrs     = nil
+        @entity_exp_bytes  = 0
+        @entity_exp_depth  = 0
+        @enc_conv          = nil
         @has_external_dtd  = false
 
         # Document lifecycle flags
@@ -545,13 +549,17 @@ module Nokogiri
           raw = @raw_buf
         end
 
-        if @explicit_encoding
-          @stream_enc = @explicit_encoding
-        elsif bom_enc
+        if bom_enc
           @stream_enc = bom_enc
         else
           decl_enc = sniff_xml_decl_encoding(raw)
-          @stream_enc = decl_enc ? (EncodingHandler.resolve_encoding(decl_enc) || Encoding::UTF_8) : Encoding::UTF_8
+          if decl_enc
+            @stream_enc = EncodingHandler.resolve_encoding(decl_enc) || @explicit_encoding || Encoding::UTF_8
+          elsif @explicit_encoding
+            @stream_enc = @explicit_encoding
+          else
+            @stream_enc = Encoding::UTF_8
+          end
         end
       end
 
@@ -589,20 +597,23 @@ module Nokogiri
             @len = @str.bytesize
           end
         else
-          take = rlen
-          unless last_chunk
-            if enc == Encoding::UTF_16LE || enc == Encoding::UTF_16BE
-              take = rlen & ~1
-            elsif enc == Encoding::UTF_32LE || enc == Encoding::UTF_32BE
-              take = rlen & ~3
+          ec = (@enc_conv ||= Encoding::Converter.new(enc, Encoding::UTF_8))
+          s = String.new("", encoding: Encoding::UTF_8)
+          loop do
+            res = ec.primitive_convert(@raw_buf, s, nil, nil, partial_input: !last_chunk)
+            if res == :finished || res == :source_buffer_empty
+              break
+            elsif res == :destination_buffer_full
+              next
+            else
+              fire_start_document unless @doc_started
+              record_error("Invalid byte in #{enc.name} input")
+              return if @stopped && !@recovery
+              @raw_buf.byteslice!(0, 1) unless @raw_buf.empty?
+              s << "\uFFFD"
             end
-            return if take == 0
           end
-
-          slice = take == rlen ? raw : raw.byteslice(0, take)
-          @raw_buf = take == rlen ? String.new(encoding: Encoding::ASCII_8BIT) : raw.byteslice(take, rlen - take)
-          s = transcode_bytes_to_utf8(slice, enc)
-          return unless s
+          return if s.empty?
 
           if @len == 0
             @str = s
@@ -1307,6 +1318,49 @@ module Nokogiri
 
         @pos = pos
 
+        # Apply DTD <!ATTLIST> default attributes when present (nil on 99.9% of docs!)
+        if @default_attrs && (def_list = @default_attrs[qname])
+          di = 0
+          dlen = def_list.length
+          while di < dlen
+            daname = def_list[di]
+            daval  = def_list[di + 1]
+            # xmlns / xmlns:* default attrs are namespace declarations, not regular attributes
+            if daname == "xmlns" || daname.start_with?("xmlns:")
+              di += 2
+              next
+            end
+            present = false
+            if fast_v1
+              if v1_attrs
+                vi = 0
+                while vi < v1_attrs.length
+                  if v1_attrs[vi][0] == daname
+                    present = true
+                    break
+                  end
+                  vi += 1
+                end
+              end
+              (v1_attrs ||= []) << [daname, daval] unless present
+            elsif @cb_start_ns
+              pi = 0
+              while pi < pending_attrs.length
+                if pending_attrs[pi] == daname
+                  present = true
+                  break
+                end
+                pi += 3
+              end
+              unless present
+                dc = daname.byteindex(":") || -1
+                pending_attrs << daname << daval << dc
+              end
+            end
+            di += 2
+          end
+        end
+
         # Fast-path dispatch for handlers overriding start_element (NOT start_element_namespace)
         if fast_v1
           if v1_ns
@@ -1514,9 +1568,20 @@ module Nokogiri
               if entities && (entry = entities[name])
                 if !replace_entities
                   out << "&" << name << ";"
-                elsif entry[0] == :internal && depth < 40
+                elsif entry[0] == :internal
+                  if depth >= 40
+                    record_error("Maximum entity amplification factor exceeded")
+                    return out
+                  end
                   ev = entry[1]
-                  out << (ev.byteindex("&") ? decode_attr_entities(ev, depth + 1, true) : ev)
+                  @entity_exp_bytes += ev.bytesize
+                  if @entity_exp_bytes > 500_000
+                    record_error("Maximum entity amplification factor exceeded")
+                    return out
+                  end
+                  expanded = ev.byteindex("&") ? decode_attr_entities(ev, depth + 1, true) : ev
+                  return out if @stopped
+                  out << expanded
                 end
                 pos = semi + 1
                 amp = str.byteindex("&", pos)
@@ -1739,16 +1804,32 @@ module Nokogiri
               if entry
                 if entry[0] == :internal
                   val = entry[1]
-                  resolved = val.byteindex("&") ? decode_attr_entities(val, 0, true) : val
-                  if !@replace_entities
+                  @entity_exp_bytes += val.bytesize
+                  if @entity_exp_bytes > 500_000 || @entity_exp_depth >= 40
+                    record_error("Maximum entity amplification factor exceeded")
+                    return
+                  end
+                  if val.byteindex("<")
                     if !buf.empty?
                       @handler.characters(buf) if @cb_chars
                       buf = +""
                     end
-                    @handler.reference(name, resolved) if @cb_ref
-                    @handler.characters(resolved.dup) if @cb_chars && !resolved.empty?
+                    @handler.reference(name, val) if !@replace_entities && @cb_ref
+                    parse_entity_markup(val)
+                    return if @stopped
                   else
-                    buf << resolved
+                    resolved = val.byteindex("&") ? decode_attr_entities(val, 0, true) : val
+                    return if @stopped
+                    if !@replace_entities
+                      if !buf.empty?
+                        @handler.characters(buf) if @cb_chars
+                        buf = +""
+                      end
+                      @handler.reference(name, resolved) if @cb_ref
+                      @handler.characters(resolved.dup) if @cb_chars && !resolved.empty?
+                    else
+                      buf << resolved
+                    end
                   end
                 else
                   if !buf.empty?
@@ -1888,7 +1969,13 @@ module Nokogiri
           while dstart < close && (table[str.getbyte(dstart)] & MASK_WS) != 0
             dstart += 1
           end
-          data = dstart < close ? str.byteslice(dstart, close - dstart) : ""
+          data = if @pos == close
+            nil
+          elsif dstart < close
+            str.byteslice(dstart, close - dstart)
+          else
+            ""
+          end
           @pos = close + 2
         end
 
@@ -1897,7 +1984,14 @@ module Nokogiri
           return
         end
 
-        @handler.processing_instruction(target, data) if @cb_pi
+        if @cb_pi
+          if data && data.byteindex("\r")
+            data = data.dup if data.frozen?
+            data.gsub!("\r\n", "\n")
+            data.tr!("\r", "\n") if data.byteindex("\r")
+          end
+          @handler.processing_instruction(target, data)
+        end
       end
 
       def parse_doctype
@@ -1962,6 +2056,8 @@ module Nokogiri
               @pos = c ? c + 2 : len
             elsif @pos + 9 < len && str.byteslice(@pos, 9) == "<!ENTITY "
               parse_entity_decl
+            elsif @pos + 10 < len && str.byteslice(@pos, 10) == "<!ATTLIST "
+              parse_attlist_decl
             else
               gt = str.byteindex(">", @pos)
               @pos = gt ? gt + 1 : len
@@ -2005,6 +2101,91 @@ module Nokogiri
 
         gt = @str.byteindex(">", @pos)
         @pos = gt ? gt + 1 : @len
+      end
+
+      def parse_attlist_decl
+        @pos += 10
+        skip_ws
+        elem_name = scan_name
+        return unless elem_name
+
+        str = @str
+        len = @len
+        while @pos < len
+          skip_ws
+          break if @pos >= len
+          if str.getbyte(@pos) == 62 # '>'
+            @pos += 1
+            return
+          end
+
+          attr_name = scan_name
+          break unless attr_name
+          skip_ws
+
+          # Skip attribute type: either (a|b|c) enumeration, NOTATION (a|b), or keyword like CDATA/ID/NMTOKEN
+          if @pos < len && str.getbyte(@pos) == 40 # '('
+            rp = str.byteindex(")", @pos)
+            @pos = rp ? rp + 1 : len
+          else
+            atype = scan_name
+            skip_ws
+            if atype == "NOTATION" && @pos < len && str.getbyte(@pos) == 40
+              rp = str.byteindex(")", @pos)
+              @pos = rp ? rp + 1 : len
+            end
+          end
+
+          skip_ws
+          break if @pos >= len
+          if str.getbyte(@pos) == 35 # '#' -> #REQUIRED, #IMPLIED, #FIXED "val"
+            @pos += 1
+            kw = scan_name
+            skip_ws
+            if kw == "FIXED"
+              val = scan_quoted_string
+              if val
+                list = ((@default_attrs ||= {})[elem_name] ||= [])
+                list << attr_name << val
+              end
+            end
+          elsif str.getbyte(@pos) == 34 || str.getbyte(@pos) == 39
+            val = scan_quoted_string
+            if val
+              list = ((@default_attrs ||= {})[elem_name] ||= [])
+              list << attr_name << val
+            end
+          end
+        end
+
+        gt = @str.byteindex(">", @pos)
+        @pos = gt ? gt + 1 : @len
+      end
+
+      def parse_entity_markup(markup)
+        @entity_exp_depth += 1
+        saved_str = @str
+        saved_len = @len
+        saved_pos = @pos
+        saved_next_amp = @next_amp
+        saved_next_cr  = @next_cr
+        begin
+          @str = markup
+          @len = markup.bytesize
+          @pos = 0
+          @next_amp = markup.byteindex("&") || @len
+          @next_cr  = markup.byteindex("\r") || @len
+          while @pos < @len && !@stopped
+            scan_loop_memory
+          end
+        ensure
+          @str = saved_str
+          @len = saved_len
+          @pos = saved_pos
+          @next_amp = saved_next_amp
+          @next_cr  = saved_next_cr
+          @entity_exp_depth -= 1
+        end
       end
 
       def scan_quoted_string

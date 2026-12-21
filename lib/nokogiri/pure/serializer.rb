@@ -125,13 +125,14 @@ module Nokogiri
         end
 
         def serialize_to_string(node, encoding, indentation, save_options)
-          if (save_options & (SO::AS_HTML | SO::AS_XHTML)) != 0
-            return Html4Serializer.serialize_to_string(node, encoding, indentation, save_options)
-          end
-
           t = node._node_type
           is_doc = (t == XML::Node::DOCUMENT_NODE || t == XML::Node::HTML_DOCUMENT_NODE)
           doc = is_doc ? node : node._document
+          if (save_options & (SO::AS_HTML | SO::AS_XHTML)) != 0 ||
+              (doc && doc._node_type == XML::Node::HTML_DOCUMENT_NODE && (save_options & SO::AS_XML) == 0)
+            eff_opts = ((save_options & (SO::AS_HTML | SO::AS_XHTML)) == 0) ? (save_options | SO::AS_HTML) : save_options
+            return Html4Serializer.serialize_to_string(node, encoding, indentation, eff_opts)
+          end
           cap = if is_doc
             src_sz = node._source_bytesize
             if src_sz > 0
@@ -143,7 +144,7 @@ module Nokogiri
           else
             256
           end
-          writer = Writer.new(indentation, save_options, cap, doc)
+          writer = Writer.new(indentation, save_options, cap, doc, encoding)
           if is_doc
             writer.serialize_document(node, encoding)
           else
@@ -208,7 +209,7 @@ module Nokogiri
 
         attr_reader :buf
 
-        def initialize(indentation, save_options, cap, doc = nil)
+        def initialize(indentation, save_options, cap, doc = nil, encoding = nil)
           # Use ASCII-8BIT (BINARY) buffer during serialization so append_as_bytes & byteindex("\r")
           # never trigger O(N) UTF-8 coderange re-scans; force_encoding(UTF_8) once at the end (O(1))!
           @buf            = Pure::BinaryBuffer.new(cap)
@@ -222,6 +223,7 @@ module Nokogiri
           @no_empty_tags  = (save_options & SO::NO_EMPTY_TAGS) != 0 ? 1 : 0
           @fmt_depth      = 0
           @doc            = doc
+          @escape_non_ascii = (encoding.nil? || encoding.empty?) ? 1 : 0
           @has_raw_attrs  = (doc && doc._has_attr_raw_values?) ? 1 : 0
           @has_ctrl_attr  = (doc.nil? || doc._has_ctrl_attr?) ? 1 : 0
           @check_cr       = 0
@@ -305,7 +307,11 @@ module Nokogiri
             s = node._content
             if s
               enable_per_node_cr_check if s.byteindex("\r")
-              @buf.append_as_bytes("<![CDATA[", s, "]]>")
+              if s.byteindex("]]>")
+                @buf.append_as_bytes("<![CDATA[", s.gsub("]]>", "]]]]><![CDATA[>"), "]]>")
+              else
+                @buf.append_as_bytes("<![CDATA[", s, "]]>")
+              end
             else
               @buf << "<![CDATA[]]>"
             end
@@ -319,8 +325,8 @@ module Nokogiri
             end
           elsif t == XML::Node::PI_NODE
             s = node._content
-            if s && !s.empty?
-              enable_per_node_cr_check if s.byteindex("\r")
+            if s
+              enable_per_node_cr_check if !s.empty? && s.byteindex("\r")
               @buf.append_as_bytes("<?", node._name, " ", s, "?>")
             else
               @buf.append_as_bytes("<?", node._name, "?>")
@@ -1105,6 +1111,7 @@ module Nokogiri
 
         if HAS_ERB_ESCAPE
           def escape_text_val(s)
+            return escape_text_non_ascii(s) if @escape_non_ascii != 0 && !s.ascii_only?
             len = s.bytesize
             if len > 16
               if s.byteindex("&").nil? && s.byteindex("<").nil? && s.byteindex(">").nil?
@@ -1127,6 +1134,7 @@ module Nokogiri
           end
 
           def escape_attr_val(s)
+            return escape_attr_non_ascii(s) if @escape_non_ascii != 0 && !s.ascii_only?
             return escape_attr_val_ctrl(s) if @has_ctrl_attr != 0
             es = ERB_ESCAPE.html_escape(s)
             if es.equal?(s)
@@ -1182,6 +1190,7 @@ module Nokogiri
           end
         else
           def escape_text_val(s)
+            return escape_text_non_ascii(s) if @escape_non_ascii != 0 && !s.ascii_only?
             len = s.bytesize
             i = 0
             while i < len
@@ -1195,6 +1204,7 @@ module Nokogiri
           end
 
           def escape_attr_val(s)
+            return escape_attr_non_ascii(s) if @escape_non_ascii != 0 && !s.ascii_only?
             len = s.bytesize
             i = 0
             while i < len
@@ -1258,6 +1268,52 @@ module Nokogiri
         def escape_attr_slow_str(s, first_esc, len)
           out = String.new("", capacity: len + 16)
           Serializer.escape_attr_slow(out, s, first_esc, len)
+          out
+        end
+
+        def escape_text_non_ascii(s)
+          out = String.new("", capacity: s.bytesize + 32, encoding: Encoding::UTF_8)
+          s.each_codepoint do |cp|
+            if cp == 38
+              out << "&amp;"
+            elsif cp == 60
+              out << "&lt;"
+            elsif cp == 62
+              out << "&gt;"
+            elsif cp == 13
+              out << "&#13;"
+            elsif cp >= 128
+              out << "&#x" << cp.to_s(16).upcase << ";"
+            else
+              out << cp
+            end
+          end
+          out
+        end
+
+        def escape_attr_non_ascii(s)
+          out = String.new("", capacity: s.bytesize + 32, encoding: Encoding::UTF_8)
+          s.each_codepoint do |cp|
+            if cp == 38
+              out << "&amp;"
+            elsif cp == 60
+              out << "&lt;"
+            elsif cp == 62
+              out << "&gt;"
+            elsif cp == 34
+              out << "&quot;"
+            elsif cp == 13
+              out << "&#13;"
+            elsif cp == 10
+              out << "&#10;"
+            elsif cp == 9
+              out << "&#9;"
+            elsif cp >= 128
+              out << "&#x" << cp.to_s(16).upcase << ";"
+            else
+              out << cp
+            end
+          end
           out
         end
 

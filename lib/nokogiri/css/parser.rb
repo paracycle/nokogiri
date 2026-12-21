@@ -201,17 +201,6 @@ module Nokogiri
         sym = @cur[0]
         if sym == "*"
           advance
-          if @cur && @cur[0] == "|"
-            # *|ident or *|*
-            advance
-            if @cur && @cur[0] == :IDENT
-              return Node.new(:ELEMENT_NAME, ["*", unescape_css_element_name(advance[1])])
-            elsif @cur && @cur[0] == "*"
-              advance
-              return Node.new(:ELEMENT_NAME, ["*", "*"])
-            end
-            unexpected!
-          end
           return Node.new(:ELEMENT_NAME, ["*"])
         elsif sym == "|"
           advance

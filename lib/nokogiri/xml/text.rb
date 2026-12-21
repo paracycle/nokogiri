@@ -3,12 +3,14 @@
 module Nokogiri
   module XML
     class Text < Nokogiri::XML::CharacterData
-      MERGED_TARGETS = ObjectSpace::WeakMap.new
-      private_constant :MERGED_TARGETS
-
       class << self
         def _record_merge(merged_node, target)
-          MERGED_TARGETS[merged_node] = target
+          map = Thread.current[:_nokogiri_merged_text_targets]
+          unless map
+            map = ObjectSpace::WeakMap.new
+            Thread.current[:_nokogiri_merged_text_targets] = map
+          end
+          map[merged_node] = target
         end
 
         def new(content, doc_or_node, *rest, &block)
@@ -65,7 +67,8 @@ module Nokogiri
       end
 
       def pointer_id
-        target = MERGED_TARGETS[self]
+        map = Thread.current[:_nokogiri_merged_text_targets]
+        target = map ? map[self] : nil
         target ? target.pointer_id : object_id
       end
     end

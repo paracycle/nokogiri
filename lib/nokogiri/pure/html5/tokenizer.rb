@@ -1238,7 +1238,7 @@ module Nokogiri
             @state = STATE_COMMENT_START
           elsif ascii_word_at?("DOCTYPE", @pos)
             advance_ascii_word("DOCTYPE")
-            @tok_doctype_name = String.new(capacity: 16)
+            @tok_doctype_name = String.new("", capacity: 16, encoding: Encoding::UTF_8)
             @tok_doctype_public_id = nil
             @tok_doctype_system_id = nil
             @tok_doctype_force_quirks = false
@@ -1313,6 +1313,18 @@ module Nokogiri
               @state = STATE_COMMENT
             end
             return
+          elsif @state == STATE_COMMENT_END_DASH
+            if @pos >= @len
+              tokenizer_error("eof-in-comment")
+              emit_comment
+            elsif @input.getbyte(@pos) == 45
+              consume_byte
+              @state = STATE_COMMENT_END
+            else
+              @tok_comment << "-"
+              @state = STATE_COMMENT
+            end
+            return
           elsif @state == STATE_COMMENT_END
             if @pos < @len && @input.getbyte(@pos) == 62
               consume_byte
@@ -1372,10 +1384,15 @@ module Nokogiri
               consume_byte
             elsif byte == 13
               consume_newline_into(@tok_comment)
-            elsif byte == 45 && @pos + 1 < @len && @input.getbyte(@pos + 1) == 45
-              @pos += 2
-              advance_range(@pos - 2, @pos)
-              @state = STATE_COMMENT_END
+            elsif byte == 45
+              if @pos + 1 < @len && @input.getbyte(@pos + 1) == 45
+                @pos += 2
+                advance_range(@pos - 2, @pos)
+                @state = STATE_COMMENT_END
+              else
+                consume_byte
+                @state = STATE_COMMENT_END_DASH
+              end
             else
               @tok_comment << @input.byteslice(@pos, 1)
               consume_byte
@@ -2066,7 +2083,7 @@ module Nokogiri
         end
 
         def packed_name(packed, length)
-          name = String.new(capacity: length)
+          name = String.new("", capacity: length, encoding: Encoding::UTF_8)
           index = 0
           while index < length
             name << ((packed >> (index * 8)) & 255)
@@ -2086,10 +2103,10 @@ module Nokogiri
         def start_doctype_identifier(public_id, quote)
           @tok_doctype_quote = quote
           if public_id
-            @tok_doctype_public_id = String.new(capacity: 32)
+            @tok_doctype_public_id = String.new("", capacity: 32, encoding: Encoding::UTF_8)
             @state = quote == 34 ? STATE_DOCTYPE_PUBLIC_IDENTIFIER_DOUBLE_QUOTED : STATE_DOCTYPE_PUBLIC_IDENTIFIER_SINGLE_QUOTED
           else
-            @tok_doctype_system_id = String.new(capacity: 32)
+            @tok_doctype_system_id = String.new("", capacity: 32, encoding: Encoding::UTF_8)
             @state = quote == 34 ? STATE_DOCTYPE_SYSTEM_IDENTIFIER_DOUBLE_QUOTED : STATE_DOCTYPE_SYSTEM_IDENTIFIER_SINGLE_QUOTED
           end
           consume_byte
@@ -2155,7 +2172,7 @@ module Nokogiri
         def emit_cdata
           return if @tok_cdata.empty?
           @tree_builder.on_cdata(@tok_cdata, @tok_cdata_line, @tok_cdata_col)
-          @tok_cdata = String.new(capacity: 64)
+          @tok_cdata = String.new("", capacity: 64, encoding: Encoding::UTF_8)
         end
 
         def characters_all_ws?(string)

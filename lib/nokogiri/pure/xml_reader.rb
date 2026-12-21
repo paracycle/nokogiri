@@ -250,6 +250,7 @@ module Nokogiri
           return @val_str
         elsif t == TYPE_COMMENT || t == TYPE_CDATA || t == TYPE_PROCESSING_INSTRUCTION
           return @val_str if @val_str
+          return nil if @val_len < 0
           if @val_len == 0
             @val_str = +""
             return @val_str
@@ -573,7 +574,10 @@ module Nokogiri
           if b == 60 # '<'
             if !@io_eof && pos + 9 >= len
               compact_io_buffer
-              fill_io_buffer(false)
+              pos = @pos
+              while !@io_eof && pos + 9 >= @len
+                fill_io_buffer(false)
+              end
               str = @str
               len = @len
               pos = @pos
@@ -752,6 +756,9 @@ module Nokogiri
                 len = @len
                 next
               end
+              if (@entities && (@options & XML::ParseOptions::NOENT) == 0) && emit_internal_entity_ref_in_text(pos, text_end)
+                return self
+              end
               if @has_unloaded_ext_dtd && emit_unloaded_entity_ref_in_text(pos, text_end)
                 return self
               end
@@ -810,7 +817,9 @@ module Nokogiri
         @xml_version = "1.0"
 
         if @is_io
-          fill_io_raw_once if @raw_buf.bytesize == 0 && !@io_eof
+          while !@io_eof && @raw_buf.bytesize < 4
+            fill_io_raw_once
+          end
           if @raw_buf.bytesize == 0
             @reported_encoding ||= "UTF-8"
             @str = ""
@@ -1029,9 +1038,19 @@ module Nokogiri
             raise_syntax_error("Input is not proper UTF-8, indicate encoding !")
           end
         else
-          slice = raw
-          @raw_buf = String.new(encoding: Encoding::ASCII_8BIT)
-          s = slice.force_encoding(enc).encode(Encoding::UTF_8)
+          ec = (@enc_conv ||= Encoding::Converter.new(enc, Encoding::UTF_8))
+          s = String.new("", encoding: Encoding::UTF_8)
+          loop do
+            res = ec.primitive_convert(@raw_buf, s, nil, nil, partial_input: !@io_eof)
+            if res == :finished || res == :source_buffer_empty
+              break
+            elsif res == :destination_buffer_full
+              next
+            else
+              raise_syntax_error("Input is not proper #{enc.name}, indicate encoding !")
+            end
+          end
+          return if s.empty?
         end
 
         if @len == 0
@@ -1575,7 +1594,7 @@ module Nokogiri
         @name_len    = nl
         @name_str    = target
         @val_start   = dstart
-        @val_len     = close - dstart
+        @val_len     = (pos == close) ? -1 : (close - dstart)
         @val_has_cr  = (@next_cr < close)
         @val_has_amp = false
         @val_str     = nil
@@ -1600,6 +1619,7 @@ module Nokogiri
         in_subset = false
         quote = 0
         sys_id = nil
+        closed = false
         while pos < len
           b = str.getbyte(pos)
           if quote != 0
@@ -1655,9 +1675,14 @@ module Nokogiri
             end
           elsif b == 62
             pos += 1
+            closed = true
             break
           end
           pos += 1
+        end
+
+        if !closed || nl == 0
+          raise_syntax_error("DOCTYPE improperly terminated")
         end
 
         if sys_id && !sys_id.empty?
@@ -1724,6 +1749,52 @@ module Nokogiri
         false
       end
 
+      def reclassify_ws_span(str, pos, amp)
+        wi = pos
+        while wi < amp
+          wb = str.getbyte(wi)
+          return if wb > 32 || (wb != 32 && wb != 10 && wb != 9 && wb != 13)
+          wi += 1
+        end
+        @node_type = TYPE_SIGNIFICANT_WHITESPACE
+      end
+
+      def emit_internal_entity_ref_in_text(pos, text_end)
+        str = @str
+        amp = @next_amp
+        entities = @entities
+        while amp && amp < text_end
+          semi = str.byteindex(";", amp + 1)
+          if semi && semi < text_end && semi - amp <= 64
+            ref_start = amp + 1
+            ref_len = semi - ref_start
+            if ref_len > 0 && str.getbyte(ref_start) != 35 # '#'
+              ename = str.byteslice(ref_start, ref_len)
+              if entities.key?(ename)
+                if amp > pos
+                  @pos = amp
+                  @val_len = amp - pos
+                  reclassify_ws_span(str, pos, amp)
+                  @val_str = decode_text_value_slow
+                  return true
+                else
+                  @pos = semi + 1
+                  @tok_end = @pos
+                  @node_type = TYPE_ENTITY_REFERENCE
+                  @cur_depth = @elem_depth
+                  @name_str  = ename
+                  @val_str   = nil
+                  @val_len   = -1
+                  return true
+                end
+              end
+            end
+          end
+          amp = str.byteindex("&", amp + 1)
+        end
+        false
+      end
+
       def emit_unloaded_entity_ref_in_text(pos, text_end)
         str = @str
         amp = @next_amp
@@ -1740,6 +1811,7 @@ module Nokogiri
                 if amp > pos
                   @pos = amp
                   @val_len = amp - pos
+                  reclassify_ws_span(str, pos, amp)
                   @val_str = decode_text_value_slow
                   return true
                 else
@@ -1854,7 +1926,7 @@ module Nokogiri
             else
               ""
             end
-            new_str = String.new(capacity: @len + replacement.bytesize)
+            new_str = String.new("", capacity: @len + replacement.bytesize, encoding: Encoding::UTF_8)
             new_str << str.byteslice(0, amp) if amp > 0
             new_str << replacement
             tail_start = semi + 1
@@ -2242,7 +2314,7 @@ module Nokogiri
           len = @len
           b = str.getbyte(pos)
           if b == 60
-            if !@io_eof && pos + 9 >= len
+            while !@io_eof && pos + 9 >= len
               fill_io_buffer(false)
               str = @str
               len = @len
@@ -2337,11 +2409,19 @@ module Nokogiri
             elsif b1 >= 128 || (b1 >= 65 && b1 <= 90) || (b1 >= 97 && b1 <= 122) || b1 == 95 || b1 == 58
               i = pos + 1
               ns = i
-              while i < len
-                b = str.getbyte(i)
-                break unless b >= 128 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
-                  b == 95 || b == 58 || (b >= 48 && b <= 57) || b == 45 || b == 46
-                i += 1
+              while true
+                while i < len
+                  b = str.getbyte(i)
+                  unless b >= 128 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                      b == 95 || b == 58 || (b >= 48 && b <= 57) || b == 45 || b == 46
+                    break
+                  end
+                  i += 1
+                end
+                break if i < len || @io_eof
+                fill_io_buffer(false)
+                str = @str
+                len = @len
               end
               name_length = i - ns
               quote = 0

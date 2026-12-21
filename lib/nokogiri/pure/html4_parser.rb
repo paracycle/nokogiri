@@ -461,14 +461,14 @@ module Nokogiri
 
         # Fast HTML4 entity decoder over a slice [start_pos, end_pos) of `str` (0 throwaway byteslice!)
         # Single-entity spans like "&#40;" or "&nbsp;" return a frozen String with 0 allocations!
-        def decode_html_entities(str)
+        def decode_html_entities(str, in_attr = false)
           amp = str.byteindex("&")
           return str unless amp
 
-          decode_html_entities_slice(str, 0, str.bytesize, amp)
+          decode_html_entities_slice(str, 0, str.bytesize, amp, in_attr)
         end
 
-        def decode_html_entities_slice(str, start_pos, end_pos, first_amp = nil)
+        def decode_html_entities_slice(str, start_pos, end_pos, first_amp = nil, in_attr = false)
           amp = first_amp || str.byteindex("&", start_pos)
           if amp.nil? || amp >= end_pos
             return (start_pos == 0 && end_pos == str.bytesize) ? str : str.byteslice(start_pos, end_pos - start_pos)
@@ -527,7 +527,10 @@ module Nokogiri
                       i += 1
                     end
                   end
-                  if i == end_pos && digits > 0 && val > 0 && val <= 0x10FFFF && (val < 0xD800 || val > 0xDFFF)
+                  if i == end_pos && digits > 0
+                    if val == 0 || val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF)
+                      return "\uFFFD"
+                    end
                     return ascii_chars[val] if val < 128
                     out_single = "".dup
                     out_single << val
@@ -610,8 +613,12 @@ module Nokogiri
                       i += 1
                     end
                   end
-                  if digits > 0 && val > 0 && val <= 0x10FFFF && (val < 0xD800 || val > 0xDFFF)
-                    out << val
+                  if digits > 0
+                    if val == 0 || val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF)
+                      out << "\uFFFD"
+                    else
+                      out << val
+                    end
                     pos = i
                     amp = str.byteindex("&", pos)
                     next
@@ -647,6 +654,41 @@ module Nokogiri
                     pos = j + 1
                     amp = str.byteindex("&", pos)
                     next
+                  end
+                elsif j > ref_start
+                  # Semicolon-less HTML4 named entity (libxml2 HTMLparser.c rules):
+                  # - In attribute values: decode only if NOT followed by [A-Za-z0-9=]
+                  # - In text: longest prefix match in ENTITY_CHARS
+                  if in_attr
+                    next_b = j < end_pos ? str.getbyte(j) : -1
+                    unless next_b == 61 || (next_b >= 48 && next_b <= 57) ||
+                        (next_b >= 65 && next_b <= 90) || (next_b >= 97 && next_b <= 122)
+                      nlen = j - ref_start
+                      ch = (nlen <= 7) ? packed_tbl[key] : named_tbl[str.byteslice(ref_start, nlen)]
+                      if ch
+                        out << ch
+                        pos = j
+                        amp = str.byteindex("&", pos)
+                        next
+                      end
+                    end
+                  else
+                    k = j
+                    matched_ch = nil
+                    while k >= ref_start + 2
+                      ch = named_tbl[str.byteslice(ref_start, k - ref_start)]
+                      if ch
+                        matched_ch = ch
+                        break
+                      end
+                      k -= 1
+                    end
+                    if matched_ch
+                      out << matched_ch
+                      pos = k
+                      amp = str.byteindex("&", pos)
+                      next
+                    end
                   end
                 end
               end
@@ -1038,20 +1080,17 @@ module Nokogiri
             end
 
             if @depth == 0
-              # Outside any element: skip pure whitespace; non-whitespace opens implicit <html><body>
+              # Outside any element: skip leading/pure whitespace; non-whitespace opens implicit <html><body>
               i = pos
-              all_ws = true
-              while i < text_end
-                if (table[str.getbyte(i)] & MASK_WS) == 0
-                  all_ws = false
-                  break
-                end
+              while i < text_end && (table[str.getbyte(i)] & MASK_WS) != 0
                 i += 1
               end
-              if all_ws
+              if i >= text_end
                 @pos = text_end
                 next
               end
+              pos = i
+              text_len = text_end - pos
               parent = ensure_body_for_text(parent)
               @next_amp = str.byteindex("&", pos) || len if @next_amp < pos
               raw = if @next_amp < text_end
@@ -1570,7 +1609,7 @@ module Nokogiri
               if vend > vstart
                 @next_amp = str.byteindex("&", vstart) || len if @next_amp < vstart
                 attr_val = if @next_amp < vend
-                  Html4Parser.decode_html_entities_slice(str, vstart, vend, @next_amp)
+                  Html4Parser.decode_html_entities_slice(str, vstart, vend, @next_amp, true)
                 else
                   str.byteslice(vstart, vend - vstart)
                 end
@@ -1726,6 +1765,8 @@ module Nokogiri
           else
             str.byteslice(content_start, content_end - content_start)
           end
+          @next_cr = str.byteindex("\r", content_start) || len if @next_cr < content_start
+          raw = normalize_cr(raw) if @next_cr < content_end
           raw = replace_nul(raw) if @has_nul
           if !decode_entities && !@nocdata
             elem._append_child_fast(XML::CDATA._fast_new(@doc, raw, start_line))
@@ -1745,6 +1786,31 @@ module Nokogiri
         lower = LOWER_BYTE
 
         pos = @pos
+        if pos >= len
+          # Bare "</" at EOF: emit "</" as literal text (libxml2 >= 2.14 / WHATWG)
+          parent = ensure_body_for_text(parent) if @depth == 0 && !@is_fragment
+          merge_or_append_text(parent, "</", @line)
+          @can_merge_text = 1
+          return parent
+        end
+        b0 = str.getbyte(pos)
+        if b0 == 62 # '</>'
+          @pos = pos + 1
+          return parent
+        elsif (table[b0] & MASK_TAG_START) == 0
+          # Bogus comment for '</' followed by non-letter (e.g. '</3', '</ ') per libxml2 >= 2.14
+          gt = str.byteindex(">", pos)
+          content = gt ? str.byteslice(pos, gt - pos) : str.byteslice(pos, len - pos)
+          @pos = gt ? gt + 1 : len
+          @can_merge_text = 0
+          cmt = XML::Comment._fast_new(@doc, content, @line)
+          if @depth == 0
+            @doc._append_child_fast(cmt)
+          else
+            parent._append_child_fast(cmt)
+          end
+          return parent
+        end
         name_start = pos
         while pos < len && (table[str.getbyte(pos)] & MASK_TAG_CHAR) != 0
           pos += 1
@@ -1865,10 +1931,21 @@ module Nokogiri
               content = str.byteslice(start, close - start)
               @pos = close + close_len
             else
-              content = str.byteslice(start, len - start)
+              # Trim trailing '-' / '--' / '--!' before EOF per WHATWG / libxml2 >= 2.14
+              cend = len
+              if cend > start && str.getbyte(cend - 1) == 33 && cend >= start + 3 &&
+                  str.getbyte(cend - 2) == 45 && str.getbyte(cend - 3) == 45
+                cend -= 3
+              elsif cend > start && str.getbyte(cend - 1) == 45
+                cend -= 1
+                cend -= 1 if cend > start && str.getbyte(cend - 1) == 45
+              end
+              content = str.byteslice(start, cend - start)
               @pos = len
             end
           end
+          @next_cr = str.byteindex("\r", start) || len if @next_cr < start
+          content = normalize_cr(content) if @next_cr < @pos
           content = replace_nul(content) if @has_nul
           @can_merge_text = 0
           cmt = XML::Comment._fast_new(@doc, content, start_line)
@@ -1898,8 +1975,10 @@ module Nokogiri
         # emit as a Comment node up to '>' (or EOF).
         gt = str.byteindex(">", pos + 2)
         content = gt ? str.byteslice(pos + 2, gt - (pos + 2)) : str.byteslice(pos + 2, len - (pos + 2))
-        content = replace_nul(content) if @has_nul
         @pos = gt ? gt + 1 : len
+        @next_cr = str.byteindex("\r", pos + 2) || len if @next_cr < pos + 2
+        content = normalize_cr(content) if @next_cr < @pos
+        content = replace_nul(content) if @has_nul
         @can_merge_text = 0
         cmt = XML::Comment._fast_new(@doc, content, start_line)
         if @depth == 0
@@ -1920,7 +1999,7 @@ module Nokogiri
         while @pos < len && (table[str.getbyte(@pos)] & MASK_TAG_CHAR) != 0
           @pos += 1
         end
-        name = @pos > name_start ? lowercase_slice(name_start, @pos - name_start) : "html"
+        name = @pos > name_start ? str.byteslice(name_start, @pos - name_start) : nil
 
         skip_ws
         external_id = nil

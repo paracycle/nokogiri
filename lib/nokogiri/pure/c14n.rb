@@ -282,8 +282,7 @@ module Nokogiri
             @buf << "?>"
           elsif t == XML::Node::ENTITY_REF_NODE
             return if @filter && !visible?(node, parent)
-            s = node._content
-            append_text_escaped(s) if s && !s.empty?
+            raise RuntimeError, "canonicalization failed"
           end
         end
 

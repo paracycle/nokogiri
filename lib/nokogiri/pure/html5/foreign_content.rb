@@ -147,6 +147,70 @@ module Nokogiri
           target_elem
         end
 
+        def attach_used_foreign_namespaces(target_elem)
+          used_svg = false
+          used_math = false
+          used_xmlns = false
+          used_xlink = false
+          stack = [target_elem]
+          while (cur = stack.pop)
+            if cur._node_type == Nokogiri::XML::Node::ELEMENT_NODE
+              ns = cur._namespace
+              if ns
+                used_svg = true if ns.equal?(@ns_svg)
+                used_math = true if ns.equal?(@ns_math)
+              end
+              attrs = cur._attrs
+              if attrs
+                i = 2
+                alen = attrs.length
+                while i < alen
+                  ans = attrs[i]
+                  if ans
+                    used_xmlns = true if ans.equal?(@ns_xmlns)
+                    used_xlink = true if ans.equal?(@ns_xlink)
+                  end
+                  i += 4
+                end
+              end
+              ch = cur._first_child
+              while ch
+                stack << ch if ch._node_type == Nokogiri::XML::Node::ELEMENT_NODE
+                ch = ch._next_sibling
+              end
+            end
+          end
+          return target_elem unless used_svg || used_math || used_xmlns || used_xlink
+
+          defs = target_elem._ns_defs || []
+          namespaces = [
+            used_svg ? @ns_svg : nil,
+            used_math ? @ns_math : nil,
+            used_xmlns ? @ns_xmlns : nil,
+            used_xlink ? @ns_xlink : nil,
+          ]
+          index = 0
+          while index < namespaces.length
+            namespace = namespaces[index]
+            if namespace
+              present = false
+              scan = 0
+              while scan < defs.length
+                current = defs[scan]
+                if current.prefix == namespace.prefix && current.href == namespace.href
+                  present = true
+                  break
+                end
+                scan += 1
+              end
+              defs << namespace unless present
+            end
+            index += 1
+          end
+          target_elem._ns_defs = defs unless defs.empty?
+          target_elem
+        end
+
         private
 
         def pop_until_foreign_breakout_point

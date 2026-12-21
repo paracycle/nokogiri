@@ -517,12 +517,9 @@ module Nokogiri
             insert_html_element(tag_id, name, attrs, attr_len, line)
             @frameset_ok = false
             @mode = select_in_table_context? ? MODE_IN_SELECT_IN_TABLE : MODE_IN_SELECT
-          elsif tag_id == TAG_OPTGROUP
-            pop_current_option_group if current_tag == TAG_OPTGROUP && current_ns == NS_HTML
+          elsif tag_id == TAG_OPTGROUP || tag_id == TAG_OPTION
             pop_current_option if current_tag == TAG_OPTION && current_ns == NS_HTML
-            insert_html_element(tag_id, name, attrs, attr_len, line)
-          elsif tag_id == TAG_OPTION
-            pop_current_option if current_tag == TAG_OPTION && current_ns == NS_HTML
+            reconstruct_active_formatting_elements unless @afe.empty?
             insert_html_element(tag_id, name, attrs, attr_len, line)
           elsif tag_id == TAG_RB || tag_id == TAG_RTC
             if in_scope?(TAG_RUBY)
