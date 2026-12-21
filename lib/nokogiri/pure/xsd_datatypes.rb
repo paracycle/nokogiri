@@ -269,6 +269,8 @@ module Nokogiri
       class DurationValue
         include Comparable
 
+        REFERENCE_DATES = [[1696, 9, 1].freeze, [1697, 2, 1].freeze, [1903, 3, 1].freeze, [1903, 7, 1].freeze].freeze
+
         attr_reader :months, :seconds
 
         def initialize(months, seconds)
@@ -279,26 +281,43 @@ module Nokogiri
         def <=>(other)
           return nil unless other.is_a?(DurationValue)
 
-          # Exact ordering when both months and seconds agree or using standard XSD 1.0 reference bounds
-          if @months == other.months
-            @seconds <=> other.seconds
-          elsif @seconds == other.seconds
-            @months <=> other.months
-          else
-            # Approximate XSD 1.0 partial order: compare with both 28-day and 31-day month bounds
-            # If both bounds give the same ordering, return it; otherwise indeterminate (nil).
-            dm = @months - other.months
-            ds = @seconds - other.seconds
-            lo = dm * 2_419_200 + ds
-            hi = dm * 2_678_400 + ds
-            if lo > 0 && hi > 0
-              1
-            elsif lo < 0 && hi < 0
-              -1
-            else
-              nil
-            end
+          order = nil
+          REFERENCE_DATES.each do |reference|
+            left = add_to_reference(@months, @seconds, reference)
+            right = add_to_reference(other.months, other.seconds, reference)
+            comparison = left <=> right
+            return nil if order && comparison != order
+            order = comparison
           end
+          order
+        end
+
+        private
+
+        def add_to_reference(months, seconds, reference)
+          year, month, day = reference
+          month_index = year * 12 + month - 1 + months
+          target_year, month_index = month_index.divmod(12)
+          target_month = month_index + 1
+          target_day = [day, days_in_month(target_year, target_month)].min
+          (days_from_civil(target_year, target_month, target_day) * 86_400) + seconds
+        end
+
+        def days_in_month(year, month)
+          return 29 if month == 2 && (year % 4).zero? && (!(year % 100).zero? || (year % 400).zero?)
+          return 28 if month == 2
+
+          month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31
+        end
+
+        def days_from_civil(year, month, day)
+          year -= 1 if month <= 2
+          era = (year >= 0 ? year : year - 399).div(400)
+          year_of_era = year - (era * 400)
+          shifted_month = month + (month > 2 ? -3 : 9)
+          day_of_year = ((153 * shifted_month + 2).div(5)) + day - 1
+          day_of_era = (year_of_era * 365) + year_of_era.div(4) - year_of_era.div(100) + day_of_year
+          (era * 146_097) + day_of_era
         end
       end
 

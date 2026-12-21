@@ -67,6 +67,7 @@ module Nokogiri
           cap            = src_sz > 0 ? (src_sz > 16_777_216 ? 16_777_216 : src_sz + (src_sz >> 3) + 64) : 4096
           @buf           = Pure::BinaryBuffer.new(cap)
           @doc_pos       = :before_root # :before_root | :in_root | :after_root
+          @default_attrs = build_default_attrs_index(doc)
         end
 
         def run
@@ -137,7 +138,7 @@ module Nokogiri
             eprefix = ens ? ens.prefix : nil
             ename = elem._name
 
-            if fast_inclusive && elem._ns_defs.nil? && (raw_attrs.nil? || raw_attrs.length <= 4)
+            if fast_inclusive && elem._ns_defs.nil? && (raw_attrs.nil? || raw_attrs.length <= 4) && (@default_attrs.nil? || !@default_attrs.key?(ename))
               if raw_attrs.nil? || raw_attrs.empty?
                 if eprefix
                   buf.append_as_bytes("<", eprefix, ":", ename, ">")
@@ -178,7 +179,7 @@ module Nokogiri
             end
 
             # Collect visible attributes on elem
-            attrs = (raw_attrs.nil? && parent_vis) ? nil : collect_element_attrs(elem, parent_vis)
+            attrs = (raw_attrs.nil? && parent_vis && (@default_attrs.nil? || !@default_attrs.key?(ename))) ? nil : collect_element_attrs(elem, parent_vis)
 
             # Determine namespaces to render
             if fast_inclusive && elem._ns_defs.nil?
@@ -298,11 +299,11 @@ module Nokogiri
             idx = 0
             rlen = raw.length
             while i < rlen
-              if !attr_nodes || visible?(attr_nodes[idx], elem)
-                aname = raw[i]
-                aval  = raw[i + 1] || ""
-                ans   = raw[i + 2]
-                auri  = ans ? (ans.href || "") : ""
+              aname = raw[i]
+              aval  = raw[i + 1] || ""
+              ans   = raw[i + 2]
+              auri  = ans ? (ans.href || "") : ""
+              if !attr_nodes || visible?(attr_nodes[idx], elem) || (@c14n_1_1 && auri == XML_NS_URI && aname == "base")
                 apref = ans ? ans.prefix : nil
                 attrs << [auri, aname, apref, aval]
                 if auri == XML_NS_URI
@@ -314,13 +315,20 @@ module Nokogiri
             end
           end
 
+          _each_default_attribute(elem) do |name, local, prefix, uri, value|
+            next if _has_raw_attribute?(elem, local, uri)
+
+            attrs << [uri || "", local, prefix, value]
+            (seen_xml_attrs ||= {})[local] = value if uri == XML_NS_URI
+          end
+
           # C14N 1.0 & 1.1: inherit xml:* attributes from invisible ancestors when parent is not visible
           if !@exclusive && !parent_vis
             xml_bases = @c14n_1_1 ? [] : nil
+            stop_xml_base = false
             anc = elem._parent
             while anc && anc._node_type == XML::Node::ELEMENT_NODE
-              break if visible?(anc, anc._parent) && anc._parent # stop at visible ancestor (already emitted!)
-
+              visible_ancestor = visible?(anc, anc._parent)
               araw = anc._attrs
               if araw && !araw.empty?
                 i = 0
@@ -333,7 +341,7 @@ module Nokogiri
                     if @c14n_1_1 && aname == "id"
                       # xml:id is NOT inherited in C14N 1.1
                     elsif @c14n_1_1 && aname == "base"
-                      xml_bases << aval
+                      xml_bases << aval unless stop_xml_base || visible_ancestor
                     else
                       seen_xml_attrs ||= {}
                       unless seen_xml_attrs.key?(aname)
@@ -345,21 +353,34 @@ module Nokogiri
                   i += 4
                 end
               end
+              _each_default_attribute(anc) do |_name, aname, _prefix, uri, aval|
+                next unless uri == XML_NS_URI
+                next if _has_raw_attribute?(anc, aname, uri)
+
+                if @c14n_1_1 && aname == "id"
+                  next
+                elsif @c14n_1_1 && aname == "base"
+                  xml_bases << aval unless stop_xml_base || visible_ancestor
+                else
+                  seen_xml_attrs ||= {}
+                  unless seen_xml_attrs.key?(aname)
+                    seen_xml_attrs[aname] = aval
+                    attrs << [XML_NS_URI, aname, "xml", aval]
+                  end
+                end
+              end
+              stop_xml_base = true if visible_ancestor
               anc = anc._parent
             end
 
             # C14N 1.1 xml:base fixup across invisible ancestors
             if xml_bases && !xml_bases.empty?
               own_base = seen_xml_attrs ? seen_xml_attrs["base"] : nil
-              chain = xml_bases.reverse
-              chain << own_base if own_base
-              joined = chain.reduce do |acc, rel|
-                begin
-                  URI.join(acc, rel).to_s
-                rescue URI::InvalidURIError
-                  rel
-                end
+              chain = xml_bases.reverse.map do |base|
+                base.bytesize > 1 && base.getbyte(base.bytesize - 2) == 46 ? "#{base}/" : base
               end
+              chain << own_base if own_base
+              joined = chain.reduce { |acc, rel| _xml_base_uri_join(acc, rel) }
               if own_base
                 attrs.each { |a| a[3] = joined if a[0] == XML_NS_URI && a[1] == "base" }
               else
@@ -373,6 +394,144 @@ module Nokogiri
             cmp == 0 ? (a[1] <=> b[1]) : cmp
           end
           attrs
+        end
+
+        def build_default_attrs_index(doc)
+          internal = doc.internal_subset
+          external = doc.external_subset
+          return nil if internal.nil? && external.nil?
+
+          index = nil
+          if internal
+            decl = internal._first_child
+            while decl
+              if decl.is_a?(XML::AttributeDecl) && (value = decl.default)
+                ename = decl.instance_variable_get(:@elem_name)
+                if ename
+                  index ||= {}
+                  (index[ename] ||= []) << [decl._name, value]
+                end
+              end
+              decl = decl._next_sibling
+            end
+          end
+          if external
+            decl = external._first_child
+            while decl
+              if decl.is_a?(XML::AttributeDecl) && (value = decl.default)
+                ename = decl.instance_variable_get(:@elem_name)
+                if ename
+                  index ||= {}
+                  (index[ename] ||= []) << [decl._name, value]
+                end
+              end
+              decl = decl._next_sibling
+            end
+          end
+          index
+        end
+
+        def _each_default_attribute(elem)
+          return unless @default_attrs
+          entries = @default_attrs[elem._name]
+          return unless entries
+
+          i = 0
+          len = entries.length
+          while i < len
+            entry = entries[i]
+            name = entry[0]
+            value = entry[1]
+            if name.start_with?("xml:")
+              prefix = "xml"
+              local = name.byteslice(4..)
+              uri = XML_NS_URI
+            elsif (colon = name.index(":"))
+              prefix = name.byteslice(0, colon)
+              local = name.byteslice(colon + 1..)
+              ns = elem.namespace_scopes.find { |scope| scope.prefix == prefix }
+              uri = ns && ns.href
+            else
+              prefix = nil
+              local = name
+              uri = nil
+            end
+            yield name, local, prefix, uri, value
+            i += 1
+          end
+        end
+
+        def _has_raw_attribute?(elem, local, uri)
+          raw = elem._attrs
+          return false unless raw
+
+          i = 0
+          while i < raw.length
+            if raw[i] == local
+              ns = raw[i + 2]
+              return true if uri ? (ns && ns.href == uri) : ns.nil?
+            end
+            i += 4
+          end
+          false
+        end
+
+        def _xml_base_uri_join(base, reference)
+          base_uri = URI.parse(base)
+          ref_uri = URI.parse(reference)
+          return ref_uri.to_s if ref_uri.scheme || ref_uri.host
+          return URI.join(base, reference).to_s if base_uri.scheme
+
+          path = if ref_uri.path.nil? || ref_uri.path.empty?
+            base_uri.path
+          elsif ref_uri.path.start_with?("/")
+            ref_uri.path
+          elsif base_uri.host && (base_uri.path.nil? || base_uri.path.empty?)
+            "/#{ref_uri.path}"
+          else
+            base_path = base_uri.path || ""
+            slash = base_path.rindex("/")
+            (slash ? base_path.byteslice(0, slash + 1) : "") + ref_uri.path
+          end
+          path = _xml_base_remove_dot_segments(path)
+          query = if ref_uri.path.nil? || ref_uri.path.empty?
+            ref_uri.query || base_uri.query
+          else
+            ref_uri.query
+          end
+          URI::Generic.build(
+            scheme: base_uri.scheme,
+            userinfo: base_uri.userinfo,
+            host: base_uri.host,
+            port: base_uri.port,
+            path: path,
+            query: query,
+            fragment: ref_uri.fragment,
+          ).to_s
+        end
+
+        def _xml_base_remove_dot_segments(path)
+          absolute = path.start_with?("/")
+          trailing = path.end_with?("/") || path.end_with?("/.") || path.end_with?("/..") || path == "." || path == ".."
+          segments = path.split("/", -1)
+          segments.shift if absolute
+          output = []
+          segments.each do |segment|
+            if segment == "."
+              next
+            elsif segment == ".."
+              if !output.empty? && output[-1] != ".."
+                output.pop
+              elsif !absolute
+                output << segment
+              end
+            else
+              output << segment
+            end
+          end
+          normalized = (absolute ? "/" : "") + output.join("/")
+          normalized << "/" if trailing && !normalized.empty? && !normalized.end_with?("/")
+          normalized
         end
 
         def collect_namespaces_to_render(elem, attrs, rendered_ns)

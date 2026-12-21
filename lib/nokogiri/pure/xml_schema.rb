@@ -70,6 +70,10 @@ module Nokogiri
             ns_val != @target_ns
           when :list
             @allowed_ns.include?(ns_val)
+          when :union
+            @allowed_ns.any? { |wildcard| wildcard.matches_namespace?(ns_val) }
+          when :intersection
+            @allowed_ns.all? { |wildcard| wildcard.matches_namespace?(ns_val) }
           else
             false
           end
@@ -652,6 +656,9 @@ module Nokogiri
 
           load_schema_element(root, base_uri, tns)
           resolve_all!
+          validate_resolved_components!
+          check_attribute_derivations!
+          check_substitution_cycles!
           mark_simple_sequences!
           check_schema_consistency!
           @schema
@@ -681,6 +688,105 @@ module Nokogiri
             i += 4
           end
           nil
+        end
+
+        def schema_error!(message, node = nil)
+          raise Nokogiri::XML::SyntaxError.new(
+            message,
+            domain: XML_FROM_SCHEMASP,
+            code: 0,
+            level: ERR_LEVEL_ERROR,
+            file: @doc.url,
+            line: node ? node._line : 0,
+            column: 0,
+          )
+        end
+
+        def xsd_children(elem)
+          children = []
+          child = elem._first_child
+          while child
+            children << child if xsd_elem?(child)
+            child = child._next_sibling
+          end
+          children
+        end
+
+        def validate_schema_syntax!(schema_elem)
+          walk = lambda do |elem|
+            if xsd_elem?(elem, "annotation")
+              attrs = elem._attrs
+              i = 0
+              while attrs && i < attrs.length
+                name = attrs[i]
+                ns = attrs[i + 2]
+                schema_error!("annotation has an invalid attribute '#{name}'.", elem) unless (ns && ns != XSD_NS) || (name == "id" && ns.nil?)
+                i += 4
+              end
+              child = elem._first_child
+              while child
+                if child._node_type == Nokogiri::XML::Node::ELEMENT_NODE &&
+                   !(xsd_elem?(child, "appinfo") || xsd_elem?(child, "documentation"))
+                  schema_error!("annotation content must contain only appinfo or documentation.", child)
+                end
+                child = child._next_sibling
+              end
+            elsif xsd_elem?(elem, "element")
+              validate_element_syntax!(elem, elem._parent == schema_elem)
+            elsif xsd_elem?(elem, "attribute")
+              validate_attribute_syntax!(elem, elem._parent == schema_elem, attr_val(schema_elem, "targetNamespace"))
+            end
+            child = elem._first_child
+            while child
+              walk.call(child) if child._node_type == Nokogiri::XML::Node::ELEMENT_NODE
+              child = child._next_sibling
+            end
+          end
+          walk.call(schema_elem)
+        end
+
+        def validate_element_syntax!(elem, is_global)
+          name = attr_val(elem, "name")
+          ref = attr_val(elem, "ref")
+          schema_error!("an element declaration must have a name and must not have a ref.", elem) if is_global && (name.nil? || name.empty? || ref)
+          schema_error!("exactly one of name or ref must be present on an element declaration.", elem) if !is_global && ((name.nil? || name.empty?) == (ref.nil? || ref.empty?))
+          schema_error!("element default and fixed are mutually exclusive.", elem) if attr_val(elem, "default") && attr_val(elem, "fixed")
+          children = xsd_children(elem)
+          has_inline = children.any? { |child| child._name == "simpleType" || child._name == "complexType" }
+          schema_error!("element type and inline type are mutually exclusive.", elem) if attr_val(elem, "type") && has_inline
+          min_s = attr_val(elem, "minOccurs")
+          max_s = attr_val(elem, "maxOccurs")
+          min_o, max_o = parse_occurs(elem)
+          schema_error!("invalid minOccurs value.", elem) if min_s && (min_s !~ /\A\d+\z/ || min_o < 0)
+          schema_error!("invalid maxOccurs value.", elem) if max_s && max_s != "unbounded" && (max_s !~ /\A\d+\z/ || max_o < 1)
+          schema_error!("maxOccurs must be greater than or equal to minOccurs.", elem) if max_o != UNBOUNDED && max_o < min_o
+          if ref
+            forbidden = %w[name type nillable default fixed form block substitutionGroup abstract final]
+            schema_error!("an element ref cannot be combined with '#{forbidden.find { |attr| attr_val(elem, attr) }}'.", elem) if forbidden.any? { |attr| !attr_val(elem, attr).nil? }
+            schema_error!("an element ref cannot have inline type or identity constraints.", elem) if children.any? { |child| %w[simpleType complexType key keyref unique].include?(child._name) }
+          end
+        end
+
+        def validate_attribute_syntax!(elem, is_global, target_ns)
+          name = attr_val(elem, "name")
+          ref = attr_val(elem, "ref")
+          schema_error!("global attributes must be named declarations.", elem) if is_global && (name.nil? || name.empty? || ref)
+          schema_error!("exactly one of name or ref must be present on an attribute declaration.", elem) if !is_global && (name.nil? || name.empty?) == (ref.nil? || ref.empty?)
+          schema_error!("attribute default and fixed are mutually exclusive.", elem) if attr_val(elem, "default") && attr_val(elem, "fixed")
+          if attr_val(elem, "default") && attr_val(elem, "use") && attr_val(elem, "use") != "optional"
+            schema_error!("attribute use must be optional when default is present.", elem)
+          end
+          has_inline = xsd_children(elem).any? { |child| child._name == "simpleType" }
+          schema_error!("attribute type and inline simpleType are mutually exclusive.", elem) if attr_val(elem, "type") && has_inline
+          if ref
+            forbidden = %w[name form type]
+            schema_error!("an attribute ref cannot be combined with '#{forbidden.find { |attr| !attr_val(elem, attr).nil? }}'.", elem) if forbidden.any? { |attr| !attr_val(elem, attr).nil? }
+            schema_error!("an attribute ref cannot have an inline simpleType.", elem) if has_inline
+          end
+          schema_error!("the attribute name 'xmlns' is reserved.", elem) if name == "xmlns"
+          form = attr_val(elem, "form")
+          attr_ns = is_global ? target_ns : (form == "qualified" ? target_ns : nil)
+          schema_error!("attributes cannot be declared in the XML Schema instance namespace.", elem) if attr_ns == XSI_NS
         end
 
         # Resolve a QName string (like "xs:string", "ds:KeyInfo", "USAddress")
@@ -761,6 +867,7 @@ module Nokogiri
         end
 
         def load_schema_element(schema_elem, base_uri, override_tns = nil)
+          validate_schema_syntax!(schema_elem)
           declared_tns = attr_val(schema_elem, "targetNamespace")
           declared_tns = nil if declared_tns && declared_tns.empty?
           chameleon = declared_tns.nil? && !override_tns.nil?
@@ -792,33 +899,40 @@ module Nokogiri
                 handle_redefine(child, ctx)
               when "element"
                 decl = compile_element(child, ctx, true)
-                @schema.elements[decl.key] = decl if decl && decl.key
+                store_global_component!(@schema.elements, decl, child, "element")
               when "complexType"
                 ct = compile_complex_type(child, ctx, true)
-                @schema.types[ct.key] = ct if ct && ct.key
+                store_global_component!(@schema.types, ct, child, "type")
               when "simpleType"
                 st = compile_simple_type(child, ctx, true)
-                @schema.types[st.key] = st if st && st.key
+                store_global_component!(@schema.types, st, child, "type")
               when "attribute"
                 ad = compile_attribute(child, ctx, true)
-                @schema.attributes[ad.key] = ad if ad && ad.key
+                store_global_component!(@schema.attributes, ad, child, "attribute")
               when "attributeGroup"
                 ag = compile_attribute_group(child, ctx)
-                @schema.attr_groups[ag.key] = ag if ag && ag.key
+                store_global_component!(@schema.attr_groups, ag, child, "attributeGroup")
               when "group"
                 gd = compile_group_decl(child, ctx)
-                @schema.groups[gd.key] = gd if gd && gd.key
+                store_global_component!(@schema.groups, gd, child, "group")
               end
             end
             child = child._next_sibling
           end
         end
 
+        def store_global_component!(collection, component, elem, kind)
+          return unless component && component.key
+
+          schema_error!("duplicate global #{kind} declaration '#{component.key}'.", elem) if collection.key?(component.key)
+          collection[component.key] = component
+        end
+
         def handle_include(elem, ctx)
           loc = attr_val(elem, "schemaLocation")
           return if loc.nil? || loc.empty?
 
-          load_external_schema(loc, ctx[:base_uri], ctx[:tns])
+          load_external_schema(loc, ctx[:base_uri], ctx[:tns], elem: elem)
         end
 
         def handle_import(elem, ctx)
@@ -827,12 +941,12 @@ module Nokogiri
 
           ns = attr_val(elem, "namespace")
           ns = nil if ns && ns.empty?
-          load_external_schema(loc, ctx[:base_uri], ns, is_import: true)
+          load_external_schema(loc, ctx[:base_uri], ns, is_import: true, elem: elem)
         end
 
         def handle_redefine(elem, ctx)
           loc = attr_val(elem, "schemaLocation")
-          load_external_schema(loc, ctx[:base_uri], ctx[:tns]) if loc && !loc.empty?
+          load_external_schema(loc, ctx[:base_uri], ctx[:tns], elem: elem) if loc && !loc.empty?
 
           # Process inline redefinitions
           child = elem._first_child
@@ -857,14 +971,17 @@ module Nokogiri
           end
         end
 
-        def load_external_schema(loc, base_uri, expected_tns, is_import: false)
+        def load_external_schema(loc, base_uri, expected_tns, is_import: false, elem: nil)
           # Never access network resources (LIBXML_HTTP_ENABLED is false, and NONET blocks remote URIs)
           unless XsdDatatypes.local_resource?(loc, base_uri)
             return
           end
 
           path = XsdDatatypes.resolve_local_path(loc, base_uri)
-          return unless path
+          if path.nil?
+            schema_error!("failed to load imported schema '#{loc}'.", elem) if is_import
+            return
+          end
 
           canon = File.realpath(path) rescue File.expand_path(path)
           override_tns = is_import ? nil : expected_tns
@@ -876,6 +993,11 @@ module Nokogiri
           ext_doc = Nokogiri::XML::Document.parse(File.read(path), path)
           return if ext_doc.root.nil? || !xsd_elem?(ext_doc.root, "schema")
 
+          external_tns = attr_val(ext_doc.root, "targetNamespace")
+          external_tns = nil if external_tns && external_tns.empty?
+          if !is_import && external_tns && external_tns != expected_tns
+            schema_error!("included schema targetNamespace '#{external_tns}' differs from '#{expected_tns}'.", elem)
+          end
           load_schema_element(ext_doc.root, path, override_tns)
         rescue SystemCallError
           nil
@@ -1385,6 +1507,208 @@ module Nokogiri
           build_substitution_groups!
         end
 
+        def validate_resolved_components!
+          seen = {}.compare_by_identity
+          validate_type = nil
+          check_type_ref = lambda do |ref|
+            return unless ref
+            schema_error!("unresolved type reference '#{ref[1]}' in namespace '#{ref[0]}'.") unless @schema.lookup_type(ref[0], ref[1])
+          end
+          check_attribute = lambda do |ad|
+            return if ad.nil? || seen[ad]
+            seen[ad] = true
+            if ad.ref && !@schema.lookup_attribute(ad.ref[0], ad.ref[1])
+              schema_error!("unresolved attribute reference '#{ad.ref[1]}'.")
+            end
+            check_type_ref.call(ad.type_ref)
+            validate_type.call(ad.inline_type) if ad.inline_type
+          end
+          check_particle = nil
+          check_element = lambda do |decl|
+            return if decl.nil? || seen[decl]
+            seen[decl] = true
+            if decl.ref && !@schema.lookup_element(decl.ref[0], decl.ref[1])
+              schema_error!("unresolved element reference '#{decl.ref[1]}'.")
+            end
+            if decl.subst_group_ref && !@schema.lookup_element(decl.subst_group_ref[0], decl.subst_group_ref[1])
+              schema_error!("unresolved substitutionGroup reference '#{decl.subst_group_ref[1]}'.")
+            end
+            check_type_ref.call(decl.type_ref)
+            validate_type.call(decl.inline_type) if decl.inline_type
+            validate_type.call(decl.resolved_type) if decl.resolved_type && decl.resolved_type != ANY_TYPE
+          end
+          check_particle = lambda do |particle|
+            next if particle.nil?
+            if particle.is_a?(ElementDecl)
+              check_element.call(particle)
+            elsif particle.is_a?(ModelGroup) && !seen[particle]
+              seen[particle] = true
+              if particle.kind == :group_ref && !@schema.lookup_group(particle.ref[0], particle.ref[1])
+                schema_error!("unresolved model group reference '#{particle.ref[1]}'.")
+              end
+              (particle.resolved_particles || particle.particles).each { |sub| check_particle.call(sub) }
+            end
+          end
+          validate_type = lambda do |type|
+            return if type.nil? || seen[type]
+            seen[type] = true
+            if type.simple?
+              check_type_ref.call(type.base_ref)
+              check_type_ref.call(type.item_type_ref)
+              type.member_type_refs&.each { |ref| check_type_ref.call(ref) }
+              validate_type.call(type.item_inline_type) if type.item_inline_type
+              type.member_inline_types&.each { |inline| validate_type.call(inline) }
+            else
+              check_type_ref.call(type.base_ref)
+              check_particle.call(type.effective_particle || type.particle)
+              type.attributes.each { |ad| check_attribute.call(ad) }
+              type.attr_group_refs.each do |ref|
+                schema_error!("unresolved attributeGroup reference '#{ref[1]}'.") unless @schema.lookup_attr_group(ref[0], ref[1])
+              end
+              validate_type.call(type.simple_inline_type) if type.simple_inline_type
+            end
+          end
+          @schema.types.each_value { |type| validate_type.call(type) }
+          @schema.elements.each_value { |decl| check_element.call(decl) }
+          @schema.attributes.each_value { |ad| check_attribute.call(ad) }
+          @schema.attr_groups.each_value do |group|
+            group.attr_group_refs.each do |ref|
+              schema_error!("unresolved attributeGroup reference '#{ref[1]}'.") unless @schema.lookup_attr_group(ref[0], ref[1])
+            end
+            group.attributes.each { |ad| check_attribute.call(ad) }
+          end
+          @schema.groups.each_value { |group| check_particle.call(group.group) }
+        end
+
+        def check_attribute_derivations!
+          complex_types = []
+          visited = {}.compare_by_identity
+          visit = nil
+          visit = lambda do |object|
+            return if object.nil? || visited[object]
+            visited[object] = true
+            case object
+            when ComplexType
+              complex_types << object
+              visit.call(object.effective_particle || object.particle)
+              object.attributes.each { |ad| visit.call(ad.inline_type) }
+              object.effective_attrs.each_value { |ad| visit.call(ad.inline_type) }
+            when ElementDecl
+              visit.call(object.resolved_type)
+              visit.call(object.inline_type)
+            when ModelGroup
+              (object.resolved_particles || object.particles).each { |child| visit.call(child) }
+            when SimpleType
+              visit.call(object.item_inline_type)
+              object.member_inline_types&.each { |type| visit.call(type) }
+            end
+          end
+          @schema.types.each_value { |type| visit.call(type) }
+          @schema.elements.each_value { |decl| visit.call(decl) }
+
+          complex_types.each do |ct|
+            next unless ct.base_ref && ct.derivation
+
+            base = @schema.lookup_type(ct.base_ref[0], ct.base_ref[1])
+            next unless base && base.complex?
+
+            own_attrs = []
+            own_any = ct.any_attribute
+            groups_seen = {}
+            collect_group = nil
+            collect_group = lambda do |ref|
+              group = @schema.lookup_attr_group(ref[0], ref[1])
+              next unless group && !groups_seen[group.key]
+              groups_seen[group.key] = true
+              own_attrs.concat(group.attributes)
+              own_any = merge_attribute_wildcards(own_any, group.any_attribute)
+              group.attr_group_refs.each { |sub_ref| collect_group.call(sub_ref) }
+            end
+            ct.attr_group_refs.each { |ref| collect_group.call(ref) }
+            own_attrs.concat(ct.attributes)
+
+            own_by_key = {}
+            own_attrs.each do |ad|
+              resolve_attribute(ad)
+              key = ad.effective_decl.key
+              next unless key
+              schema_error!("duplicate attribute use '#{ad.effective_decl.name}'.") if own_by_key.key?(key)
+              own_by_key[key] = ad
+            end
+
+            if ct.particle && base.effective_content_kind == :simple
+              schema_error!("complex content cannot extend a simple-content base with element content.")
+            end
+            if ct.derivation == :extension
+              own_attrs.each do |ad|
+                effective = ad.effective_decl
+                next if ad.use == :prohibited
+                if base.effective_attrs.key?(effective.key)
+                  schema_error!("extension duplicates attribute use '#{effective.name}'.")
+                end
+              end
+              next
+            end
+
+            base.effective_attrs.each do |key, base_ad|
+              next unless base_ad.use == :required
+              derived = own_by_key[key]
+              schema_error!("restriction must retain required attribute '#{base_ad.name}'.") unless derived && derived.use == :required
+            end
+            own_attrs.each do |ad|
+              effective = ad.effective_decl
+              base_ad = base.effective_attrs[effective.key]
+              unless base_ad
+                if !base.effective_any_attr || !base.effective_any_attr.matches_namespace?(effective.ns)
+                  schema_error!("restriction adds attribute '#{effective.name}' absent from its base type.")
+                end
+              else
+                schema_error!("restriction cannot use prohibited base attribute '#{effective.name}'.") if base_ad.use == :prohibited && ad.use != :prohibited
+                if base_ad.use == :required && ad.use != :required
+                  schema_error!("restriction must preserve required attribute '#{effective.name}'.")
+                end
+              end
+            end
+
+            if own_any
+              base_any = base.effective_any_attr
+              schema_error!("restriction adds an attribute wildcard absent from its base type.") unless base_any
+              schema_error!("restriction attribute wildcard is not a subset of its base wildcard.") if base_any && !wildcard_subset?(own_any, base_any)
+              strength = { skip: 1, lax: 2, strict: 3 }
+              if base_any && strength.fetch(own_any.process_contents, 0) < strength.fetch(base_any.process_contents, 0)
+                schema_error!("restriction weakens attribute wildcard processContents.")
+              end
+            end
+          end
+        end
+
+        def wildcard_subset?(candidate, base)
+          return true if base.ns_constraint == :any
+          return candidate.allowed_ns.all? { |wc| wildcard_subset?(wc, base) } if candidate.ns_constraint == :union
+          return candidate.allowed_ns.any? { |wc| wildcard_subset?(wc, base) } if candidate.ns_constraint == :intersection
+          return candidate.target_ns == base.target_ns if candidate.ns_constraint == :other && base.ns_constraint == :other
+          if candidate.ns_constraint == :list
+            return candidate.allowed_ns.all? { |ns| base.matches_namespace?(ns) }
+          end
+          false
+        end
+
+        def check_substitution_cycles!
+          state = {}
+          visit = nil
+          visit = lambda do |decl|
+            return if state[decl.key] == :done
+            schema_error!("element declaration '#{decl.name}' defines a circular substitution group.") if state[decl.key] == :visiting
+            state[decl.key] = :visiting
+            if decl.subst_group_ref
+              target = @schema.lookup_element(decl.subst_group_ref[0], decl.subst_group_ref[1])
+              visit.call(target) if target
+            end
+            state[decl.key] = :done
+          end
+          @schema.elements.each_value { |decl| visit.call(decl) }
+        end
+
         def resolve_type(t)
           return t if t.nil? || t.resolved
           return t if @resolving[t]
@@ -1517,6 +1841,33 @@ module Nokogiri
           eff_any_attr = nil
 
           base = ct.base_ref ? resolve_type(@schema.lookup_type(ct.base_ref[0], ct.base_ref[1])) : nil
+          inherited_any_attr = nil
+          if base && base.complex?
+            eff_attrs.merge!(base.effective_attrs)
+            inherited_any_attr = base.effective_any_attr if ct.derivation == :extension
+          end
+          own_any_attr = nil
+          ct.attr_group_refs.each do |ag_ref|
+            own_any_attr = merge_attribute_group(ag_ref, eff_attrs, own_any_attr, {})
+          end
+          ct.attributes.each do |ad|
+            resolve_attribute(ad)
+            eff = ad.effective_decl
+            next unless eff.key
+            next if ad.use == :prohibited && ct.derivation == :extension
+
+            eff_attrs[eff.key] = ad.use == :prohibited ? ad : build_effective_attr(ad, eff)
+          end
+          own_any_attr = merge_attribute_wildcards(own_any_attr, ct.any_attribute)
+          eff_any_attr = if ct.derivation == :extension
+            merge_attribute_wildcards(inherited_any_attr, own_any_attr, operation: :union)
+          else
+            own_any_attr
+          end
+          # Expose attributes before resolving particles: an element in a base content model
+          # may refer back to a derived type whose base is still being compiled.
+          ct.effective_attrs = eff_attrs
+          ct.effective_any_attr = eff_any_attr
 
           if ct.content_kind == :simple
             # Inherit attributes from complex base if present
@@ -1557,9 +1908,6 @@ module Nokogiri
             ct.effective_mixed        = false
             ct.effective_particle     = nil
           elsif ct.derivation == :extension && base && base.complex?
-            eff_attrs.merge!(base.effective_attrs)
-            eff_any_attr = base.effective_any_attr
-
             base_p = base.effective_particle
             own_p  = ct.particle
             resolve_particle(own_p) if own_p
@@ -1586,10 +1934,6 @@ module Nokogiri
               :empty
             end
           elsif ct.derivation == :restriction
-            if base && base.complex?
-              eff_attrs.merge!(base.effective_attrs)
-              eff_any_attr = base.effective_any_attr
-            end
             own_p = ct.particle
             resolve_particle(own_p) if own_p
             ct.effective_particle = own_p
@@ -1614,24 +1958,6 @@ module Nokogiri
               :empty
             end
           end
-
-          # Merge own attribute groups and own attributes
-          ct.attr_group_refs.each do |ag_ref|
-            eff_any_attr = merge_attribute_group(ag_ref, eff_attrs, eff_any_attr, {})
-          end
-          ct.attributes.each do |ad|
-            resolve_attribute(ad)
-            eff = ad.effective_decl
-            key = eff.key
-            next unless key
-
-            if ad.use == :prohibited
-              eff_attrs[key] = ad
-            else
-              eff_attrs[key] = build_effective_attr(ad, eff)
-            end
-          end
-          eff_any_attr = ct.any_attribute if ct.any_attribute
 
           ct.effective_attrs = eff_attrs
           ct.effective_attr_decls = eff_attrs.values
@@ -1659,8 +1985,19 @@ module Nokogiri
 
             eff_attrs[key] = build_effective_attr(ad, eff)
           end
-          eff_any_attr = ag.any_attribute if ag.any_attribute
+          eff_any_attr = merge_attribute_wildcards(eff_any_attr, ag.any_attribute)
           eff_any_attr
+        end
+
+        def merge_attribute_wildcards(left, right, operation: :intersection)
+          return left unless right
+          return right unless left
+          return left if left.equal?(right)
+
+          strength = { skip: 1, lax: 2, strict: 3 }
+          process_contents = strength.fetch(left.process_contents, 0) <= strength.fetch(right.process_contents, 0) ? left.process_contents : right.process_contents
+          kind = operation == :union ? :union : :intersection
+          Wildcard.new(kind, nil, [left, right], process_contents, 0, UNBOUNDED)
         end
 
         def build_effective_attr(local_ad, target_ad)
@@ -1938,13 +2275,16 @@ module Nokogiri
           return unless p.is_a?(ModelGroup) && p.resolved_particles
 
           if p.kind == :choice
-            seen_firsts = {}
+            seen_firsts = []
             p.resolved_particles.each do |branch|
-              firsts = first_element_keys(branch, {})
-              firsts.each_key do |k|
-                if seen_firsts[k]
+              firsts = first_element_keys(branch, [])
+              firsts.each do |first|
+                previous = seen_firsts.find { |entry| particles_overlap?(entry, first) }
+                if previous && (previous[0] == :wildcard || first[0] == :wildcard)
+                  schema_error!("cos-nonambig: wildcard particles overlap and violate the Unique Particle Attribution rule.")
+                elsif previous
                   @schema.errors << Nokogiri::XML::SyntaxError.new(
-                    "cos-nonambig: '#{k}' and '#{k}' violate the Unique Particle Attribution rule.",
+                    "cos-nonambig: particles overlap and violate the Unique Particle Attribution rule.",
                     domain: XML_FROM_SCHEMASP,
                     level: ERR_LEVEL_ERROR,
                     file: @doc.url,
@@ -1952,9 +2292,30 @@ module Nokogiri
                     column: 0,
                   )
                 else
-                  seen_firsts[k] = true
+                  seen_firsts << first
                 end
               end
+            end
+          elsif p.kind == :sequence
+            parts = p.resolved_particles
+            i = 0
+            while i < parts.length
+              repeated = parts[i]
+              if repeated.max_occurs != 0 &&
+                 (repeated.max_occurs == UNBOUNDED || repeated.min_occurs < repeated.max_occurs || particle_nullable?(repeated))
+                repeated_firsts = first_element_keys(repeated, [])
+                j = i + 1
+                while j < parts.length
+                  later_firsts = first_element_keys(parts[j], [])
+                  if repeated_firsts.any? { |first| later_firsts.any? { |later| particles_overlap?(first, later) } }
+                    schema_error!("cos-nonambig: repeated sequence particles overlap and violate the Unique Particle Attribution rule.")
+                    break
+                  end
+                  break unless particle_nullable?(parts[j])
+                  j += 1
+                end
+              end
+              i += 1
             end
           end
 
@@ -1964,7 +2325,9 @@ module Nokogiri
         def first_element_keys(p, acc)
           if p.is_a?(ElementDecl)
             eff = p.resolved_ref || p
-            acc[eff.key] = true if eff.key
+            acc << [:element, eff.ns, eff.name] if eff.name
+          elsif p.is_a?(Wildcard)
+            acc << [:wildcard, p]
           elsif p.is_a?(ModelGroup) && p.resolved_particles
             case p.kind
             when :sequence
@@ -1977,6 +2340,29 @@ module Nokogiri
             end
           end
           acc
+        end
+
+        def particles_overlap?(left, right)
+          if left[0] == :element && right[0] == :element
+            left[1] == right[1] && left[2] == right[2]
+          elsif left[0] == :element && right[0] == :wildcard
+            right[1].matches_namespace?(left[1])
+          elsif left[0] == :wildcard && right[0] == :element
+            left[1].matches_namespace?(right[1])
+          else
+            wildcard_namespaces = lambda do |wildcard|
+              return [] unless wildcard
+              case wildcard.ns_constraint
+              when :any then [nil, wildcard.target_ns, "urn:xsd-upa-probe"]
+              when :other then ["urn:xsd-upa-probe", wildcard.target_ns]
+              when :list then wildcard.allowed_ns
+              when :union then wildcard.allowed_ns.flat_map { |part| wildcard_namespaces.call(part) }
+              else []
+              end
+            end
+            candidates = wildcard_namespaces.call(left[1]) + wildcard_namespaces.call(right[1])
+            candidates.uniq.any? { |ns| left[1].matches_namespace?(ns) && right[1].matches_namespace?(ns) }
+          end
         end
 
         def particle_nullable?(p)

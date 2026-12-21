@@ -75,6 +75,50 @@ module Nokogiri
           (states & @accept_bit) != 0
         end
 
+        # XML 1.0 Appendix E 1-unambiguity / determinism check over the Thompson NFA.
+        # Every ELEMENT leaf has a unique transition edge [prefix, local, to].
+        # The content model is deterministic iff from every reachable state bitmask,
+        # no two edges with the same (prefix, local) lead to distinct target states.
+        def deterministic?
+          visited = { @initial => true }
+          queue = [@initial]
+          qi = 0
+          while qi < queue.length
+            states = queue[qi]
+            qi += 1
+            seen_target = {}
+            next_by_sym = {}
+            remaining = states
+            while remaining != 0
+              bit = remaining & -remaining
+              state = bit.bit_length - 1
+              edges = @transitions[state]
+              ei = 0
+              while ei < edges.length
+                edge = edges[ei]
+                sym = edge[0] ? "#{edge[0]}:#{edge[1]}" : edge[1]
+                to = edge[2]
+                prev_to = seen_target[sym]
+                if prev_to && prev_to != to
+                  return false
+                end
+                seen_target[sym] = to
+                next_by_sym[sym] = (next_by_sym[sym] || 0) | @closures[to]
+                ei += 1
+              end
+              remaining ^= bit
+            end
+            next_by_sym.each_value do |ns|
+              unless visited[ns]
+                visited[ns] = true
+                queue << ns
+                return true if visited.size > 2048
+              end
+            end
+          end
+          true
+        end
+
         private
 
         def new_state
@@ -185,9 +229,9 @@ module Nokogiri
       end
 
       class ElementRule
-        attr_reader :decl, :element_type, :content_model, :mixed_names, :attrs, :required_names, :fixed_map
+        attr_reader :decl, :element_type, :content_model, :mixed_names, :attrs, :required_names, :fixed_map, :from_external
 
-        def initialize(decl, content_model, mixed_names, attrs, required_names, fixed_map)
+        def initialize(decl, content_model, mixed_names, attrs, required_names, fixed_map, from_external = false)
           @decl           = decl
           @element_type   = decl ? decl.element_type : -1
           @content_model  = content_model
@@ -195,22 +239,33 @@ module Nokogiri
           @attrs          = attrs
           @required_names = required_names
           @fixed_map      = fixed_map
+          @from_external  = from_external
           freeze
         end
       end
 
       class DeclarationPlan
-        attr_reader :rules, :entities, :notations
+        attr_reader :rules, :entities, :notations, :schema_errors, :det_errors
 
-        def initialize(dtd, external_subset)
+        def initialize(dtd, external_subset = nil)
           @elements = {}
+          @elem_from_ext = {}
           @attrs_by_elem = {}
           @required_by_e = {}
           @fixed_by_e = {}
           @entities = {}
           @notations = {}
-          collect_declarations(external_subset) if external_subset && !external_subset.equal?(dtd)
-          collect_declarations(dtd)
+          @schema_errors = []
+          @det_errors = []
+          @id_attr_by_elem = {}
+          @not_attr_by_elem = {}
+
+          # XML 1.0: internal subset declarations take precedence over external subset declarations!
+          collect_declarations(dtd, false) if dtd
+          collect_declarations(external_subset, true) if external_subset && !external_subset.equal?(dtd)
+
+          # Check cross-subset duplicate elements & DTD-level declaration VCs
+          check_dtd_declaration_vcs(dtd, external_subset)
 
           rules = {}
           all_names = {}
@@ -223,9 +278,16 @@ module Nokogiri
             if decl
               if decl.element_type == Nokogiri::XML::ElementDecl::ELEMENT && decl.content
                 cm = ContentMatcher.new(decl.content)
+                unless cm.deterministic?
+                  @det_errors << ["Content model of #{qname} is not deterministic", -1, 506]
+                end
               elsif decl.element_type == Nokogiri::XML::ElementDecl::MIXED
                 names = {}
-                collect_mixed_names(decl.content, names)
+                dups = {}
+                collect_mixed_names(decl.content, names, dups)
+                dups.each_key do |dup_n|
+                  @schema_errors << ["Definition of #{qname} has duplicate references of #{dup_n}", -1, 507]
+                end
                 mixed = names.freeze
               end
             end
@@ -233,20 +295,30 @@ module Nokogiri
             req = @required_by_e[qname]
             req_names = req ? req.map { |r| -r.name }.freeze : nil
             fix = @fixed_by_e[qname]&.freeze
-            rules[-qname] = ElementRule.new(decl, cm, mixed, a, req_names, fix)
+            rules[-qname] = ElementRule.new(decl, cm, mixed, a, req_names, fix, @elem_from_ext[qname] == true)
           end
           @rules = rules.freeze
           @entities.freeze
           @notations.freeze
+          @schema_errors.freeze
+          @det_errors.freeze
           freeze
         end
 
         private
 
-        def collect_declarations(dtd)
+        def collect_declarations(dtd, is_ext)
           dtd.elements.each_value do |declaration|
-            qname = declaration.prefix ? "#{declaration.prefix}:#{declaration.name}" : declaration.name
-            @elements[qname] ||= declaration
+            qname = (declaration.prefix && !declaration.prefix.empty?) ? "#{declaration.prefix}:#{declaration.name}" : declaration.name
+            if @elements.key?(qname)
+              @schema_errors << ["Redefinition of element #{qname}", -1, 508]
+            else
+              @elements[qname] = declaration
+              @elem_from_ext[qname] = is_ext
+            end
+          end
+          if (dups = dtd._dup_elements)
+            dups.each { |qn| @schema_errors << ["Redefinition of element #{qn}", -1, 508] }
           end
           dtd.entities.each { |name, declaration| @entities[name] ||= declaration }
           dtd.notations.each { |name, declaration| @notations[name] ||= declaration }
@@ -254,12 +326,25 @@ module Nokogiri
           child = dtd._first_child
           while child
             if child._node_type == Nokogiri::XML::Node::ATTRIBUTE_DECL
-              element_name = child.instance_variable_get(:@elem_name)
+              element_name = child._elem_name
               if element_name
                 attrs = (@attrs_by_elem[element_name] ||= {})
                 unless attrs.key?(child.name)
                   attrs[child.name] = child
-                  mode = attr_default_mode(child.to_s, child.name)
+                  if child.attribute_type == Nokogiri::XML::AttributeDecl::ID
+                    if @id_attr_by_elem[element_name]
+                      @schema_errors << ["Element #{element_name} has 2 ID attributes: #{child.name}", -1, 512]
+                    else
+                      @id_attr_by_elem[element_name] = child.name
+                    end
+                  elsif child.attribute_type == Nokogiri::XML::AttributeDecl::NOTATION
+                    if @not_attr_by_elem[element_name]
+                      @schema_errors << ["Element #{element_name} has 2 NOTATION attributes: #{child.name}", -1, 512]
+                    else
+                      @not_attr_by_elem[element_name] = child.name
+                    end
+                  end
+                  mode = child._default_decl_type || attr_default_mode(child.to_s, child.name)
                   if mode == :required
                     (@required_by_e[element_name] ||= []) << child
                   elsif mode == :fixed
@@ -272,15 +357,115 @@ module Nokogiri
           end
         end
 
-        def collect_mixed_names(content, names)
+        def check_dtd_declaration_vcs(dtd, external_subset)
+          # Check unparsed entity NDATA notation references
+          @entities.each_value do |ent|
+            if ent.entity_type == Nokogiri::XML::EntityDecl::EXTERNAL_GENERAL_UNPARSED && ent.content
+              unless @notations.key?(ent.content)
+                @schema_errors << ["NOTATION #{ent.content} is not declared", -1, 523]
+              end
+            end
+          end
+
+          # Check attribute declarations (ID default, duplicate enum tokens, NOTATION on EMPTY, NOTATION declared, valid defaults)
+          @attrs_by_elem.each do |elem_name, amap|
+            edecl = @elements[elem_name]
+            amap.each do |aname, adecl|
+              atype = adecl.attribute_type
+              mode = adecl._default_decl_type || attr_default_mode(adecl.to_s, aname)
+
+              if atype == Nokogiri::XML::AttributeDecl::ID
+                if mode != :required && mode != :implied
+                  @schema_errors << ["ID #{aname} of #{elem_name} must be #IMPLIED or #REQUIRED", -1, 518]
+                end
+              end
+
+              if atype == Nokogiri::XML::AttributeDecl::NOTATION
+                if edecl && edecl.element_type == Nokogiri::XML::ElementDecl::EMPTY
+                  @schema_errors << ["NOTATION attribute #{aname} declared for EMPTY element #{elem_name}", -1, 519]
+                end
+                seen_tok = {}
+                adecl.enumeration.each do |nt|
+                  if seen_tok[nt]
+                    @schema_errors << ["attribute #{aname} value token #{nt} duplicated", -1, 519]
+                  else
+                    seen_tok[nt] = true
+                  end
+                  unless @notations.key?(nt)
+                    @schema_errors << ["NOTATION #{nt} is not declared", -1, 523]
+                  end
+                end
+              elsif atype == Nokogiri::XML::AttributeDecl::ENUMERATION
+                seen_tok = {}
+                adecl.enumeration.each do |ev|
+                  if seen_tok[ev]
+                    @schema_errors << ["attribute #{aname} value token #{ev} duplicated", -1, 519]
+                  else
+                    seen_tok[ev] = true
+                  end
+                end
+              end
+
+              # Validate declared default / #FIXED attribute value against its declared type
+              if (mode == :fixed || mode == :default || (!adecl.default.nil? && mode != :required && mode != :implied)) && !adecl.default.nil?
+                dval = adecl.default
+                case atype
+                when Nokogiri::XML::AttributeDecl::ENUMERATION
+                  unless adecl.enumeration.include?(dval)
+                    @schema_errors << ["Default value \"#{dval}\" for attribute #{aname} of #{elem_name} is not among the enumerated set", -1, 516]
+                  end
+                when Nokogiri::XML::AttributeDecl::NOTATION
+                  unless adecl.enumeration.include?(dval) && @notations.key?(dval)
+                    @schema_errors << ["Default value \"#{dval}\" for attribute #{aname} of #{elem_name} is not among the enumerated notations", -1, 516]
+                  end
+                when Nokogiri::XML::AttributeDecl::IDREF
+                  unless DtdValidator.valid_xml_name?(dval)
+                    @schema_errors << ["Attribute #{aname} of #{elem_name} invalid default value", -1, 520]
+                  end
+                when Nokogiri::XML::AttributeDecl::IDREFS
+                  toks = dval.split(" ", -1)
+                  if dval.empty? || toks.any? { |t| t.empty? || !DtdValidator.valid_xml_name?(t) }
+                    @schema_errors << ["Attribute #{aname} of #{elem_name} invalid default value", -1, 520]
+                  end
+                when Nokogiri::XML::AttributeDecl::NMTOKEN
+                  unless DtdValidator.valid_xml_nmtoken?(dval)
+                    @schema_errors << ["Attribute #{aname} of #{elem_name} invalid default value", -1, 520]
+                  end
+                when Nokogiri::XML::AttributeDecl::NMTOKENS
+                  toks = dval.split(" ", -1)
+                  if dval.empty? || toks.any? { |t| t.empty? || !DtdValidator.valid_xml_nmtoken?(t) }
+                    @schema_errors << ["Attribute #{aname} of #{elem_name} invalid default value", -1, 520]
+                  end
+                when Nokogiri::XML::AttributeDecl::ENTITY
+                  # XML 1.0 Errata E06/E9a: only syntactic Name check at declaration time;
+                  # entity existence is checked when actually defaulted on an element.
+                  unless DtdValidator.valid_xml_name?(dval)
+                    @schema_errors << ["Attribute #{aname} of #{elem_name} invalid default value", -1, 521]
+                  end
+                when Nokogiri::XML::AttributeDecl::ENTITIES
+                  toks = dval.split(" ", -1)
+                  if dval.empty? || toks.any? { |t| t.empty? || !DtdValidator.valid_xml_name?(t) }
+                    @schema_errors << ["Attribute #{aname} of #{elem_name} invalid default value", -1, 521]
+                  end
+                end
+              end
+            end
+          end
+        end
+
+        def collect_mixed_names(content, names, dups = nil)
           return unless content
 
           if content.type == Nokogiri::XML::ElementContent::ELEMENT
-            qname = content.prefix ? "#{content.prefix}:#{content.name}" : content.name
-            names[qname] = true
+            qname = (content.prefix && !content.prefix.empty?) ? "#{content.prefix}:#{content.name}" : content.name
+            if names[qname]
+              dups[qname] = true if dups
+            else
+              names[qname] = true
+            end
           else
-            collect_mixed_names(content.c1, names) if content.c1
-            collect_mixed_names(content.c2, names) if content.c2
+            collect_mixed_names(content.c1, names, dups) if content.c1
+            collect_mixed_names(content.c2, names, dups) if content.c2
           end
         end
 
@@ -333,26 +518,137 @@ module Nokogiri
         cache.fetch(dtd, external_subset)
       end
 
-      def self.validate(dtd, document)
-        new(dtd, document).validate
+      def self.valid_xml_name?(s, old10 = false)
+        len = s.bytesize
+        return false if len == 0
+        b0 = s.getbyte(0)
+        if b0 < 128
+          return false unless (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95 || b0 == 58
+          pos = 1
+        else
+          cp, clen = decode_utf8(s, 0, len)
+          return false unless cp && valid_name_start_cp?(cp, old10)
+          pos = clen
+        end
+        while pos < len
+          b = s.getbyte(pos)
+          if b < 128
+            return false unless (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || b == 95 || b == 45 || b == 46 || b == 58
+            pos += 1
+          else
+            cp, clen = decode_utf8(s, pos, len)
+            return false unless cp && valid_name_char_cp?(cp, old10)
+            pos += clen
+          end
+        end
+        true
       end
 
-      def initialize(dtd, document)
+      def self.valid_xml_nmtoken?(s, old10 = false)
+        len = s.bytesize
+        return false if len == 0
+        pos = 0
+        while pos < len
+          b = s.getbyte(pos)
+          if b < 128
+            return false unless (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || b == 95 || b == 45 || b == 46 || b == 58
+            pos += 1
+          else
+            cp, clen = decode_utf8(s, pos, len)
+            return false unless cp && valid_name_char_cp?(cp, old10)
+            pos += clen
+          end
+        end
+        true
+      end
+
+      def self.decode_utf8(str, pos, len)
+        b0 = str.getbyte(pos)
+        if b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < len
+          b1 = str.getbyte(pos + 1)
+          return [((b0 & 0x1F) << 6) | (b1 & 0x3F), 2] if (b1 & 0xC0) == 0x80
+        elsif b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < len
+          b1 = str.getbyte(pos + 1); b2 = str.getbyte(pos + 2)
+          if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80
+            cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            return [cp, 3] if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)
+          end
+        elsif b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < len
+          b1 = str.getbyte(pos + 1); b2 = str.getbyte(pos + 2); b3 = str.getbyte(pos + 3)
+          if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80
+            cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            return [cp, 4] if cp >= 0x10000 && cp <= 0x10FFFF
+          end
+        end
+        nil
+      end
+
+      def self.valid_name_start_cp?(cp, old10)
+        if old10
+          return cp_in_ranges?(cp, XmlParser::OLD10_START_RANGES)
+        end
+        (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0x2FF) ||
+          (cp >= 0x370 && cp <= 0x37D) || (cp >= 0x37F && cp <= 0x1FFF) || (cp >= 0x200C && cp <= 0x200D) ||
+          (cp >= 0x2070 && cp <= 0x218F) || (cp >= 0x2C00 && cp <= 0x2FEF) || (cp >= 0x3001 && cp <= 0xD7FF) ||
+          (cp >= 0xF900 && cp <= 0xFDCF) || (cp >= 0xFDF0 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0xEFFFF)
+      end
+
+      def self.valid_name_char_cp?(cp, old10)
+        if old10
+          return cp_in_ranges?(cp, XmlParser::OLD10_CHAR_RANGES)
+        end
+        valid_name_start_cp?(cp, false) || cp == 0xB7 || (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x203F && cp <= 0x2040)
+      end
+
+      def self.cp_in_ranges?(cp, ranges)
+        lo = 0
+        hi = (ranges.length >> 1) - 1
+        while lo <= hi
+          mid = (lo + hi) >> 1
+          idx = mid << 1
+          if cp < ranges[idx]
+            hi = mid - 1
+          elsif cp > ranges[idx + 1]
+            lo = mid + 1
+          else
+            return true
+          end
+        end
+        false
+      end
+
+      def self.validate(dtd, document, external_subset: nil, old10: false, check_schema_vcs: false)
+        new(dtd, document, external_subset: external_subset, old10: old10, check_schema_vcs: check_schema_vcs).validate
+      end
+
+      def initialize(dtd, document, external_subset: nil, old10: false, check_schema_vcs: false)
         @dtd           = dtd
         @doc           = document
         @file          = document.url
+        @old10         = old10
+        @check_schema_vcs = check_schema_vcs
         @errors        = []
-        @plan          = self.class.declaration_plan(dtd, document.external_subset)
+        @plan          = self.class.declaration_plan(dtd, external_subset)
         @rules         = @plan.rules
         @entities      = @plan.entities
         @notations     = @plan.notations
         @seen_ids      = {}
         @idrefs        = []
+        @standalone    = document._standalone == "yes"
       end
 
       def validate
         unless @doc.is_a?(Nokogiri::XML::Document)
           raise TypeError, "expected Nokogiri::XML::Document, got #{@doc.class}"
+        end
+
+        @plan.det_errors.each do |(msg, line, code)|
+          add_error(msg, line, code)
+        end
+        if @check_schema_vcs
+          @plan.schema_errors.each do |(msg, line, code)|
+            add_error(msg, line, code)
+          end
         end
 
         root = @doc.root
@@ -417,12 +713,41 @@ module Nokogiri
 
       def validate_attributes(elem, qname, rule)
         attrs = elem._attrs
+        ns_defs = elem._ns_defs
         req_names = rule ? rule.required_names : nil
-        return if (attrs.nil? || attrs.empty?) && req_names.nil?
+        fixed_map = rule ? rule.fixed_map : nil
+        return if (attrs.nil? || attrs.empty?) && (ns_defs.nil? || ns_defs.empty?) && req_names.nil?
 
         elem_attrs = rule ? rule.attrs : nil
-        fixed_map  = rule ? rule.fixed_map : nil
         required_mask = 0
+
+        if ns_defs && !ns_defs.empty? && (fixed_map || req_names)
+          ni = 0
+          nlen = ns_defs.length
+          while ni < nlen
+            nd = ns_defs[ni]
+            nqname = nd.prefix ? "xmlns:#{nd.prefix}" : "xmlns"
+            if req_names
+              ri = 0
+              rlen = req_names.length
+              while ri < rlen
+                rn = req_names[ri]
+                if rn.equal?(nqname) || rn == nqname
+                  required_mask |= (1 << ri)
+                  break
+                end
+                ri += 1
+              end
+            end
+            if fixed_map && fixed_map.key?(nqname)
+              expected = fixed_map[nqname]
+              if nd.href != expected
+                add_error("Value for attribute #{nqname} of #{qname} is different from default \"#{expected}\"", elem._line, 517)
+              end
+            end
+            ni += 1
+          end
+        end
 
         if attrs && !attrs.empty?
           i = 0
@@ -474,30 +799,29 @@ module Nokogiri
         end
       end
 
-      def strip_if_needed(s)
+      def strip_xml_spaces(s)
         len = s.bytesize
         return s if len == 0
-        b0 = s.getbyte(0)
-        bl = s.getbyte(len - 1)
-        (b0 > 32 && bl > 32) ? s : s.strip
+        st = 0
+        st += 1 while st < len && s.getbyte(st) == 32
+        en = len
+        en -= 1 while en > st && s.getbyte(en - 1) == 32
+        (st == 0 && en == len) ? s : s.byteslice(st, en - st)
+      end
+
+      def split_xml_spaces(s)
+        norm = strip_xml_spaces(s)
+        return [] if norm.empty?
+        # XML 1.0 §3.3.3 & 2e errata E20: tokens in IDREFS/NMTOKENS/ENTITIES are separated ONLY by 0x20 space!
+        norm.split(/ +/)
       end
 
       def valid_ascii_xml_name?(s)
-        len = s.bytesize
-        return false if len == 0
-        b0 = s.getbyte(0)
-        return XsdDatatypes::RE_NAME.match?(s) if b0 >= 128
-        return false unless (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95 || b0 == 58
-        i = 1
-        while i < len
-          b = s.getbyte(i)
-          return XsdDatatypes::RE_NAME.match?(s) if b >= 128
-          unless (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || b == 95 || b == 45 || b == 46 || b == 58
-            return false
-          end
-          i += 1
-        end
-        true
+        self.class.valid_xml_name?(s, @old10)
+      end
+
+      def valid_xml_nmtoken?(s)
+        self.class.valid_xml_nmtoken?(s, @old10)
       end
 
       def validate_attribute_value(elem, qname, aqname, aval, adecl, fixed_map)
@@ -510,7 +834,7 @@ module Nokogiri
 
         atype = adecl.attribute_type
         if atype == Nokogiri::XML::AttributeDecl::ID
-          norm = strip_if_needed(aval)
+          norm = strip_xml_spaces(aval)
           if !valid_ascii_xml_name?(norm)
             add_error("Syntax of value for attribute #{aqname} of #{qname} is not valid", elem._line, 520)
           elsif @seen_ids[norm]
@@ -519,7 +843,7 @@ module Nokogiri
             @seen_ids[norm] = true
           end
         elsif atype == Nokogiri::XML::AttributeDecl::ENUMERATION
-          norm = strip_if_needed(aval)
+          norm = strip_xml_spaces(aval)
           enum = adecl.enumeration
           found = false
           ei = 0
@@ -536,40 +860,40 @@ module Nokogiri
             add_error("Value \"#{aval}\" for attribute #{aqname} of #{qname} is not among the enumerated set", elem._line, 516)
           end
         elsif atype == Nokogiri::XML::AttributeDecl::IDREF
-          norm = strip_if_needed(aval)
+          norm = strip_xml_spaces(aval)
           if valid_ascii_xml_name?(norm)
             @idrefs << [norm, elem._line]
           else
             add_error("Syntax of value for attribute #{aqname} of #{qname} is not valid", elem._line, 520)
           end
         elsif atype == Nokogiri::XML::AttributeDecl::IDREFS
-          tokens = strip_if_needed(aval).split(/[ \t\r\n]+/)
+          tokens = split_xml_spaces(aval)
           if tokens.empty? || !tokens.all? { |t| valid_ascii_xml_name?(t) }
             add_error("Syntax of value for attribute #{aqname} of #{qname} is not valid", elem._line, 520)
           else
             tokens.each { |t| @idrefs << [t, elem._line] }
           end
         elsif atype == Nokogiri::XML::AttributeDecl::NMTOKEN
-          unless XsdDatatypes::RE_NMTOKEN.match?(strip_if_needed(aval))
+          unless valid_xml_nmtoken?(strip_xml_spaces(aval))
             add_error("Syntax of value for attribute #{aqname} of #{qname} is not valid", elem._line, 520)
           end
         elsif atype == Nokogiri::XML::AttributeDecl::NMTOKENS
-          tokens = strip_if_needed(aval).split(/[ \t\r\n]+/)
-          if tokens.empty? || !tokens.all? { |t| XsdDatatypes::RE_NMTOKEN.match?(t) }
+          tokens = split_xml_spaces(aval)
+          if tokens.empty? || !tokens.all? { |t| valid_xml_nmtoken?(t) }
             add_error("Syntax of value for attribute #{aqname} of #{qname} is not valid", elem._line, 520)
           end
         elsif atype == Nokogiri::XML::AttributeDecl::NOTATION
-          norm = strip_if_needed(aval)
+          norm = strip_xml_spaces(aval)
           if (!adecl.enumeration.empty? && !adecl.enumeration.include?(norm)) || !@notations.key?(norm)
             add_error("Value \"#{aval}\" for attribute #{aqname} of #{qname} is not a valid NOTATION", elem._line, 516)
           end
         elsif atype == Nokogiri::XML::AttributeDecl::ENTITY
-          ent = @entities[strip_if_needed(aval)]
+          ent = @entities[strip_xml_spaces(aval)]
           unless ent && ent.entity_type == Nokogiri::XML::EntityDecl::EXTERNAL_GENERAL_UNPARSED
             add_error("ENTITY attribute #{aqname} reference an unknown or parsed entity \"#{aval}\"", elem._line, 521)
           end
         elsif atype == Nokogiri::XML::AttributeDecl::ENTITIES
-          tokens = strip_if_needed(aval).split(/[ \t\r\n]+/)
+          tokens = split_xml_spaces(aval)
           if tokens.empty? || !tokens.all? { |t| (e = @entities[t]) && e.entity_type == Nokogiri::XML::EntityDecl::EXTERNAL_GENERAL_UNPARSED }
             add_error("ENTITIES attribute #{aqname} references an invalid entity", elem._line, 521)
           end
@@ -587,10 +911,16 @@ module Nokogiri
               nt = c._node_type
               if nt == Nokogiri::XML::Node::ELEMENT_NODE
                 states = matcher.advance(states, c)
-              elsif (nt == Nokogiri::XML::Node::TEXT_NODE || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE) &&
-                    c._content && !blank_ws?(c._content)
-                add_error("Element #{qname} content does not follow the DTD, Text not allowed", elem._line, 505)
-                return
+              elsif nt == Nokogiri::XML::Node::ENTITY_REF_NODE
+                states = advance_entity_ref_content(matcher, states, elem, qname, c, rule)
+                return if states == -1
+              elsif (nt == Nokogiri::XML::Node::TEXT_NODE || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE) && c._content && !c._content.empty?
+                if !blank_ws?(c._content) || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE
+                  add_error("Element #{qname} content does not follow the DTD, Text not allowed", elem._line, 505)
+                  return
+                elsif @standalone && rule.from_external
+                  add_error("standalone: #{qname} declared in the external subset contains white spaces nodes", elem._line, 525)
+                end
               end
               c = c._next_sibling
             end
@@ -601,40 +931,68 @@ module Nokogiri
           end
         elsif etype == Nokogiri::XML::ElementDecl::MIXED
           allowed = rule.mixed_names
-          if allowed && !allowed.empty?
-            c = elem._first_child
-            while c
-              if c._node_type == Nokogiri::XML::Node::ELEMENT_NODE
-                cn = element_qname(c)
-                unless allowed[cn]
-                  add_error("Element #{qname} content does not follow the DTD, Misplaced #{cn}", c._line, 505)
-                  return
-                end
-              end
-              c = c._next_sibling
-            end
-          else
-            c = elem._first_child
-            while c
-              if c._node_type == Nokogiri::XML::Node::ELEMENT_NODE
-                add_error("Element #{qname} content does not follow the DTD, Misplaced #{element_qname(c)}", c._line, 505)
-                return
-              end
-              c = c._next_sibling
-            end
-          end
-        elsif etype == Nokogiri::XML::ElementDecl::EMPTY
           c = elem._first_child
           while c
             nt = c._node_type
-            if nt == Nokogiri::XML::Node::ELEMENT_NODE ||
-               ((nt == Nokogiri::XML::Node::TEXT_NODE || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE) && c._content && !c._content.empty?)
-              add_error("Element #{qname} was declared EMPTY this one has content", elem._line, 522)
-              return
+            if nt == Nokogiri::XML::Node::ELEMENT_NODE
+              cn = element_qname(c)
+              unless allowed && allowed[cn]
+                add_error("Element #{qname} content does not follow the DTD, Misplaced #{cn}", c._line, 505)
+                return
+              end
+            elsif nt == Nokogiri::XML::Node::ENTITY_REF_NODE
+              return unless validate_mixed_entity_ref(elem, qname, c, allowed)
             end
             c = c._next_sibling
           end
+        elsif etype == Nokogiri::XML::ElementDecl::EMPTY
+          if elem._first_child
+            add_error("Element #{qname} was declared EMPTY this one has content", elem._line, 522)
+          end
         end
+      end
+
+      def expand_entity_ref_nodes(ent_ref)
+        ent = @entities[ent_ref._name] || @doc._entities&.[](ent_ref._name)
+        return nil unless ent && ent.content && !ent.content.empty?
+        opts = Nokogiri::XML::ParseOptions::RECOVER | Nokogiri::XML::ParseOptions::NOENT | Nokogiri::XML::ParseOptions::NONET
+        XmlParser.parse_in_context(@doc.root || @doc, ent.content, opts)
+      rescue StandardError
+        nil
+      end
+
+      def advance_entity_ref_content(matcher, states, elem, qname, ent_ref, rule)
+        nodes = expand_entity_ref_nodes(ent_ref)
+        return states unless nodes
+        nodes.each do |c|
+          nt = c._node_type
+          if nt == Nokogiri::XML::Node::ELEMENT_NODE
+            states = matcher.advance(states, c)
+            validate_element(c)
+          elsif (nt == Nokogiri::XML::Node::TEXT_NODE || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE) && c._content && !c._content.empty?
+            if !blank_ws?(c._content) || nt == Nokogiri::XML::Node::CDATA_SECTION_NODE
+              add_error("Element #{qname} content does not follow the DTD, Text not allowed", elem._line, 505)
+              return -1
+            end
+          end
+        end
+        states
+      end
+
+      def validate_mixed_entity_ref(elem, qname, ent_ref, allowed)
+        nodes = expand_entity_ref_nodes(ent_ref)
+        return true unless nodes
+        nodes.each do |c|
+          if c._node_type == Nokogiri::XML::Node::ELEMENT_NODE
+            cn = element_qname(c)
+            unless allowed && allowed[cn]
+              add_error("Element #{qname} content does not follow the DTD, Misplaced #{cn}", elem._line, 505)
+              return false
+            end
+            validate_element(c)
+          end
+        end
+        true
       end
 
       def blank_ws?(str)

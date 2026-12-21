@@ -118,6 +118,7 @@ module Nokogiri
         _init_node(self, node_type, "document", nil, 0)
         @version               = version
         @encoding              = nil
+        @standalone            = nil
         @url                   = nil
         @errors                = []
         @decorators            = nil
@@ -138,6 +139,8 @@ module Nokogiri
       end
 
       def _version=(v); @version = v; end
+      def _standalone; @standalone; end
+      def _standalone=(v); @standalone = v; end
       def _url=(v); @url = v; end
       def _encoding; @encoding; end
       def _encoding=(v)
@@ -572,6 +575,7 @@ module Nokogiri
 
         _init_document(orig.version ? orig.version.dup : "1.0", orig._node_type)
         @encoding = orig.encoding ? orig.encoding.dup : nil
+        @standalone = orig._standalone ? orig._standalone.dup : nil
         @url = orig.url ? orig.url.dup : nil
         @errors = orig.errors.dup
         @namespace_inheritance = orig.namespace_inheritance
@@ -605,6 +609,14 @@ module Nokogiri
       end
 
       private
+
+      def _encode_serialized_output(out, encoding)
+        if encoding == Encoding::UTF_16
+          encoded = out.encode(Encoding::UTF_16LE, fallback: ->(ch) { "&##{ch.ord};" })
+          return ("\xFF\xFE".b << encoded.b).force_encoding(Encoding::UTF_16)
+        end
+        super
+      end
 
       def inspect_attributes
         [:name, :children]

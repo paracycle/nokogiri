@@ -176,8 +176,49 @@ module Nokogiri
       def self.doc_order_compare(a, b)
         return 0 if a.equal?(b)
 
+        a_namespace = a.is_a?(XML::Namespace)
+        b_namespace = b.is_a?(XML::Namespace)
+        if a_namespace || b_namespace
+          if a_namespace && b_namespace
+            a_parent = a.instance_variable_get(:@_xpath_parent)
+            b_parent = b.instance_variable_get(:@_xpath_parent)
+            if a_parent && a_parent.equal?(b_parent)
+              a_idx = a.instance_variable_get(:@_xpath_ns_index)
+              b_idx = b.instance_variable_get(:@_xpath_ns_index)
+              return a_idx <=> b_idx if a_idx && b_idx && a_idx != b_idx
+              a_prefix = a.prefix
+              b_prefix = b.prefix
+              return -1 if a_prefix == "xml" && b_prefix != "xml"
+              return 1 if b_prefix == "xml" && a_prefix != "xml"
+              return 1 if a_prefix.nil? && !b_prefix.nil?
+              return -1 if b_prefix.nil? && !a_prefix.nil?
+              cmp = (a_prefix || EMPTY_STR) <=> (b_prefix || EMPTY_STR)
+              return cmp unless cmp == 0
+              return (a.href || EMPTY_STR) <=> (b.href || EMPTY_STR)
+            end
+            return doc_order_compare(a_parent, b_parent) if a_parent && b_parent
+            return 0
+          elsif a_namespace
+            a_parent = a.instance_variable_get(:@_xpath_parent)
+            return 0 unless a_parent
+            if b.is_a?(XML::Node) && b._node_type == ATTRIBUTE_NODE && b._parent.equal?(a_parent)
+              return 1
+            end
+            cmp = doc_order_compare(a_parent, b)
+            return cmp == 0 ? 1 : cmp
+          else
+            b_parent = b.instance_variable_get(:@_xpath_parent)
+            return 0 unless b_parent
+            if a.is_a?(XML::Node) && a._node_type == ATTRIBUTE_NODE && a._parent.equal?(b_parent)
+              return -1
+            end
+            cmp = doc_order_compare(a, b_parent)
+            return cmp == 0 ? -1 : cmp
+          end
+        end
+
         unless a.is_a?(XML::Node) && b.is_a?(XML::Node)
-          return a.object_id <=> b.object_id
+          return 0
         end
 
         return -1 if a.is_a?(XML::Document)
@@ -268,7 +309,7 @@ module Nokogiri
         1
       end
 
-      # Shape-stable initialization of all 9 instance variables
+      # Shape-stable initialization of all evaluator instance variables
       def initialize(doc, ns_map, has_explicit_ns, vars, handler)
         @doc             = doc
         @root            = doc ? doc.root : nil
@@ -279,6 +320,7 @@ module Nokogiri
         @is_html4        = doc ? (doc._node_type == HTML_DOCUMENT_NODE) : false
         @step_nested     = false
         @resolved_ns_obj = nil
+        @xpath_ns_cache  = nil
       end
 
       # --- Expression Evaluation ---
@@ -685,6 +727,8 @@ module Nokogiri
       # --- Single-Step Evaluation ---
 
       def eval_step_single(step, base, _unused)
+        return eval_namespace_node_step(step, base) if base.is_a?(XML::Namespace)
+
         axis = step.axis
         if axis == AXIS_CHILD
           out = []
@@ -729,7 +773,33 @@ module Nokogiri
         end
       end
 
+      def eval_namespace_node_step(step, base)
+        case step.axis
+        when AXIS_SELF
+          target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+          return [] unless match_node_test?(base, step.test_type, step.local, target_uri, AXIS_SELF)
+
+          step.fast_kind == FAST_NONE ? [base] : apply_step_predicates([base], step)
+        when AXIS_PARENT
+          eval_parent_step(step, base)
+        when AXIS_ANCESTOR
+          eval_ancestor_step(step, base, false)
+        when AXIS_ANCESTOR_OR_SELF
+          eval_ancestor_step(step, base, true)
+        when AXIS_DESCENDANT_OR_SELF
+          eval_descendant_or_self_step(step, base)
+        when AXIS_FOLLOWING
+          eval_following_step(step, base)
+        when AXIS_PRECEDING
+          eval_preceding_step(step, base)
+        else
+          []
+        end
+      end
+
       def append_step_results(step, base, out)
+        return if base.is_a?(XML::Namespace) && step.axis != AXIS_SELF
+
         axis = step.axis
         if axis == AXIS_CHILD
           append_child_step(step, base, out)
@@ -1542,6 +1612,12 @@ module Nokogiri
 
       def eval_parent_step(step, base)
         target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+        if base.is_a?(XML::Namespace)
+          parent = base.instance_variable_get(:@_xpath_parent)
+          return [] unless parent && match_node_test?(parent, step.test_type, step.local, target_uri, AXIS_PARENT)
+
+          return step.fast_kind == FAST_NONE ? [parent] : apply_step_predicates([parent], step)
+        end
         return [] unless base.is_a?(XML::Node)
 
         p = base._parent
@@ -1616,6 +1692,25 @@ module Nokogiri
 
       def eval_ancestor_step(step, base, include_self)
         target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+        if base.is_a?(XML::Namespace)
+          parent = base.instance_variable_get(:@_xpath_parent)
+          return [] unless parent
+
+          out = []
+          out << base if include_self && match_node_test?(base, step.test_type, step.local, target_uri, AXIS_ANCESTOR)
+          cur = parent
+          while cur
+            if match_node_test?(cur, step.test_type, step.local, target_uri, AXIS_ANCESTOR)
+              out << cur
+              return out if step.fast_kind == FAST_POS_1
+            end
+            cur = cur._parent
+          end
+          return out if out.empty?
+          out = apply_step_predicates(out, step) unless step.fast_kind == FAST_NONE
+          out.reverse! if out.length > 1
+          return out
+        end
         return [] unless base.is_a?(XML::Node)
 
         test_type = step.test_type
@@ -1642,6 +1737,12 @@ module Nokogiri
         target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
         test_type  = step.test_type
         local      = step.local
+
+        if base.is_a?(XML::Namespace)
+          return [] unless match_node_test?(base, test_type, local, target_uri, AXIS_DESCENDANT_OR_SELF)
+
+          return step.fast_kind == FAST_NONE ? [base] : apply_step_predicates([base], step)
+        end
 
         out = []
         out << base if match_node_test?(base, test_type, local, target_uri, AXIS_DESCENDANT_OR_SELF)
@@ -1674,6 +1775,7 @@ module Nokogiri
 
       def eval_following_step(step, base)
         target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+        base = base.instance_variable_get(:@_xpath_parent) if base.is_a?(XML::Namespace)
         return [] unless base.is_a?(XML::Node)
 
         test_type = step.test_type
@@ -1745,6 +1847,7 @@ module Nokogiri
 
       def eval_preceding_step(step, base)
         target_uri = step.prefix ? resolve_prefix_uri(step.prefix) : nil
+        base = base.instance_variable_get(:@_xpath_parent) if base.is_a?(XML::Namespace)
         return [] unless base.is_a?(XML::Node)
 
         test_type = step.test_type
@@ -1825,20 +1928,38 @@ module Nokogiri
         apply_step_predicates(out, step)
       end
 
+      def _xpath_namespace_node(owner, namespace, ns_index)
+        cache = @xpath_ns_cache
+        unless cache
+          cache = @xpath_ns_cache = {}.compare_by_identity
+        end
+        owner_cache = cache[owner]
+        unless owner_cache
+          owner_cache = cache[owner] = {}.compare_by_identity
+        end
+        owner_cache[namespace] ||= begin
+          node = namespace.dup
+          node.instance_variable_set(:@_xpath_parent, owner)
+          node.instance_variable_set(:@_xpath_ns_index, ns_index)
+          node
+        end
+      end
+
       def _collect_element_namespaces(el, test_type, local, out)
         return unless test_type == TEST_ANY_NODE || test_type == TEST_ANY_PRINCIPAL || test_type == TEST_NAME
 
         xml_ns = @doc._xml_namespace
         if test_type != TEST_NAME || local == "xml"
-          out << xml_ns
+          out << _xpath_namespace_node(el, xml_ns, 0)
         end
         scopes = el.namespace_scopes
-        i = scopes.length - 1
+        len = scopes.length
+        i = len - 1
         while i >= 0
           ns = scopes[i]
-          if ns.href && !ns.href.empty?
+          if ns.href && (!ns.href.empty? || ns.prefix.nil?)
             if test_type != TEST_NAME || (ns.prefix || EMPTY_STR) == local
-              out << ns
+              out << _xpath_namespace_node(el, ns, len - i)
             end
           end
           i -= 1
@@ -1885,6 +2006,9 @@ module Nokogiri
       end
 
       def match_node_test?(node, test_type, local, target_uri, axis)
+        if node.is_a?(XML::Namespace)
+          return test_type == TEST_ANY_NODE
+        end
         return false unless node.is_a?(XML::Node)
         nt = node._node_type
         return false if nt == DTD_NODE || nt == DOCUMENT_TYPE_NODE ||
@@ -2903,7 +3027,7 @@ module Nokogiri
         elsif v.is_a?(Float)
           _float_to_xpath_string(v)
         elsif v.is_a?(Integer)
-          v.to_s
+          v.to_s.force_encoding(Encoding::UTF_8)
         else
           EMPTY_STR
         end
@@ -2979,11 +3103,26 @@ module Nokogiri
           return f > 0 ? "Infinity" : "-Infinity"
         end
         return "0" if f == 0.0
-        if f == f.truncate && f.abs < 9_007_199_254_740_992.0
-          f.to_i.to_s
+
+        absolute = f.abs
+        if absolute > 1_000_000_000.0 || absolute < 0.00001
+          formatted = format("%.14e", f)
         else
-          f.to_s
+          integer_place = Math.log10(absolute).to_i
+          fraction_place = integer_place > 0 ? 15 - integer_place - 1 : 15 - integer_place
+          formatted = format("%.*f", fraction_place, f)
         end
+
+        exponent_at = formatted.byteindex("e")
+        end_pos = exponent_at || formatted.bytesize
+        while end_pos > 0 && formatted.getbyte(end_pos - 1) == 48
+          end_pos -= 1
+        end
+        end_pos -= 1 if end_pos > 0 && formatted.getbyte(end_pos - 1) == 46
+        if end_pos < (exponent_at || formatted.bytesize)
+          formatted = formatted.byteslice(0, end_pos) + (exponent_at ? formatted.byteslice(exponent_at..) : EMPTY_STR)
+        end
+        formatted.force_encoding(Encoding::UTF_8)
       end
 
       def _xpath_round(n)
@@ -3042,6 +3181,8 @@ module Nokogiri
         else
           end_pos = Float::INFINITY
         end
+
+        return EMPTY_STR if end_pos == -Float::INFINITY
 
         slen = s.length
         first_idx = start < 1.0 ? 0 : (start.to_i - 1)

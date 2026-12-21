@@ -590,6 +590,7 @@ module Nokogiri
               while p < len && (tbl[src.getbyte(p)] & MASK_DIGIT) != 0
                 p += 1
               end
+              p = scan_number_exponent(src, p, len)
               @pos = p
               @tok_val = src.byteslice(pos, p - pos).to_f
               return @tok_kind = TOK_NUMBER
@@ -655,6 +656,7 @@ module Nokogiri
               p += 1
             end
           end
+          p = scan_number_exponent(src, p, len)
           @pos = p
           @tok_val = src.byteslice(pos, p - pos).to_f
           return @tok_kind = TOK_NUMBER
@@ -742,6 +744,21 @@ module Nokogiri
         end
 
         syntax_error!("Unexpected character '#{src.byteslice(pos, 1)}' at position #{pos}")
+      end
+
+      def scan_number_exponent(src, pos, len)
+        return pos if pos >= len
+
+        marker = src.getbyte(pos)
+        return pos unless marker == 69 || marker == 101
+
+        p = pos + 1
+        if p < len && (src.getbyte(p) == 43 || src.getbyte(p) == 45)
+          p += 1
+        end
+        digit_start = p
+        p += 1 while p < len && (src.getbyte(p) >= 48 && src.getbyte(p) <= 57)
+        p == digit_start ? pos : p
       end
 
       def _scan_ncname_end(src, pos, len, tbl)

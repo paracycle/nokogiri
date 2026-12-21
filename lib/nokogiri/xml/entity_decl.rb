@@ -19,15 +19,21 @@ module Nokogiri
         doc.create_entity(name, *args)
       end
 
-      def self._fast_new(doc, name, entity_type, external_id, system_id, content)
+      def self._fast_new(doc, name, entity_type, external_id, system_id, content, original_content = :__same__)
         node = allocate
-        node._init_entity_decl(doc, name, entity_type, external_id, system_id, content)
+        node._init_entity_decl(doc, name, entity_type, external_id, system_id, content, original_content)
         node
       end
 
-      def _init_entity_decl(doc, name, entity_type, external_id, system_id, content)
+      def _init_entity_decl(doc, name, entity_type, external_id, system_id, content, original_content = :__same__)
         _init_node(doc, ENTITY_DECL, name, content, 0)
-        @original_content = (entity_type == EXTERNAL_GENERAL_UNPARSED) ? nil : content
+        @original_content = if entity_type == EXTERNAL_GENERAL_UNPARSED
+          nil
+        elsif original_content.equal?(:__same__)
+          content
+        else
+          original_content
+        end
         @entity_type      = entity_type
         @external_id      = external_id
         @system_id        = system_id

@@ -17,6 +17,37 @@ module Nokogiri
       HAS_ERB_ESCAPE = defined?(::ERB::Escape) && ::ERB::Escape.respond_to?(:html_escape)
       ERB_ESCAPE     = HAS_ERB_ESCAPE ? ::ERB::Escape : nil
 
+      XHTML_1_0_PUBLIC_IDS = {
+        "-//W3C//DTD XHTML 1.0 Strict//EN" => true,
+        "-//W3C//DTD XHTML 1.0 Transitional//EN" => true,
+        "-//W3C//DTD XHTML 1.0 Frameset//EN" => true,
+      }.freeze
+
+      XHTML_1_0_SYSTEM_IDS = {
+        "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd" => true,
+        "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd" => true,
+        "http://www.w3.org/TR/xhtml1/DTD/xhtml1-frameset.dtd" => true,
+      }.freeze
+
+      XHTML_VOID_ELEMENTS = {
+        "area" => true, "base" => true, "basefont" => true, "br" => true,
+        "col" => true, "frame" => true, "hr" => true, "img" => true,
+        "input" => true, "isindex" => true, "link" => true, "meta" => true,
+        "param" => true,
+      }.freeze
+
+      XHTML_NAME_TO_ID_ELEMENTS = {
+        "a" => true, "p" => true, "div" => true, "img" => true, "map" => true,
+        "applet" => true, "form" => true, "frame" => true, "iframe" => true,
+      }.freeze
+
+      XHTML_BOOLEAN_ATTRS = {
+        "checked" => true, "compact" => true, "declare" => true, "defer" => true,
+        "disabled" => true, "ismap" => true, "multiple" => true, "nohref" => true,
+        "noresize" => true, "noshade" => true, "nowrap" => true, "readonly" => true,
+        "selected" => true,
+      }.freeze
+
       # Distinct subclass of XML::Text for disable-output-escaping nodes so hot
       # `TEXT_CLASS.equal?(kc)` checks in Writer route them straight to serialize_node
       # with zero branches or extra arguments on the normal XML::Text fast path.
@@ -184,6 +215,9 @@ module Nokogiri
             eff_opts = ((save_options & (SO::AS_HTML | SO::AS_XHTML)) == 0) ? (save_options | SO::AS_HTML) : save_options
             return Html4Serializer.serialize_to_string(node, encoding, indentation, eff_opts)
           end
+          if is_doc && (dtd = node.internal_subset) && xhtml_1_0_dtd?(dtd)
+            return serialize_xhtml1_document(node, encoding, indentation, save_options)
+          end
           cap = if is_doc
             src_sz = node._source_bytesize
             if src_sz > 0
@@ -202,6 +236,19 @@ module Nokogiri
             writer.serialize_node(node, 0)
             writer.finalize_node_buf
           end
+        end
+
+        def xhtml_1_0_dtd?(dtd)
+          ext = dtd.external_id
+          return true if ext && XHTML_1_0_PUBLIC_IDS[ext]
+          sys = dtd.system_id
+          return true if sys && XHTML_1_0_SYSTEM_IDS[sys]
+          false
+        end
+
+        def serialize_xhtml1_document(doc, encoding, indentation, save_options)
+          writer = Writer.new(indentation, save_options, 4096, doc, encoding)
+          writer.serialize_xhtml1_document(doc, encoding)
         end
       end
 
@@ -301,8 +348,15 @@ module Nokogiri
         def serialize_document(doc, encoding)
           buf = @buf
           if @no_decl == 0
+            standalone = doc._standalone
             if encoding && !encoding.empty?
-              buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" encoding="', encoding, "\"?>\n")
+              if standalone
+                buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" encoding="', encoding, '" standalone="', standalone, "\"?>\n")
+              else
+                buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" encoding="', encoding, "\"?>\n")
+              end
+            elsif standalone
+              buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" standalone="', standalone, "\"?>\n")
             else
               buf.append_as_bytes('<?xml version="', doc.version || "1.0", "\"?>\n")
             end
@@ -320,6 +374,170 @@ module Nokogiri
           end
           buf.gsub!("\r", "&#13;") if @check_cr == 0 && buf.byteindex("\r")
           Pure::BinaryBuffer.to_utf8_string(buf)
+        end
+
+        def serialize_xhtml1_document(doc, encoding)
+          buf = @buf
+          if @no_decl == 0
+            standalone = doc._standalone
+            if encoding && !encoding.empty?
+              if standalone
+                buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" encoding="', encoding, '" standalone="', standalone, "\"?>\n")
+              else
+                buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" encoding="', encoding, "\"?>\n")
+              end
+            elsif standalone
+              buf.append_as_bytes('<?xml version="', doc.version || "1.0", '" standalone="', standalone, "\"?>\n")
+            else
+              buf.append_as_bytes('<?xml version="', doc.version || "1.0", "\"?>\n")
+            end
+          end
+
+          c = doc._first_child
+          while c
+            serialize_xhtml1_node(c, doc, encoding)
+            buf << "\n"
+            c = c._next_sibling
+          end
+          buf.gsub!("\r", "&#13;") if @check_cr == 0 && buf.byteindex("\r")
+          Pure::BinaryBuffer.to_utf8_string(buf)
+        end
+
+        def serialize_xhtml1_node(node, doc, encoding)
+          t = node._node_type
+          unless t == XML::Node::ELEMENT_NODE
+            serialize_node(node, 0)
+            return
+          end
+
+          buf = @buf
+          ns = node._namespace
+          prefix = ns ? ns.prefix : nil
+          name = node._name
+          if prefix
+            buf.append_as_bytes("<", prefix, ":", name)
+          else
+            buf.append_as_bytes("<", name)
+          end
+
+          defs = node._ns_defs
+          serialize_ns_defs(node, defs, buf) if defs
+          if name == "html" && ns.nil? && defs.nil?
+            buf << ' xmlns="http://www.w3.org/1999/xhtml"'
+          end
+
+          attrs = node._attrs
+          if attrs
+            has_id = false
+            name_val = nil
+            has_lang = false
+            lang_val = nil
+            has_xml_lang = false
+            xml_lang_val = nil
+
+            i = 0
+            alen = attrs.length
+            while i < alen
+              an = attrs[i]
+              av = attrs[i + 1]
+              ans = attrs[i + 2]
+              ap = ans ? ans.prefix : nil
+              if ap.nil?
+                if an == "id"
+                  has_id = true
+                elsif an == "name"
+                  name_val = av
+                elsif an == "lang"
+                  has_lang = true
+                  lang_val = av
+                end
+                if (av.nil? || av.empty?) && XHTML_BOOLEAN_ATTRS[an]
+                  av = an
+                end
+                buf.append_as_bytes(" ", an, '="')
+              else
+                if ap == "xml" && an == "lang"
+                  has_xml_lang = true
+                  xml_lang_val = av
+                end
+                buf.append_as_bytes(" ", ap, ":", an, '="')
+              end
+              append_attr(buf, av) if av && !av.empty?
+              buf << '"'
+              i += 4
+            end
+
+            if name_val && !has_id && XHTML_NAME_TO_ID_ELEMENTS[name]
+              buf << ' id="'
+              append_attr(buf, name_val) unless name_val.empty?
+              buf << '"'
+            end
+            if has_lang && !has_xml_lang
+              buf << ' xml:lang="'
+              append_attr(buf, lang_val) if lang_val && !lang_val.empty?
+              buf << '"'
+            elsif has_xml_lang && !has_lang
+              buf << ' lang="'
+              append_attr(buf, xml_lang_val) if xml_lang_val && !xml_lang_val.empty?
+              buf << '"'
+            end
+          end
+
+          addmeta = false
+          parent_el = node._parent
+          if name == "head" && parent_el && parent_el._node_type == XML::Node::ELEMENT_NODE &&
+             parent_el._name == "html" && parent_el._parent.equal?(doc)
+            has_meta = false
+            mc = node._first_child
+            while mc
+              if mc._node_type == XML::Node::ELEMENT_NODE && mc._name == "meta"
+                he = mc["http-equiv"]
+                if he && he.casecmp?("Content-Type")
+                  has_meta = true
+                  break
+                end
+              end
+              mc = mc._next_sibling
+            end
+            addmeta = !has_meta
+          end
+
+          first = node._first_child
+          if first.nil?
+            if prefix.nil? && XHTML_VOID_ELEMENTS[name] && !addmeta
+              buf << " />"
+              return
+            end
+            buf << ">"
+            if addmeta
+              meta_enc = (encoding && !encoding.empty?) ? encoding : "UTF-8"
+              buf.append_as_bytes('<meta http-equiv="Content-Type" content="text/html; charset=', meta_enc, '" />')
+            end
+            if prefix
+              buf.append_as_bytes("</", prefix, ":", name, ">")
+            else
+              buf.append_as_bytes("</", name, ">")
+            end
+            return
+          end
+
+          buf << ">"
+          if addmeta
+            meta_enc = (encoding && !encoding.empty?) ? encoding : "UTF-8"
+            buf.append_as_bytes('<meta http-equiv="Content-Type" content="text/html; charset=', meta_enc, '" />')
+          end
+
+          c = first
+          while c
+            serialize_xhtml1_node(c, doc, encoding)
+            c = c._next_sibling
+          end
+
+          if prefix
+            buf.append_as_bytes("</", prefix, ":", name, ">")
+          else
+            buf.append_as_bytes("</", name, ">")
+          end
         end
 
         def finalize_node_buf

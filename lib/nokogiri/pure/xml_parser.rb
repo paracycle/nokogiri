@@ -106,6 +106,7 @@ module Nokogiri
       OPT_RECOVER  = XML::ParseOptions::RECOVER
       OPT_NOENT    = XML::ParseOptions::NOENT
       OPT_DTDLOAD  = XML::ParseOptions::DTDLOAD
+      OPT_DTDATTR  = XML::ParseOptions::DTDATTR
       OPT_DTDVALID = XML::ParseOptions::DTDVALID
       OPT_NOERROR  = XML::ParseOptions::NOERROR
       OPT_NOBLANKS = XML::ParseOptions::NOBLANKS
@@ -113,7 +114,79 @@ module Nokogiri
       OPT_NONET     = XML::ParseOptions::NONET
       OPT_NSCLEAN   = XML::ParseOptions::NSCLEAN
       OPT_HUGE      = XML::ParseOptions::HUGE
+      OPT_OLD10     = XML::ParseOptions::OLD10
       OPT_BIG_LINES = XML::ParseOptions::BIG_LINES
+
+      # Merged sorted [lo, hi] codepoint pairs (>= 0x80) from libxml2 chvalid / XML 1.0 Editions 1-4 (OLD10).
+      OLD10_START_RANGES = [
+        0xC0, 0xD6, 0xD8, 0xF6, 0xF8, 0x131, 0x134, 0x13E, 0x141, 0x148, 0x14A, 0x17E, 0x180, 0x1C3, 0x1CD, 0x1F0,
+        0x1F4, 0x1F5, 0x1FA, 0x217, 0x250, 0x2A8, 0x2BB, 0x2C1, 0x386, 0x386, 0x388, 0x38A, 0x38C, 0x38C, 0x38E, 0x3A1,
+        0x3A3, 0x3CE, 0x3D0, 0x3D6, 0x3DA, 0x3DA, 0x3DC, 0x3DC, 0x3DE, 0x3DE, 0x3E0, 0x3E0, 0x3E2, 0x3F3, 0x401, 0x40C,
+        0x40E, 0x44F, 0x451, 0x45C, 0x45E, 0x481, 0x490, 0x4C4, 0x4C7, 0x4C8, 0x4CB, 0x4CC, 0x4D0, 0x4EB, 0x4EE, 0x4F5,
+        0x4F8, 0x4F9, 0x531, 0x556, 0x559, 0x559, 0x561, 0x586, 0x5D0, 0x5EA, 0x5F0, 0x5F2, 0x621, 0x63A, 0x641, 0x64A,
+        0x671, 0x6B7, 0x6BA, 0x6BE, 0x6C0, 0x6CE, 0x6D0, 0x6D3, 0x6D5, 0x6D5, 0x6E5, 0x6E6, 0x905, 0x939, 0x93D, 0x93D,
+        0x958, 0x961, 0x985, 0x98C, 0x98F, 0x990, 0x993, 0x9A8, 0x9AA, 0x9B0, 0x9B2, 0x9B2, 0x9B6, 0x9B9, 0x9DC, 0x9DD,
+        0x9DF, 0x9E1, 0x9F0, 0x9F1, 0xA05, 0xA0A, 0xA0F, 0xA10, 0xA13, 0xA28, 0xA2A, 0xA30, 0xA32, 0xA33, 0xA35, 0xA36,
+        0xA38, 0xA39, 0xA59, 0xA5C, 0xA5E, 0xA5E, 0xA72, 0xA74, 0xA85, 0xA8B, 0xA8D, 0xA8D, 0xA8F, 0xA91, 0xA93, 0xAA8,
+        0xAAA, 0xAB0, 0xAB2, 0xAB3, 0xAB5, 0xAB9, 0xABD, 0xABD, 0xAE0, 0xAE0, 0xB05, 0xB0C, 0xB0F, 0xB10, 0xB13, 0xB28,
+        0xB2A, 0xB30, 0xB32, 0xB33, 0xB36, 0xB39, 0xB3D, 0xB3D, 0xB5C, 0xB5D, 0xB5F, 0xB61, 0xB85, 0xB8A, 0xB8E, 0xB90,
+        0xB92, 0xB95, 0xB99, 0xB9A, 0xB9C, 0xB9C, 0xB9E, 0xB9F, 0xBA3, 0xBA4, 0xBA8, 0xBAA, 0xBAE, 0xBB5, 0xBB7, 0xBB9,
+        0xC05, 0xC0C, 0xC0E, 0xC10, 0xC12, 0xC28, 0xC2A, 0xC33, 0xC35, 0xC39, 0xC60, 0xC61, 0xC85, 0xC8C, 0xC8E, 0xC90,
+        0xC92, 0xCA8, 0xCAA, 0xCB3, 0xCB5, 0xCB9, 0xCDE, 0xCDE, 0xCE0, 0xCE1, 0xD05, 0xD0C, 0xD0E, 0xD10, 0xD12, 0xD28,
+        0xD2A, 0xD39, 0xD60, 0xD61, 0xE01, 0xE2E, 0xE30, 0xE30, 0xE32, 0xE33, 0xE40, 0xE45, 0xE81, 0xE82, 0xE84, 0xE84,
+        0xE87, 0xE88, 0xE8A, 0xE8A, 0xE8D, 0xE8D, 0xE94, 0xE97, 0xE99, 0xE9F, 0xEA1, 0xEA3, 0xEA5, 0xEA5, 0xEA7, 0xEA7,
+        0xEAA, 0xEAB, 0xEAD, 0xEAE, 0xEB0, 0xEB0, 0xEB2, 0xEB3, 0xEBD, 0xEBD, 0xEC0, 0xEC4, 0xF40, 0xF47, 0xF49, 0xF69,
+        0x10A0, 0x10C5, 0x10D0, 0x10F6, 0x1100, 0x1100, 0x1102, 0x1103, 0x1105, 0x1107, 0x1109, 0x1109, 0x110B, 0x110C, 0x110E, 0x1112,
+        0x113C, 0x113C, 0x113E, 0x113E, 0x1140, 0x1140, 0x114C, 0x114C, 0x114E, 0x114E, 0x1150, 0x1150, 0x1154, 0x1155, 0x1159, 0x1159,
+        0x115F, 0x1161, 0x1163, 0x1163, 0x1165, 0x1165, 0x1167, 0x1167, 0x1169, 0x1169, 0x116D, 0x116E, 0x1172, 0x1173, 0x1175, 0x1175,
+        0x119E, 0x119E, 0x11A8, 0x11A8, 0x11AB, 0x11AB, 0x11AE, 0x11AF, 0x11B7, 0x11B8, 0x11BA, 0x11BA, 0x11BC, 0x11C2, 0x11EB, 0x11EB,
+        0x11F0, 0x11F0, 0x11F9, 0x11F9, 0x1E00, 0x1E9B, 0x1EA0, 0x1EF9, 0x1F00, 0x1F15, 0x1F18, 0x1F1D, 0x1F20, 0x1F45, 0x1F48, 0x1F4D,
+        0x1F50, 0x1F57, 0x1F59, 0x1F59, 0x1F5B, 0x1F5B, 0x1F5D, 0x1F5D, 0x1F5F, 0x1F7D, 0x1F80, 0x1FB4, 0x1FB6, 0x1FBC, 0x1FBE, 0x1FBE,
+        0x1FC2, 0x1FC4, 0x1FC6, 0x1FCC, 0x1FD0, 0x1FD3, 0x1FD6, 0x1FDB, 0x1FE0, 0x1FEC, 0x1FF2, 0x1FF4, 0x1FF6, 0x1FFC, 0x2126, 0x2126,
+        0x212A, 0x212B, 0x212E, 0x212E, 0x2180, 0x2182, 0x3007, 0x3007, 0x3021, 0x3029, 0x3041, 0x3094, 0x30A1, 0x30FA, 0x3105, 0x312C,
+        0x4E00, 0x9FA5, 0xAC00, 0xD7A3,
+      ].freeze
+
+      OLD10_CHAR_RANGES = [
+        0xB7, 0xB7, 0xC0, 0xD6, 0xD8, 0xF6, 0xF8, 0x131, 0x134, 0x13E, 0x141, 0x148, 0x14A, 0x17E, 0x180, 0x1C3,
+        0x1CD, 0x1F0, 0x1F4, 0x1F5, 0x1FA, 0x217, 0x250, 0x2A8, 0x2BB, 0x2C1, 0x2D0, 0x2D1, 0x300, 0x345, 0x360, 0x361,
+        0x386, 0x38A, 0x38C, 0x38C, 0x38E, 0x3A1, 0x3A3, 0x3CE, 0x3D0, 0x3D6, 0x3DA, 0x3DA, 0x3DC, 0x3DC, 0x3DE, 0x3DE,
+        0x3E0, 0x3E0, 0x3E2, 0x3F3, 0x401, 0x40C, 0x40E, 0x44F, 0x451, 0x45C, 0x45E, 0x481, 0x483, 0x486, 0x490, 0x4C4,
+        0x4C7, 0x4C8, 0x4CB, 0x4CC, 0x4D0, 0x4EB, 0x4EE, 0x4F5, 0x4F8, 0x4F9, 0x531, 0x556, 0x559, 0x559, 0x561, 0x586,
+        0x591, 0x5A1, 0x5A3, 0x5B9, 0x5BB, 0x5BD, 0x5BF, 0x5BF, 0x5C1, 0x5C2, 0x5C4, 0x5C4, 0x5D0, 0x5EA, 0x5F0, 0x5F2,
+        0x621, 0x63A, 0x640, 0x652, 0x660, 0x669, 0x670, 0x6B7, 0x6BA, 0x6BE, 0x6C0, 0x6CE, 0x6D0, 0x6D3, 0x6D5, 0x6E8,
+        0x6EA, 0x6ED, 0x6F0, 0x6F9, 0x901, 0x903, 0x905, 0x939, 0x93C, 0x94D, 0x951, 0x954, 0x958, 0x963, 0x966, 0x96F,
+        0x981, 0x983, 0x985, 0x98C, 0x98F, 0x990, 0x993, 0x9A8, 0x9AA, 0x9B0, 0x9B2, 0x9B2, 0x9B6, 0x9B9, 0x9BC, 0x9BC,
+        0x9BE, 0x9C4, 0x9C7, 0x9C8, 0x9CB, 0x9CD, 0x9D7, 0x9D7, 0x9DC, 0x9DD, 0x9DF, 0x9E3, 0x9E6, 0x9F1, 0xA02, 0xA02,
+        0xA05, 0xA0A, 0xA0F, 0xA10, 0xA13, 0xA28, 0xA2A, 0xA30, 0xA32, 0xA33, 0xA35, 0xA36, 0xA38, 0xA39, 0xA3C, 0xA3C,
+        0xA3E, 0xA42, 0xA47, 0xA48, 0xA4B, 0xA4D, 0xA59, 0xA5C, 0xA5E, 0xA5E, 0xA66, 0xA74, 0xA81, 0xA83, 0xA85, 0xA8B,
+        0xA8D, 0xA8D, 0xA8F, 0xA91, 0xA93, 0xAA8, 0xAAA, 0xAB0, 0xAB2, 0xAB3, 0xAB5, 0xAB9, 0xABC, 0xAC5, 0xAC7, 0xAC9,
+        0xACB, 0xACD, 0xAE0, 0xAE0, 0xAE6, 0xAEF, 0xB01, 0xB03, 0xB05, 0xB0C, 0xB0F, 0xB10, 0xB13, 0xB28, 0xB2A, 0xB30,
+        0xB32, 0xB33, 0xB36, 0xB39, 0xB3C, 0xB43, 0xB47, 0xB48, 0xB4B, 0xB4D, 0xB56, 0xB57, 0xB5C, 0xB5D, 0xB5F, 0xB61,
+        0xB66, 0xB6F, 0xB82, 0xB83, 0xB85, 0xB8A, 0xB8E, 0xB90, 0xB92, 0xB95, 0xB99, 0xB9A, 0xB9C, 0xB9C, 0xB9E, 0xB9F,
+        0xBA3, 0xBA4, 0xBA8, 0xBAA, 0xBAE, 0xBB5, 0xBB7, 0xBB9, 0xBBE, 0xBC2, 0xBC6, 0xBC8, 0xBCA, 0xBCD, 0xBD7, 0xBD7,
+        0xBE7, 0xBEF, 0xC01, 0xC03, 0xC05, 0xC0C, 0xC0E, 0xC10, 0xC12, 0xC28, 0xC2A, 0xC33, 0xC35, 0xC39, 0xC3E, 0xC44,
+        0xC46, 0xC48, 0xC4A, 0xC4D, 0xC55, 0xC56, 0xC60, 0xC61, 0xC66, 0xC6F, 0xC82, 0xC83, 0xC85, 0xC8C, 0xC8E, 0xC90,
+        0xC92, 0xCA8, 0xCAA, 0xCB3, 0xCB5, 0xCB9, 0xCBE, 0xCC4, 0xCC6, 0xCC8, 0xCCA, 0xCCD, 0xCD5, 0xCD6, 0xCDE, 0xCDE,
+        0xCE0, 0xCE1, 0xCE6, 0xCEF, 0xD02, 0xD03, 0xD05, 0xD0C, 0xD0E, 0xD10, 0xD12, 0xD28, 0xD2A, 0xD39, 0xD3E, 0xD43,
+        0xD46, 0xD48, 0xD4A, 0xD4D, 0xD57, 0xD57, 0xD60, 0xD61, 0xD66, 0xD6F, 0xE01, 0xE2E, 0xE30, 0xE3A, 0xE40, 0xE4E,
+        0xE50, 0xE59, 0xE81, 0xE82, 0xE84, 0xE84, 0xE87, 0xE88, 0xE8A, 0xE8A, 0xE8D, 0xE8D, 0xE94, 0xE97, 0xE99, 0xE9F,
+        0xEA1, 0xEA3, 0xEA5, 0xEA5, 0xEA7, 0xEA7, 0xEAA, 0xEAB, 0xEAD, 0xEAE, 0xEB0, 0xEB9, 0xEBB, 0xEBD, 0xEC0, 0xEC4,
+        0xEC6, 0xEC6, 0xEC8, 0xECD, 0xED0, 0xED9, 0xF18, 0xF19, 0xF20, 0xF29, 0xF35, 0xF35, 0xF37, 0xF37, 0xF39, 0xF39,
+        0xF3E, 0xF47, 0xF49, 0xF69, 0xF71, 0xF84, 0xF86, 0xF8B, 0xF90, 0xF95, 0xF97, 0xF97, 0xF99, 0xFAD, 0xFB1, 0xFB7,
+        0xFB9, 0xFB9, 0x10A0, 0x10C5, 0x10D0, 0x10F6, 0x1100, 0x1100, 0x1102, 0x1103, 0x1105, 0x1107, 0x1109, 0x1109, 0x110B, 0x110C,
+        0x110E, 0x1112, 0x113C, 0x113C, 0x113E, 0x113E, 0x1140, 0x1140, 0x114C, 0x114C, 0x114E, 0x114E, 0x1150, 0x1150, 0x1154, 0x1155,
+        0x1159, 0x1159, 0x115F, 0x1161, 0x1163, 0x1163, 0x1165, 0x1165, 0x1167, 0x1167, 0x1169, 0x1169, 0x116D, 0x116E, 0x1172, 0x1173,
+        0x1175, 0x1175, 0x119E, 0x119E, 0x11A8, 0x11A8, 0x11AB, 0x11AB, 0x11AE, 0x11AF, 0x11B7, 0x11B8, 0x11BA, 0x11BA, 0x11BC, 0x11C2,
+        0x11EB, 0x11EB, 0x11F0, 0x11F0, 0x11F9, 0x11F9, 0x1E00, 0x1E9B, 0x1EA0, 0x1EF9, 0x1F00, 0x1F15, 0x1F18, 0x1F1D, 0x1F20, 0x1F45,
+        0x1F48, 0x1F4D, 0x1F50, 0x1F57, 0x1F59, 0x1F59, 0x1F5B, 0x1F5B, 0x1F5D, 0x1F5D, 0x1F5F, 0x1F7D, 0x1F80, 0x1FB4, 0x1FB6, 0x1FBC,
+        0x1FBE, 0x1FBE, 0x1FC2, 0x1FC4, 0x1FC6, 0x1FCC, 0x1FD0, 0x1FD3, 0x1FD6, 0x1FDB, 0x1FE0, 0x1FEC, 0x1FF2, 0x1FF4, 0x1FF6, 0x1FFC,
+        0x20D0, 0x20DC, 0x20E1, 0x20E1, 0x2126, 0x2126, 0x212A, 0x212B, 0x212E, 0x212E, 0x2180, 0x2182, 0x3005, 0x3005, 0x3007, 0x3007,
+        0x3021, 0x302F, 0x3031, 0x3035, 0x3041, 0x3094, 0x3099, 0x309A, 0x309D, 0x309E, 0x30A1, 0x30FA, 0x30FC, 0x30FE, 0x3105, 0x312C,
+        0x4E00, 0x9FA5, 0xAC00, 0xD7A3,
+      ].freeze
+
+      RE_ENC_NAME = /\A[A-Za-z][A-Za-z0-9._-]*\z/.freeze
 
       class << self
         def parse(input, url, encoding, options_int, doc_class = XML::Document)
@@ -164,7 +237,7 @@ module Nokogiri
           _decode_entities_into(str, doc, false, nil)
         end
 
-        def _decode_entities_into(str, doc, expand_custom, error_cb, depth = 0)
+        def _decode_entities_into(str, doc, expand_custom, error_cb, depth = 0, active_entities = nil, stats = nil, huge = false, has_unloaded_ext_dtd = false, in_attr = false)
           len = str.bytesize
           amp = str.byteindex("&")
           return str unless amp
@@ -176,10 +249,10 @@ module Nokogiri
           while amp
             out << str.byteslice(pos, amp - pos) if amp > pos
             semi = str.byteindex(";", amp + 1)
-            if semi && semi - amp <= 64
+            if semi && semi > amp + 1
               ref_start = amp + 1
               ref_len = semi - ref_start
-              if ref_len > 0 && str.getbyte(ref_start) == 35 # '#'
+              if str.getbyte(ref_start) == 35 # '#'
                 cp = _parse_char_ref(str, ref_start + 1, semi)
                 if cp && _valid_xml_char?(cp)
                   out << cp
@@ -187,9 +260,9 @@ module Nokogiri
                   amp = str.byteindex("&", pos)
                   next
                 else
-                  error_cb&.call("Invalid charRef")
+                  error_cb&.call("Invalid charRef", 3)
                 end
-              elsif ref_len > 0
+              else
                 name = str.byteslice(ref_start, ref_len)
                 if (pre = PREDEFINED_ENTITIES[name])
                   out << pre
@@ -197,29 +270,83 @@ module Nokogiri
                   amp = str.byteindex("&", pos)
                   next
                 elsif entities && (decl = entities[name])
+                  if decl.entity_type == XML::EntityDecl::EXTERNAL_GENERAL_UNPARSED
+                    error_cb&.call("Entity reference to unparsed entity #{name}", 3)
+                    pos = semi + 1
+                    amp = str.byteindex("&", pos)
+                    next
+                  elsif in_attr && decl.entity_type == XML::EntityDecl::EXTERNAL_GENERAL_PARSED
+                    error_cb&.call("Attribute references external entity '#{name}'", 3)
+                    pos = semi + 1
+                    amp = str.byteindex("&", pos)
+                    next
+                  end
+                  if doc && doc._standalone == "yes" &&
+                     doc.external_subset&._has_entity?(name) &&
+                     !doc.internal_subset&._has_entity?(name)
+                    error_cb&.call("Entity(#{name}) document marked standalone but requires external subset", 3)
+                    pos = semi + 1
+                    amp = str.byteindex("&", pos)
+                    next
+                  end
+                  if active_entities && active_entities[name]
+                    error_cb&.call("Detected an entity reference loop", 3)
+                    pos = semi + 1
+                    amp = str.byteindex("&", pos)
+                    next
+                  end
                   val = decl.content
                   if val
-                    if depth < MAX_ENTITY_EXPANSION_DEPTH && out.bytesize < MAX_ENTITY_EXPANSION_BYTES
-                      if val.byteindex("&")
-                        out << _decode_entities_into(val, doc, expand_custom, error_cb, depth + 1)
-                      else
-                        out << val
+                    if depth < MAX_ENTITY_EXPANSION_DEPTH
+                      if stats
+                        stats[0] += val.bytesize + 20
+                        if !huge && stats[0] > 1_000_000 && stats[0] > stats[1] * 5
+                          error_cb&.call("Maximum entity amplification factor exceeded, see xmlCtxtSetMaxAmplification.", 3)
+                          return out
+                        end
+                      end
+                      if in_attr
+                        # In attribute values, literal newlines/tabs in replacement text become spaces
+                        # BEFORE character references inside the replacement text are expanded (XML 1.0 §3.3.3).
+                        if val.byteindex("<")
+                          error_cb&.call("'<' in entity '#{name}' is not allowed in attributes values", 3)
+                        end
+                        if val.byteindex("\r") || val.byteindex("\n") || val.byteindex("\t")
+                          val = val.tr("\r\n\t", "   ")
+                        end
+                      end
+                      active_entities ||= {}
+                      active_entities[name] = true
+                      begin
+                        expanded = if val.byteindex("&")
+                          _decode_entities_into(val, doc, expand_custom, error_cb, depth + 1, active_entities, stats, huge, has_unloaded_ext_dtd, in_attr)
+                        else
+                          val
+                        end
+                        if !in_attr && expanded.byteindex("\r")
+                          expanded = expanded.gsub("\r\n", "\n")
+                          expanded.tr!("\r", "\n")
+                        end
+                        out << expanded
+                      ensure
+                        active_entities.delete(name)
                       end
                     else
-                      error_cb&.call("Detected an entity reference loop")
+                      error_cb&.call("Detected an entity reference loop", 3)
                     end
                     pos = semi + 1
                     amp = str.byteindex("&", pos)
                     next
                   end
                 else
-                  error_cb&.call("Entity '#{name}' not defined")
+                  error_cb&.call("Entity '#{name}' not defined", has_unloaded_ext_dtd ? 1 : 3)
+                  pos = semi + 1
+                  amp = str.byteindex("&", pos)
+                  next
                 end
-              else
-                error_cb&.call("xmlParseEntityRef: no name")
               end
             else
-              error_cb&.call("xmlParseEntityRef: no name")
+              error_cb&.call("xmlParseEntityRef: no name", 3)
             end
 
             out << "&"
@@ -228,6 +355,39 @@ module Nokogiri
           end
 
           out << str.byteslice(pos, len - pos) if pos < len
+          out
+        end
+
+        def _expand_entity_value_charrefs(raw, error_cb = nil)
+          return raw unless raw && raw.byteindex("&")
+
+          len = raw.bytesize
+          amp = raw.byteindex("&")
+          out = String.new(capacity: len, encoding: raw.encoding)
+          pos = 0
+          while amp
+            if amp + 1 < len && raw.getbyte(amp + 1) == 35 # '&#'
+              semi = raw.byteindex(";", amp + 2)
+              if semi
+                cp = _parse_char_ref(raw, amp + 2, semi)
+                if cp && _valid_xml_char?(cp)
+                  out << raw.byteslice(pos, amp - pos) if amp > pos
+                  out << cp
+                  pos = semi + 1
+                  amp = raw.byteindex("&", pos)
+                  next
+                else
+                  error_cb&.call("Invalid charRef", 3)
+                end
+              else
+                error_cb&.call("Invalid charRef", 3)
+              end
+            end
+            out << raw.byteslice(pos, amp - pos + 1)
+            pos = amp + 1
+            amp = raw.byteindex("&", pos)
+          end
+          out << raw.byteslice(pos, len - pos) if pos < len
           out
         end
 
@@ -286,12 +446,16 @@ module Nokogiri
         @options           = options_int
         @recover           = (options_int & OPT_RECOVER) != 0
         @noent             = (options_int & OPT_NOENT) != 0
+        @dtdvalid          = (options_int & OPT_DTDVALID) != 0
+        @dtdattr           = (options_int & (OPT_DTDATTR | OPT_DTDVALID)) != 0
         @noblanks          = (options_int & OPT_NOBLANKS) != 0
         @nocdata           = (options_int & OPT_NOCDATA) != 0
         @nsclean           = (options_int & OPT_NSCLEAN) != 0
         @huge              = (options_int & OPT_HUGE) != 0
+        @old10             = (options_int & OPT_OLD10) != 0
         @big_lines         = (options_int & OPT_BIG_LINES) != 0
         @has_unloaded_ext_dtd = false
+        @has_dtd_attrs     = false
         @last_raw_attr_val = nil
 
         @str               = ""
@@ -306,6 +470,8 @@ module Nokogiri
         @next_amp          = 0
         @next_cr           = 0
         @next_tab          = 0
+        @next_lt           = 0
+        @next_cdend        = 0
 
         # 1-indexed open element stack: @elem_stack[0] = @doc (0 branch & 0 exits on </root>!)
         @elem_stack        = [doc]
@@ -325,6 +491,10 @@ module Nokogiri
         @can_merge_text    = 0
         @has_root          = false
         @ext_entity_bases  = nil
+        @active_entities   = nil
+        @entity_stats      = nil
+        @in_entity         = false
+        @entity_err_cb     = nil
 
         cache = Thread.current[:nokogiri_xml_parser_cache] || (Thread.current[:nokogiri_xml_parser_cache] = Cache.new)
         @cache             = cache
@@ -339,6 +509,11 @@ module Nokogiri
         @val7_k            = cache.val7_k
         @val7_s            = cache.val7_s
         @dtd_base_dir      = nil
+        @dtd_inputs        = nil
+        @dtd_is_external   = false
+        @dtd_in_pe         = false
+        @has_ext_dtd_decl  = false
+        @has_pe_ref        = false
       end
 
       def parse_document
@@ -350,6 +525,13 @@ module Nokogiri
           if (m = @str.match(/[\x00-\x08\x0B\x0C\x0E-\x1F]/))
             record_error("PCDATA invalid Char value #{m[0].getbyte(0)}")
           end
+          if @is_ascii == 0
+            if @str.byteindex("\uFFFE")
+              record_error("PCDATA invalid Char value 65534")
+            elsif @str.byteindex("\uFFFF")
+              record_error("PCDATA invalid Char value 65535")
+            end
+          end
         end
         @doc._source_bytesize = @len
         parse_loop(@doc, false)
@@ -358,18 +540,65 @@ module Nokogiri
         if @depth > 0
           unclosed = @qname_stack[@depth]
           record_error("Premature end of data in tag #{unclosed} line #{@line}")
-        elsif !@has_root && !@doc._first_child
-          record_error("Document is empty")
+        elsif !@has_root
+          record_error("Start tag expected, '<' not found")
+        end
+
+        if @dtdvalid
+          run_parse_time_dtd_validation
         end
 
         @doc
       end
 
-      def parse_fragment_into(wrapper, context_node)
+      def run_parse_time_dtd_validation
+        int_dtd = @doc.internal_subset
+        ext_dtd = @doc.external_subset
+        if int_dtd.nil? && ext_dtd.nil?
+          record_error("Validation failed: no DTD found !", level: 2, code: 500, domain: 23)
+          return
+        end
+        errs = Pure::DtdValidator.validate(int_dtd || ext_dtd, @doc, external_subset: ext_dtd, old10: @old10, check_schema_vcs: true)
+        @doc.errors.concat(errs) unless errs.empty?
+      end
+
+      def parse_fragment_into(wrapper, context_node, active_entities: nil, entity_stats: nil, in_entity: false, strip_text_decl: false)
+        @active_entities = active_entities if active_entities
+        @entity_stats    = entity_stats if entity_stats
+        @in_entity       = in_entity
+
         prepare_input(@raw_input, @explicit_encoding)
         return if @len == 0
 
+        if strip_text_decl && @len >= 6 && @str.getbyte(0) == 60 && @str.getbyte(1) == 63 &&
+           @str.getbyte(2) == 120 && @str.getbyte(3) == 109 && @str.getbyte(4) == 108
+          b5 = @str.getbyte(5)
+          if b5 == 32 || b5 == 9 || b5 == 10 || b5 == 13
+            close = @str.byteindex("?>", 6)
+            if close
+              validate_text_decl(@str, 6, close) unless @recover
+              @str = @str.byteslice(close + 2, @len - close - 2)
+              @len = @str.bytesize
+              return if @len == 0
+            else
+              record_error("parsing XML declaration: '?>' expected")
+            end
+          end
+        end
+
         @is_ascii = @str.ascii_only? ? 1 : 0
+        unless @recover
+          if (m = @str.match(/[\x00-\x08\x0B\x0C\x0E-\x1F]/))
+            record_error("PCDATA invalid Char value #{m[0].getbyte(0)}")
+          end
+          if @is_ascii == 0
+            if @str.byteindex("\uFFFE")
+              record_error("PCDATA invalid Char value 65534")
+            elsif @str.byteindex("\uFFFF")
+              record_error("PCDATA invalid Char value 65535")
+            end
+          end
+        end
 
         # Seed namespace stack from context_node
         if context_node && context_node._node_type == XML::Node::ELEMENT_NODE
@@ -390,6 +619,9 @@ module Nokogiri
         @qname_stack[1] = "__context__"
         @depth = 1
         @has_root = true
+        @has_dtd_attrs = true if (@doc.internal_subset && !@doc.internal_subset._elem_attrs_hash.empty?) ||
+                                 (@doc.external_subset && !@doc.external_subset._elem_attrs_hash.empty?)
+        @can_merge_text = 1 if in_entity && wrapper._last_child && wrapper._last_child._node_type == XML::Node::TEXT_NODE
 
         parse_loop(wrapper, true)
 
@@ -444,7 +676,11 @@ module Nokogiri
                 return
               else
                 @doc._encoding = decl_enc
-                target = Nokogiri::EncodingHandler.resolve_encoding(decl_enc) || Encoding::UTF_8
+                target = Nokogiri::EncodingHandler.resolve_encoding(decl_enc)
+                if target.nil?
+                  record_error("Unsupported encoding: #{decl_enc}", level: 3, code: 32, domain: 1)
+                  target = Encoding::UTF_8
+                end
                 @str = transcode_to_utf8(input, target)
                 @len = @str.bytesize
                 @pos = 0
@@ -473,7 +709,11 @@ module Nokogiri
                 return
               else
                 @doc._encoding = decl_enc
-                target = Nokogiri::EncodingHandler.resolve_encoding(decl_enc) || Encoding::UTF_8
+                target = Nokogiri::EncodingHandler.resolve_encoding(decl_enc)
+                if target.nil?
+                  record_error("Unsupported encoding: #{decl_enc}", level: 3, code: 32, domain: 1)
+                  target = Encoding::UTF_8
+                end
                 @str = transcode_to_utf8(input, target)
                 @len = @str.bytesize
                 @pos = 0
@@ -643,10 +883,12 @@ module Nokogiri
         len    = str.bytesize
         parent = root_parent
 
-        @next_nl  = str.byteindex("\n") || len
-        @next_amp = str.byteindex("&")  || len
-        @next_cr  = str.byteindex("\r") || len
-        @next_tab = str.byteindex("\t") || len
+        @next_nl    = str.byteindex("\n") || len
+        @next_amp   = str.byteindex("&")  || len
+        @next_cr    = str.byteindex("\r") || len
+        @next_tab   = str.byteindex("\t") || len
+        @next_lt    = 0
+        @next_cdend = @recover ? len : (str.byteindex("]]>") || len)
 
         while @pos < len
           parent = parse_chunk(parent, is_fragment, str, len)
@@ -783,12 +1025,22 @@ module Nokogiri
               str.getbyte(pos + 3) == 67 && str.getbyte(pos + 4) == 68 &&
               str.getbyte(pos + 5) == 65 && str.getbyte(pos + 6) == 84 &&
               str.getbyte(pos + 7) == 65 && str.getbyte(pos + 8) == 91
+          if @depth == 0
+            record_error(@has_root ? "Extra content at the end of the document" : "StartTag: invalid element name")
+            @pos = pos + 9
+            return
+          end
           @pos = pos + 9
           parse_cdata(parent)
         elsif parent.equal?(@doc) && pos + 8 < len && str.getbyte(pos + 2) == 68 && # 'DOCTYPE'
               str.getbyte(pos + 3) == 79 && str.getbyte(pos + 4) == 67 &&
               str.getbyte(pos + 5) == 84 && str.getbyte(pos + 6) == 89 &&
               str.getbyte(pos + 7) == 80 && str.getbyte(pos + 8) == 69
+          if @has_root || @doc.internal_subset
+            record_error("Extra content at the end of the document")
+            @pos = pos + 9
+            return
+          end
           @pos = pos + 9
           parse_doctype(parent)
         else
@@ -840,6 +1092,13 @@ module Nokogiri
 
         @next_amp = str.byteindex("&", pos) || len if @next_amp < pos
         @next_cr  = str.byteindex("\r", pos) || len if @next_cr < pos
+        if @next_cdend < text_end
+          @next_cdend = str.byteindex("]]>", pos) || len if @next_cdend < pos
+          if @next_cdend < text_end
+            @pos = @next_cdend
+            record_error("Sequence ']]>' not allowed in content")
+          end
+        end
         @pos = text_end
 
         if @next_cr < text_end
@@ -975,10 +1234,10 @@ module Nokogiri
         while amp && amp < text_end
           buf << str.byteslice(pos, amp - pos) if amp > pos
           semi = str.byteindex(";", amp + 1)
-          if semi && semi < text_end && semi - amp <= 64
+          if semi && semi < text_end && semi > amp + 1
             ref_start = amp + 1
             ref_len = semi - ref_start
-            if ref_len > 0 && str.getbyte(ref_start) == 35 # '#'
+            if str.getbyte(ref_start) == 35 # '#'
               cp = self.class._parse_char_ref(str, ref_start + 1, semi)
               if cp && self.class._valid_xml_char?(cp)
                 buf << cp
@@ -1021,40 +1280,37 @@ module Nokogiri
               end
             end
 
-            if ref_len > 0
+            if ref_len > 0 && valid_entity_ref_name?(str, ref_start, semi)
               name = str.byteslice(ref_start, ref_len)
               if entities && (decl = entities[name])
-                if @noent
-                  if decl.content
-                    expanded = self.class._decode_entities_into(decl.content, @doc, true, method(:record_error))
-                    if expanded.byteindex("<")
-                      unless buf.empty?
-                        append_text_node(parent, buf, line)
-                        buf = +""
-                      end
-                      sub = self.class.new(@doc, expanded, @url, nil, @options)
-                      sub.parse_fragment_into(parent, parent)
-                      @can_merge_text = 1
-                    else
-                      buf << expanded
-                    end
-                  elsif decl.system_id && !decl.system_id.empty?
-                    expand_external_entity(parent, buf, decl, line)
-                    @can_merge_text = 1
-                  end
+                if decl.entity_type == XML::EntityDecl::EXTERNAL_GENERAL_UNPARSED
+                  record_error("Entity reference to unparsed entity #{name}")
+                elsif @noent
+                  buf = expand_entity_in_text(parent, buf, name, decl, line)
                 else
                   unless buf.empty?
                     append_text_node(parent, buf, line)
                     buf = +""
                   end
-                  resolved = decl.content ? self.class._decode_entities_into(decl.content, @doc, true, method(:record_error)) : nil
-                  parent._append_child_fast(XML::EntityReference._fast_new(@doc, name, resolved, line))
+                  if @doc._standalone == "yes" &&
+                     @doc.external_subset&._has_entity?(name) &&
+                     !@doc.internal_subset&._has_entity?(name)
+                    record_error("Entity(#{name}) document marked standalone but requires external subset")
+                  elsif @active_entities && @active_entities[name]
+                    record_error("Detected an entity reference loop")
+                  else
+                    if !@recover && decl.content && decl.content.byteindex("<")
+                      validate_entity_well_balanced(name, decl.content, parent)
+                    end
+                    resolved = decl.content ? resolve_entity_preview(name, decl.content) : nil
+                    parent._append_child_fast(XML::EntityReference._fast_new(@doc, name, resolved, line))
+                  end
                 end
                 pos = semi + 1
                 amp = pos < text_end ? str.byteindex("&", pos) : nil
                 next
               else
-                record_error("Entity '#{name}' not defined", level: @has_unloaded_ext_dtd ? 1 : 3)
+                record_error("Entity '#{name}' not defined", level: (@has_unloaded_ext_dtd || ((@has_ext_dtd_decl || @has_pe_ref) && @doc._standalone != "yes")) ? (@dtdvalid ? 2 : 1) : 3)
                 unless @noent
                   unless buf.empty?
                     append_text_node(parent, buf, line)
@@ -1093,10 +1349,10 @@ module Nokogiri
         while amp
           buf << raw.byteslice(pos, amp - pos) if amp > pos
           semi = raw.byteindex(";", amp + 1)
-          if semi && semi - amp <= 64
+          if semi && semi > amp + 1
             ref_start = amp + 1
             ref_len = semi - ref_start
-            if ref_len > 0 && raw.getbyte(ref_start) == 35 # '#'
+            if raw.getbyte(ref_start) == 35 # '#'
               cp = self.class._parse_char_ref(raw, ref_start + 1, semi)
               if cp && self.class._valid_xml_char?(cp)
                 buf << cp
@@ -1139,32 +1395,31 @@ module Nokogiri
               end
             end
 
-            if ref_len > 0
+            if ref_len > 0 && valid_entity_ref_name?(raw, ref_start, semi)
               name = raw.byteslice(ref_start, ref_len)
               if entities && (decl = entities[name])
-                if @noent
-                  if decl.content
-                    expanded = self.class._decode_entities_into(decl.content, @doc, true, method(:record_error))
-                    if expanded.byteindex("<")
-                      unless buf.empty?
-                        append_text_node(parent, buf, line)
-                        buf = +""
-                      end
-                      sub = self.class.new(@doc, expanded, @url, nil, @options)
-                      sub.parse_fragment_into(parent, parent)
-                    else
-                      buf << expanded
-                    end
-                  elsif decl.system_id && !decl.system_id.empty?
-                    expand_external_entity(parent, buf, decl, line)
-                  end
+                if decl.entity_type == XML::EntityDecl::EXTERNAL_GENERAL_UNPARSED
+                  record_error("Entity reference to unparsed entity #{name}")
+                elsif @noent
+                  buf = expand_entity_in_text(parent, buf, name, decl, line)
                 else
                   unless buf.empty?
                     append_text_node(parent, buf, line)
                     buf = +""
                   end
-                  resolved = decl.content ? self.class._decode_entities_into(decl.content, @doc, true, method(:record_error)) : nil
-                  parent._append_child_fast(XML::EntityReference._fast_new(@doc, name, resolved, line))
+                  if @doc._standalone == "yes" &&
+                     @doc.external_subset&._has_entity?(name) &&
+                     !@doc.internal_subset&._has_entity?(name)
+                    record_error("Entity(#{name}) document marked standalone but requires external subset")
+                  elsif @active_entities && @active_entities[name]
+                    record_error("Detected an entity reference loop")
+                  else
+                    if !@recover && decl.content && decl.content.byteindex("<")
+                      validate_entity_well_balanced(name, decl.content, parent)
+                    end
+                    resolved = decl.content ? resolve_entity_preview(name, decl.content) : nil
+                    parent._append_child_fast(XML::EntityReference._fast_new(@doc, name, resolved, line))
+                  end
                 end
                 pos = semi + 1
                 amp = raw.byteindex("&", pos)
@@ -1198,20 +1453,147 @@ module Nokogiri
         append_text_node(parent, buf, line) unless buf.empty?
       end
 
+      def valid_entity_ref_name?(str, start_pos, end_pos)
+        return false if start_pos >= end_pos
+        b0 = str.getbyte(start_pos)
+        return false unless (b0 >= 97 && b0 <= 122) || (b0 >= 65 && b0 <= 90) || b0 == 95 || b0 == 58 || b0 >= 128
+        i = start_pos + 1
+        while i < end_pos
+          b = str.getbyte(i)
+          return false unless (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46 || b == 58 || b >= 128
+          i += 1
+        end
+        true
+      end
+
+      def entity_error_callback
+        @entity_err_cb ||= lambda { |msg, lvl = 3| record_error(msg, level: lvl) }
+      end
+
+      def active_entities_map
+        @active_entities ||= {}
+      end
+
+      def entity_stats_pair
+        @entity_stats ||= [0, [@doc._source_bytesize, @len, 1].max]
+      end
+
+      def check_entity_amplification!(added_bytes)
+        stats = entity_stats_pair
+        stats[0] += added_bytes + 20
+        if !@huge && stats[0] > 1_000_000 && stats[0] > stats[1] * 5
+          record_error("Maximum entity amplification factor exceeded, see xmlCtxtSetMaxAmplification.")
+          return true
+        end
+        false
+      end
+
+      def resolve_entity_preview(name, content)
+        return content if content.byteindex("<![CDATA[")
+        active = active_entities_map
+        active[name] = true
+        begin
+          self.class._decode_entities_into(content, @doc, true, entity_error_callback, 1, active, entity_stats_pair, @huge, @has_unloaded_ext_dtd, false)
+        ensure
+          active.delete(name)
+        end
+      end
+
+      def validate_entity_well_balanced(name, content, parent)
+        active = active_entities_map
+        return if active[name]
+        active[name] = true
+        scratch = XML::Element._fast_new(@doc, "__ent_check__", 0)
+        begin
+          sub = self.class.new(@doc, content, @url, nil, @options)
+          sub.parse_fragment_into(scratch, parent, active_entities: active, entity_stats: entity_stats_pair, in_entity: true)
+        ensure
+          active.delete(name)
+        end
+      end
+
+      def expand_entity_in_text(parent, buf, name, decl, line)
+        if @doc._standalone == "yes" &&
+           @doc.external_subset&._has_entity?(name) &&
+           !@doc.internal_subset&._has_entity?(name)
+          record_error("Entity(#{name}) document marked standalone but requires external subset")
+          return buf
+        end
+        active = active_entities_map
+        if active[name]
+          record_error("Detected an entity reference loop")
+          return buf
+        end
+
+        if decl.content
+          raw_ent = decl.content
+          return buf if check_entity_amplification!(raw_ent.bytesize)
+          active[name] = true
+          begin
+            if raw_ent.byteindex("<")
+              unless buf.empty?
+                append_text_node(parent, buf, line)
+                buf = +""
+              end
+              sub = self.class.new(@doc, raw_ent, @url, nil, @options)
+              sub.parse_fragment_into(parent, parent, active_entities: active, entity_stats: entity_stats_pair, in_entity: true)
+              @can_merge_text = 1
+            else
+              expanded = if raw_ent.byteindex("&")
+                self.class._decode_entities_into(raw_ent, @doc, true, entity_error_callback, 1, active, entity_stats_pair, @huge, @has_unloaded_ext_dtd, false)
+              else
+                raw_ent
+              end
+              if expanded.byteindex("\r")
+                expanded = expanded.gsub("\r\n", "\n")
+                expanded.tr!("\r", "\n")
+              end
+              buf << expanded
+            end
+          ensure
+            active.delete(name)
+          end
+          buf
+        elsif decl.system_id && !decl.system_id.empty?
+          unless buf.empty?
+            append_text_node(parent, buf, line)
+            buf = +""
+          end
+          expand_external_entity(parent, name, decl, line)
+          @can_merge_text = 1
+          buf
+        else
+          buf
+        end
+      end
+
       # Scan an XML Name with inline ASCII range checks (0 Array#[]!), hoisted StringExact guard,
-      # colon offset tracking (0 byteindex(":")!), and 512-slot direct-mapped Fixnum interning (0 Hash lookups!).
+      # colon offset tracking (0 byteindex(":")!), and 1024-slot direct-mapped Fixnum interning (0 Hash lookups!).
+      # Full XML 1.0 5th-ed & OLD10 Unicode validation lives on cold UTF-8 paths (0 ns overhead on ASCII!).
       def scan_name
         str = @str
         len = str.bytesize
         pos = @pos
+        return nil if pos >= len
+
+        b0 = str.getbyte(pos)
+        if b0 >= 128
+          return scan_name_utf8(str, pos, len)
+        end
+        unless (b0 >= 97 && b0 <= 122) || (b0 >= 65 && b0 <= 90) || b0 == 95 || b0 == 58
+          return nil
+        end
+
         start = pos
-        key1 = 1
+        key1 = 256 | b0
         key2 = 1
-        colon = -1
+        colon = b0 == 58 ? 0 : -1
+        pos += 1
 
         while pos < len
           b = str.getbyte(pos)
-          unless (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 58 || b == 45 || b == 95 || b == 46 || b >= 128
+          unless (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 58 || b == 45 || b == 95 || b == 46
+            return scan_name_utf8_cont(str, start, pos, len, colon) if b >= 128
             break
           end
           colon = pos - start if b == 58 && colon < 0
@@ -1227,7 +1609,6 @@ module Nokogiri
         @pos = pos
         @last_colon = colon
         nlen = pos - start
-        return nil if nlen == 0
 
         if nlen <= 7
           slot = (key1 ^ (key1 >> 10) ^ (key1 >> 20) ^ (key1 >> 30)) & 1023
@@ -1241,6 +1622,107 @@ module Nokogiri
         else
           -str.byteslice(start, nlen)
         end
+      end
+
+      def scan_name_utf8(str, start, len)
+        cp, clen = decode_utf8_cp(str, start, len)
+        return nil unless cp && valid_name_start_cp?(cp)
+        scan_name_utf8_cont(str, start, start + clen, len, -1)
+      end
+
+      def scan_name_utf8_cont(str, start, pos, len, colon)
+        while pos < len
+          b = str.getbyte(pos)
+          if b < 128
+            unless (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 58 || b == 45 || b == 95 || b == 46
+              break
+            end
+            colon = pos - start if b == 58 && colon < 0
+            pos += 1
+          else
+            cp, clen = decode_utf8_cp(str, pos, len)
+            break unless cp && valid_name_char_cp?(cp)
+            pos += clen
+          end
+        end
+        @pos = pos
+        @last_colon = colon
+        nlen = pos - start
+        nlen > 0 ? -str.byteslice(start, nlen) : nil
+      end
+
+      def decode_utf8_cp(str, pos, len)
+        b0 = str.getbyte(pos)
+        if b0 < 0x80
+          return [b0, 1]
+        elsif b0 >= 0xC2 && b0 <= 0xDF
+          return nil if pos + 1 >= len
+          b1 = str.getbyte(pos + 1)
+          return nil unless (b1 & 0xC0) == 0x80
+          return [((b0 & 0x1F) << 6) | (b1 & 0x3F), 2]
+        elsif b0 >= 0xE0 && b0 <= 0xEF
+          return nil if pos + 2 >= len
+          b1 = str.getbyte(pos + 1)
+          b2 = str.getbyte(pos + 2)
+          return nil unless (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80
+          cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+          return nil if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)
+          return [cp, 3]
+        elsif b0 >= 0xF0 && b0 <= 0xF4
+          return nil if pos + 3 >= len
+          b1 = str.getbyte(pos + 1)
+          b2 = str.getbyte(pos + 2)
+          b3 = str.getbyte(pos + 3)
+          return nil unless (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80
+          cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+          return nil if cp < 0x10000 || cp > 0x10FFFF
+          return [cp, 4]
+        end
+        nil
+      end
+
+      def cp_in_sorted_ranges?(cp, ranges)
+        lo = 0
+        hi = (ranges.length >> 1) - 1
+        while lo <= hi
+          mid = (lo + hi) >> 1
+          idx = mid << 1
+          r_lo = ranges[idx]
+          if cp < r_lo
+            hi = mid - 1
+          elsif cp > ranges[idx + 1]
+            lo = mid + 1
+          else
+            return true
+          end
+        end
+        false
+      end
+
+      def valid_name_start_cp?(cp)
+        return cp_in_sorted_ranges?(cp, OLD10_START_RANGES) if @old10
+
+        (cp >= 0xC0 && cp <= 0xD6) ||
+          (cp >= 0xD8 && cp <= 0xF6) ||
+          (cp >= 0xF8 && cp <= 0x2FF) ||
+          (cp >= 0x370 && cp <= 0x37D) ||
+          (cp >= 0x37F && cp <= 0x1FFF) ||
+          (cp >= 0x200C && cp <= 0x200D) ||
+          (cp >= 0x2070 && cp <= 0x218F) ||
+          (cp >= 0x2C00 && cp <= 0x2FEF) ||
+          (cp >= 0x3001 && cp <= 0xD7FF) ||
+          (cp >= 0xF900 && cp <= 0xFDCF) ||
+          (cp >= 0xFDF0 && cp <= 0xFFFD) ||
+          (cp >= 0x10000 && cp <= 0xEFFFF)
+      end
+
+      def valid_name_char_cp?(cp)
+        return cp_in_sorted_ranges?(cp, OLD10_CHAR_RANGES) if @old10
+
+        valid_name_start_cp?(cp) ||
+          cp == 0xB7 ||
+          (cp >= 0x0300 && cp <= 0x036F) ||
+          (cp >= 0x203F && cp <= 0x2040)
       end
 
       def intern_name1(slot, key1, start, nlen)
@@ -1304,6 +1786,23 @@ module Nokogiri
         @pos = pos
       end
 
+      XML_NS_URI   = "http://www.w3.org/XML/1998/namespace"
+      XMLNS_NS_URI = "http://www.w3.org/2000/xmlns/"
+
+      def valid_qname_split?(qname, colon)
+        return false if colon <= 0
+        qlen = qname.bytesize
+        return false if colon + 1 >= qlen
+        return false if qname.byteindex(":", colon + 1)
+        b_loc = qname.getbyte(colon + 1)
+        if b_loc < 128
+          (b_loc >= 97 && b_loc <= 122) || (b_loc >= 65 && b_loc <= 90) || b_loc == 95
+        else
+          cp, _ = decode_utf8_cp(qname, colon + 1, qlen)
+          cp ? valid_name_start_cp?(cp) : false
+        end
+      end
+
       # Lean, low-spill start-tag entry:
       # Attribute-less open tags (`<title>`, `<name>`, `<quantity>`, 50%+ of XML!) run in registers with 0 attr overhead!
       def parse_start_tag(parent, is_fragment)
@@ -1329,20 +1828,24 @@ module Nokogiri
         end
 
         pos = @pos
-        if pos < len && str.getbyte(pos) == 62 # '>' (attribute-less fast path!)
+        if !@has_dtd_attrs && pos < len && str.getbyte(pos) == 62 # '>' (attribute-less fast path!)
           @pos = pos + 1
           if qcolon < 0
             elem_local = qname
             elem_ns    = @default_ns
-          else
+          elsif valid_qname_split?(qname, qcolon)
             qslot = split_qname(qname, qcolon)
             elem_prefix = @qname_prefs[qslot]
             elem_local  = @qname_locals[qslot]
             elem_ns = @last_ns_prefix.equal?(elem_prefix) ? @last_ns_obj : lookup_active_ns_cached(elem_prefix)
             if elem_ns.nil?
-              record_error("Namespace prefix #{elem_prefix} on #{elem_local} is not defined")
+              record_error("Namespace prefix #{elem_prefix} on #{elem_local} is not defined", level: 2, domain: 3)
               elem_local = qname
             end
+          else
+            record_error("Failed to parse QName '#{qname}'", level: 2, domain: 3)
+            elem_local = qname
+            elem_ns = nil
           end
           elem_ns = nil if elem_ns && elem_ns.prefix.nil? && elem_ns.href.empty?
 
@@ -1373,8 +1876,10 @@ module Nokogiri
         has_prefixed_attr = false
         has_unresolved_attr = false
         new_depth = @depth + 1
-        had_attr = false
         raw_entity_attrs = nil
+        seen_xmlns = nil
+        elem_dtd_attrs = @has_dtd_attrs ? lookup_dtd_attr_decls(qname) : nil
+        seen_explicit_attrs = elem_dtd_attrs ? {} : nil
 
         while @pos < len
           pos = @pos
@@ -1404,12 +1909,11 @@ module Nokogiri
             end
           end
 
-          record_error("attributes construct error") if !ws_seen && had_attr
-          had_attr = true
+          record_error("attributes construct error") unless ws_seen
 
           attr_qname = scan_name
           unless attr_qname
-            record_error("attributes construct error")
+            record_error("error parsing attribute name")
             gt = str.byteindex(">", @pos)
             @pos = gt ? gt + 1 : len
             break
@@ -1457,7 +1961,7 @@ module Nokogiri
                 found_q = vj
                 break
               end
-              if vb == 38 || vb == 10 || vb == 13 || vb == 9
+              if vb == 38 || vb == 60 || vb == 10 || vb == 13 || vb == 9
                 found_q = -2
                 break
               end
@@ -1497,6 +2001,12 @@ module Nokogiri
               if found_q == -2
                 val = normalize_attr_value(str.byteslice(vstart, qend - vstart))
               else
+                unless @recover
+                  @next_lt = str.byteindex("<", vj) || len if @next_lt < vj
+                  if @next_lt < qend
+                    record_error("Unescaped '<' not allowed in attributes values")
+                  end
+                end
                 @next_amp = str.byteindex("&", vj) || len if @next_amp < vj
                 @next_cr  = str.byteindex("\r", vj) || len if @next_cr < vj
                 @next_tab = str.byteindex("\t", vj) || len if @next_tab < vj
@@ -1516,14 +2026,46 @@ module Nokogiri
             val = recover_unquoted_attr_val(pos)
           end
 
+          if elem_dtd_attrs
+            seen_explicit_attrs[attr_qname] = true
+            adecl = elem_dtd_attrs[attr_qname]
+            if adecl && adecl.attribute_type != XML::AttributeDecl::CDATA
+              orig_val = val
+              if !@noent && @last_raw_attr_val
+                @last_raw_attr_val = collapse_xml_spaces(@last_raw_attr_val)
+                val = self.class._decode_entities_into(@last_raw_attr_val, @doc, true, entity_error_callback, 0, active_entities_map, entity_stats_pair, @huge, @has_unloaded_ext_dtd, true)
+              else
+                val = collapse_xml_spaces(val)
+              end
+              if @dtdvalid && @doc._standalone == "yes" && val != orig_val &&
+                 attr_decl_from_external?(qname, attr_qname)
+                record_error("standalone: normalization of attribute #{attr_qname} on #{qname} by external subset declaration", level: 2, code: 526, domain: 23)
+              end
+            end
+          end
+
           # Fast xmlns check: byte(0)=='x' && byte(1)=='m' immediately rejects xlink:href in 2 cycles!
           if attr_qname.getbyte(0) == 120 && attr_qname.bytesize >= 5 && attr_qname.getbyte(1) == 109 &&
               (attr_qname.equal?("xmlns") || attr_qname.start_with?("xmlns:"))
             @last_raw_attr_val = nil if @last_raw_attr_val
-            ns_obj = push_xmlns_decl(attr_qname, val, new_depth)
-            if ns_obj
-              (elem_ns_defs ||= []) << ns_obj
-              ns_pushed += 1
+            if seen_xmlns && seen_xmlns[attr_qname]
+              record_error("Attribute #{attr_qname} redefined", level: 3)
+            else
+              (seen_xmlns ||= {})[attr_qname] = true
+              if attr_qname.bytesize > 5 && !valid_qname_split?(attr_qname, 5)
+                record_error("Failed to parse QName '#{attr_qname}'", level: 2, domain: 3)
+                if attrs_arr
+                  attrs_arr.push(attr_qname, val, nil, nil)
+                else
+                  attrs_arr = [attr_qname, val, nil, nil]
+                end
+              else
+                ns_obj = push_xmlns_decl(attr_qname, val, new_depth)
+                if ns_obj
+                  (elem_ns_defs ||= []) << ns_obj
+                  ns_pushed += 1
+                end
+              end
             end
           elsif acolon < 0
             if attrs_arr
@@ -1535,8 +2077,13 @@ module Nokogiri
               (raw_entity_attrs ||= []).push(attrs_arr.length - 4, @last_raw_attr_val)
               @last_raw_attr_val = nil
             end
-          elsif acolon == 0 || acolon + 1 >= attr_qname.bytesize
-            record_error("Failed to parse QName '#{attr_qname}'")
+          elsif !valid_qname_split?(attr_qname, acolon)
+            record_error("Failed to parse QName '#{attr_qname}'", level: 2, domain: 3)
+            if attrs_arr
+              attrs_arr.push(attr_qname, val, nil, nil)
+            else
+              attrs_arr = [attr_qname, val, nil, nil]
+            end
           else
             has_prefixed_attr = true
             qslot = split_qname(attr_qname, acolon)
@@ -1564,19 +2111,81 @@ module Nokogiri
           end
         end
 
+        # Apply DTD-declared default xmlns / xmlns:* (always) and default attributes (when DTDATTR/DTDVALID)
+        if elem_dtd_attrs
+          elem_dtd_attrs.each do |aname, adecl|
+            next if seen_explicit_attrs[aname]
+            dval = adecl.default
+            next if dval.nil?
+
+            # Guard against quadratic default-attribute amplification (e.g. test/errors/quadratic-defattr.xml)
+            check_entity_amplification!(aname.bytesize + dval.bytesize + 4)
+
+            if @dtdvalid && @doc._standalone == "yes" && attr_decl_from_external?(qname, aname)
+              record_error("standalone: attribute #{aname} on #{qname} defaulted from external subset", level: 2, code: 524, domain: 23)
+            end
+
+            if aname == "xmlns" || aname.start_with?("xmlns:")
+              if !(seen_xmlns && seen_xmlns[aname])
+                (seen_xmlns ||= {})[aname] = true
+                if aname.bytesize == 5 || valid_qname_split?(aname, 5)
+                  ns_obj = push_xmlns_decl(aname, dval, new_depth)
+                  if ns_obj
+                    (elem_ns_defs ||= []) << ns_obj
+                    ns_pushed += 1
+                  end
+                end
+              end
+            elsif @dtdattr
+              dcolon = aname.byteindex(":")
+              if dcolon.nil?
+                if attrs_arr
+                  attrs_arr.push(aname, dval, nil, nil)
+                else
+                  attrs_arr = [aname, dval, nil, nil]
+                end
+              elsif valid_qname_split?(aname, dcolon)
+                has_prefixed_attr = true
+                qslot = split_qname(aname, dcolon)
+                aprefix = @qname_prefs[qslot]
+                alocal  = @qname_locals[qslot]
+                ans = @last_ns_prefix.equal?(aprefix) ? @last_ns_obj : lookup_active_ns_cached(aprefix)
+                if ans
+                  if attrs_arr
+                    attrs_arr.push(alocal, dval, ans, nil)
+                  else
+                    attrs_arr = [alocal, dval, ans, nil]
+                  end
+                else
+                  has_unresolved_attr = true
+                  if attrs_arr
+                    attrs_arr.push(aname, dval, nil, nil)
+                  else
+                    attrs_arr = [aname, dval, nil, nil]
+                  end
+                end
+              end
+            end
+          end
+        end
+
         # Resolve element QName
         if qcolon < 0
           elem_local = qname
           elem_ns    = @default_ns
-        else
+        elsif valid_qname_split?(qname, qcolon)
           qslot = split_qname(qname, qcolon)
           elem_prefix = @qname_prefs[qslot]
           elem_local  = @qname_locals[qslot]
           elem_ns = @last_ns_prefix.equal?(elem_prefix) ? @last_ns_obj : lookup_active_ns_cached(elem_prefix)
           if elem_ns.nil?
-            record_error("Namespace prefix #{elem_prefix} on #{elem_local} is not defined")
+            record_error("Namespace prefix #{elem_prefix} on #{elem_local} is not defined", level: 2, domain: 3)
             elem_local = qname
           end
+        else
+          record_error("Failed to parse QName '#{qname}'", level: 2, domain: 3)
+          elem_local = qname
+          elem_ns = nil
         end
         elem_ns = nil if elem_ns && elem_ns.prefix.nil? && elem_ns.href.empty?
 
@@ -1619,8 +2228,67 @@ module Nokogiri
         end
       end
 
+      def collapse_xml_spaces(val)
+        len = val.bytesize
+        return val if len == 0
+        # Strip leading & trailing ASCII space (0x20) and collapse internal runs of 0x20 to single 0x20.
+        # Does NOT touch \r, \n, \t that survived from numeric character references (XML 1.0 §3.3.3).
+        s = 0
+        s += 1 while s < len && val.getbyte(s) == 32
+        e = len
+        e -= 1 while e > s && val.getbyte(e - 1) == 32
+        sub = (s == 0 && e == len) ? val : val.byteslice(s, e - s)
+        return sub unless sub.byteindex("  ")
+        sub.gsub(/ {2,}/, " ")
+      end
+
+      def attr_decl_from_external?(qname, aname)
+        int_dtd = @doc.internal_subset
+        return false if int_dtd && int_dtd._has_attr_decl?(qname, aname)
+        ext_dtd = @doc.external_subset
+        ext_dtd ? ext_dtd._has_attr_decl?(qname, aname) : false
+      end
+
+      def lookup_dtd_attr_decls(qname)
+        int_dtd = @doc.internal_subset
+        ext_dtd = @doc.external_subset
+        int_map = int_dtd ? int_dtd._attr_decls_for(qname) : nil
+        ext_map = ext_dtd ? ext_dtd._attr_decls_for(qname) : nil
+        return int_map unless ext_map
+        return ext_map unless int_map
+        ext_map.merge(int_map)
+      end
+
       def push_xmlns_decl(attr_qname, val, new_depth)
         ns_prefix = attr_qname.bytesize == 5 ? nil : -attr_qname.byteslice(6, attr_qname.bytesize - 6)
+        if ns_prefix
+          if val.empty?
+            record_error("xmlns:#{ns_prefix}: Empty XML namespace is not allowed", level: 2, domain: 3)
+            return nil
+          elsif ns_prefix == "xml"
+            if val != XML_NS_URI
+              record_error("xml namespace prefix mapped to wrong URI", level: 2, domain: 3)
+            end
+            return nil
+          elsif ns_prefix == "xmlns"
+            record_error("redefinition of the xmlns prefix is forbidden", level: 2, domain: 3)
+            return nil
+          elsif val == XML_NS_URI
+            record_error("xml namespace URI mapped to wrong prefix", level: 2, domain: 3)
+            return nil
+          elsif val == XMLNS_NS_URI
+            record_error("reuse of the xmlns namespace name is forbidden", level: 2, domain: 3)
+            return nil
+          end
+        else
+          if val == XML_NS_URI
+            record_error("xml namespace URI cannot be the default namespace", level: 2, domain: 3)
+            return nil
+          elsif val == XMLNS_NS_URI
+            record_error("reuse of the xmlns namespace name is forbidden", level: 2, domain: 3)
+            return nil
+          end
+        end
         if @nsclean
           existing_ns = lookup_active_ns(ns_prefix)
           return nil if existing_ns && existing_ns.href == val
@@ -1660,7 +2328,7 @@ module Nokogiri
             # Re-resolve in case a later xmlns:prefix on the same element shadowed it
             ap = ans.prefix
             attrs_arr[i + 2] = lookup_active_ns_cached(ap) if ap
-          elsif (acolon = an.byteindex(":"))
+          elsif (acolon = an.byteindex(":")) && valid_qname_split?(an, acolon)
             qslot = split_qname(an, acolon)
             aprefix = @qname_prefs[qslot]
             alocal  = @qname_locals[qslot]
@@ -1669,7 +2337,7 @@ module Nokogiri
               attrs_arr[i]     = alocal
               attrs_arr[i + 2] = resolved
             else
-              record_error("Namespace prefix #{aprefix} for #{alocal} on #{elem_local} is not defined")
+              record_error("Namespace prefix #{aprefix} for #{alocal} on #{elem_local} is not defined", level: 2, domain: 3)
             end
           end
           i += 4
@@ -1688,13 +2356,14 @@ module Nokogiri
             n2 = attrs[j]
             if n2.equal?(n1) || (n2.bytesize == n1_len && n2.getbyte(0) == n1_b0 && n2 == n1)
               ns2 = attrs[j + 2]
-              same_ns = if ns1.nil?
-                ns2.nil?
-              else
-                ns2 && (ns1.equal?(ns2) || ns1.href == ns2.href)
-              end
-              if same_ns
-                record_error("Attribute #{n1} redefined")
+              if ns1.nil? && ns2.nil?
+                record_error("Attribute #{n1} redefined", level: 3)
+              elsif ns1 && ns2
+                if ns1.prefix == ns2.prefix
+                  record_error("Attribute #{n1} redefined", level: 3)
+                elsif ns1.href == ns2.href
+                  record_error("Namespaced Attribute #{n1} in '#{ns1.href}' redefined", level: 2, domain: 3)
+                end
               end
             end
             j += 4
@@ -1778,16 +2447,20 @@ module Nokogiri
 
         has_amp = false
         has_ws = false
+        has_lt = false
         i = 0
         while i < vlen
           b = val.getbyte(i)
           if b == 38 # '&'
             has_amp = true
+          elsif b == 60 # '<'
+            has_lt = true
           elsif b == 10 || b == 13 || b == 9
             has_ws = true
           end
           i += 1
         end
+        record_error("Unescaped '<' not allowed in attributes values") if has_lt
         return val if !has_amp && !has_ws
 
         if has_ws
@@ -1799,7 +2472,7 @@ module Nokogiri
           if !@noent && (ents = @doc._entities) && _contains_custom_entity?(val, ents)
             @last_raw_attr_val = val
           end
-          val = self.class._decode_entities_into(val, @doc, true, method(:record_error))
+          val = self.class._decode_entities_into(val, @doc, true, entity_error_callback, 0, active_entities_map, entity_stats_pair, @huge, @has_unloaded_ext_dtd, true)
           if val.byteindex("\n") || val.byteindex("\t") || val.byteindex("\r")
             @doc._mark_has_ctrl_attr
           end
@@ -1811,9 +2484,9 @@ module Nokogiri
         amp = val.byteindex("&")
         while amp
           semi = val.byteindex(";", amp + 1)
-          if semi && semi - amp <= 64
+          if semi && semi > amp + 1
             ref_start = amp + 1
-            if ref_start < semi && val.getbyte(ref_start) != 35 # '#'
+            if val.getbyte(ref_start) != 35 # '#'
               ename = val.byteslice(ref_start, semi - ref_start)
               return true if !PREDEFINED_ENTITIES.key?(ename) && entities.key?(ename)
             end
@@ -1989,7 +2662,7 @@ module Nokogiri
           @pos = @len
         else
           content = str.byteslice(start, close - start)
-          if content.byteindex("--")
+          if content.byteindex("--") || content.end_with?("-")
             record_error("Double hyphen within comment")
           end
           @pos = close + 3
@@ -2036,62 +2709,50 @@ module Nokogiri
       # Zero-Regexp XML declaration & PI parser (0 MatchData & 0 throwaway String allocs on <?xml ...?>!)
       def parse_pi_or_xml_decl(parent, is_fragment)
         str = @str
+        len = @len
         pi_start = @pos - 2
         advance_line_to(pi_start) if @next_nl < pi_start
         start_line = @line
         target = scan_name
         unless target
-          record_error("ParsePI: PI target expected")
+          record_error("xmlParsePI : no target name")
           close = str.byteindex("?>", @pos)
-          @pos = close ? close + 2 : @len
+          @pos = close ? close + 2 : len
           return
         end
 
         close = str.byteindex("?>", @pos)
-        if !is_fragment && pi_start == 0 && @depth == 0 && (target.equal?("xml") || target == "xml") && close
-          dstart = @pos
+        if !is_fragment && pi_start == 0 && @depth == 0 && (target.equal?("xml") || target == "xml")
+          unless close
+            record_error("parsing XML declaration: '?>' expected")
+            @pos = len
+            return
+          end
+          parse_xml_decl(str, @pos, close)
           @pos = close + 2
-          # Scan version="..." without Regexp or throwaway slice
-          if (vidx = str.byteindex("version", dstart)) && vidx < close
-            p = vidx + 7
-            while p < close && ((b = str.getbyte(p)) == 32 || b == 9 || b == 10 || b == 13); p += 1; end
-            if p < close && str.getbyte(p) == 61
-              p += 1
-              while p < close && ((b = str.getbyte(p)) == 32 || b == 9 || b == 10 || b == 13); p += 1; end
-              if p < close && ((q = str.getbyte(p)) == 34 || q == 39)
-                p += 1
-                qend = str.byteindex(q == 34 ? '"' : "'", p)
-                if qend && qend < close
-                  vlen = qend - p
-                  unless vlen == 3 && str.getbyte(p) == 49 && str.getbyte(p + 1) == 46 && str.getbyte(p + 2) == 48 # "1.0"
-                    @doc._version = str.byteslice(p, vlen)
-                  end
-                end
-              end
-            end
-          end
-          if @doc._encoding.nil? && (eidx = str.byteindex("encoding", dstart)) && eidx < close
-            p = eidx + 8
-            while p < close && ((b = str.getbyte(p)) == 32 || b == 9 || b == 10 || b == 13); p += 1; end
-            if p < close && str.getbyte(p) == 61
-              p += 1
-              while p < close && ((b = str.getbyte(p)) == 32 || b == 9 || b == 10 || b == 13); p += 1; end
-              if p < close && ((q = str.getbyte(p)) == 34 || q == 39)
-                p += 1
-                qend = str.byteindex(q == 34 ? '"' : "'", p)
-                if qend && qend < close
-                  @doc._encoding = str.byteslice(p, qend - p)
-                end
-              end
-            end
-          end
           return
+        end
+
+        if target.casecmp?("xml")
+          if pi_start == 0 && !is_fragment && @depth == 0
+            record_error("Invalid PI name")
+          else
+            record_error("XML declaration allowed only at the start of the document")
+          end
+        end
+
+        # After PI target, MUST be immediately '?>' or XML whitespace!
+        if @pos < len
+          nb = str.getbyte(@pos)
+          unless (nb == 63 && @pos + 1 < len && str.getbyte(@pos + 1) == 62) || xml_ws_byte?(nb)
+            record_error("ParsePI: PI #{target} space expected")
+          end
         end
 
         unless close
           record_error("ParsePI: PI #{target} never end ...")
-          data = str.byteslice(@pos, @len - @pos).lstrip
-          @pos = @len
+          data = str.byteslice(@pos, len - @pos).lstrip
+          @pos = len
         else
           dstart = @pos
           while dstart < close
@@ -2109,14 +2770,226 @@ module Nokogiri
           @pos = close + 2
         end
 
-        if target.casecmp?("xml")
-          record_error("XML declaration allowed only at the start of the document")
+        if data && data.byteindex("\r")
+          data = data.gsub("\r\n", "\n")
+          data.tr!("\r", "\n")
+        end
+        if target.byteindex(":")
+          record_error("colons are forbidden from PI names '#{target}'", level: 2, domain: 3)
         end
         parent._append_child_fast(XML::ProcessingInstruction._fast_new(@doc, target, data, start_line))
       end
 
+      def parse_xml_decl(str, dstart, close)
+        p = dstart
+        # Must have whitespace after 'xml'
+        ws_start = p
+        p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+        if p == ws_start
+          record_error("Blank needed here")
+          return
+        end
+
+        # Must have 'version' (zero-alloc byte check!)
+        unless p + 7 <= close &&
+               str.getbyte(p) == 118 && str.getbyte(p + 1) == 101 && str.getbyte(p + 2) == 114 &&
+               str.getbyte(p + 3) == 115 && str.getbyte(p + 4) == 105 && str.getbyte(p + 5) == 111 &&
+               str.getbyte(p + 6) == 110
+          record_error("Malformed declaration expecting version")
+          return
+        end
+        p += 7
+        p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+        unless p < close && str.getbyte(p) == 61 # '='
+          record_error("Malformed declaration expecting version")
+          return
+        end
+        p += 1
+        p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+        unless p < close && ((q = str.getbyte(p)) == 34 || q == 39)
+          record_error("String not started expecting ' or \"")
+          return
+        end
+        p += 1
+        vstart = p
+        qend = str.byteindex(q == 34 ? '"' : "'", vstart)
+        unless qend && qend < close
+          record_error("String not closed expecting \" or '")
+          return
+        end
+        vlen = qend - vstart
+        unless vlen == 3 && str.getbyte(vstart) == 49 && str.getbyte(vstart + 1) == 46 && str.getbyte(vstart + 2) == 48 # "1.0"
+          ver = str.byteslice(vstart, vlen)
+          if ver.match?(/\A1\.[0-9]+\z/)
+            record_error("Unsupported version '#{ver}'") if @old10 && ver != "1.0"
+          else
+            record_error("Invalid XML version '#{ver}'")
+          end
+          @doc._version = ver
+        end
+        p = qend + 1
+
+        # Optional encoding and/or standalone
+        ws_before = p
+        p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+        return if p >= close
+
+        # Check 'encoding' (zero-alloc byte check!)
+        if p + 8 <= close &&
+           str.getbyte(p) == 101 && str.getbyte(p + 1) == 110 && str.getbyte(p + 2) == 99 &&
+           str.getbyte(p + 3) == 111 && str.getbyte(p + 4) == 100 && str.getbyte(p + 5) == 105 &&
+           str.getbyte(p + 6) == 110 && str.getbyte(p + 7) == 103
+          record_error("Blank needed here") if p == ws_before
+          p += 8
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          unless p < close && str.getbyte(p) == 61
+            record_error("parsing XML declaration: '=' expected")
+            return
+          end
+          p += 1
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          unless p < close && ((q = str.getbyte(p)) == 34 || q == 39)
+            record_error("String not started expecting ' or \"")
+            return
+          end
+          p += 1
+          estart = p
+          qend = str.byteindex(q == 34 ? '"' : "'", estart)
+          unless qend && qend < close
+            record_error("String not closed expecting \" or '")
+            return
+          end
+          elen = qend - estart
+          # Zero-alloc fast path for standard UTF-8 / utf-8 encoding name
+          unless elen == 5 && str.getbyte(estart + 3) == 45 && str.getbyte(estart + 4) == 56 &&
+                 ((str.getbyte(estart) == 85 && str.getbyte(estart + 1) == 84 && str.getbyte(estart + 2) == 70) ||
+                  (str.getbyte(estart) == 117 && str.getbyte(estart + 1) == 116 && str.getbyte(estart + 2) == 102))
+            enc = str.byteslice(estart, elen)
+            unless RE_ENC_NAME.match?(enc)
+              record_error("Invalid XML encoding name")
+            else
+              @doc._encoding = enc if @doc._encoding.nil?
+            end
+          else
+            @doc._encoding = (str.getbyte(estart) == 85 ? "UTF-8" : "utf-8") if @doc._encoding.nil?
+          end
+          p = qend + 1
+
+          ws_before = p
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          return if p >= close
+        end
+
+        # Check 'standalone' (zero-alloc byte check!)
+        if p + 10 <= close &&
+           str.getbyte(p) == 115 && str.getbyte(p + 1) == 116 && str.getbyte(p + 2) == 97 &&
+           str.getbyte(p + 3) == 110 && str.getbyte(p + 4) == 100 && str.getbyte(p + 5) == 97 &&
+           str.getbyte(p + 6) == 108 && str.getbyte(p + 7) == 111 && str.getbyte(p + 8) == 110 &&
+           str.getbyte(p + 9) == 101
+          record_error("Blank needed here") if p == ws_before
+          p += 10
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          unless p < close && str.getbyte(p) == 61
+            record_error("parsing XML declaration: '=' expected")
+            return
+          end
+          p += 1
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          unless p < close && ((q = str.getbyte(p)) == 34 || q == 39)
+            record_error("String not started expecting ' or \"")
+            return
+          end
+          p += 1
+          sstart = p
+          qend = str.byteindex(q == 34 ? '"' : "'", sstart)
+          unless qend && qend < close
+            record_error("String not closed expecting \" or '")
+            return
+          end
+          sval = str.byteslice(sstart, qend - sstart)
+          if sval == "yes" || sval == "no"
+            @doc._standalone = sval
+          else
+            record_error("standalone accepts only 'yes' or 'no'")
+          end
+          p = qend + 1
+
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          return if p >= close
+        end
+
+        record_error("parsing XML declaration: '?>' expected")
+      end
+
+      def validate_text_decl(str, dstart, close)
+        p = dstart
+        p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+        # Optional version="1.0"
+        if p + 7 <= close && str.byteslice(p, 7) == "version"
+          p += 7
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          unless p < close && str.getbyte(p) == 61
+            record_error("Malformed declaration expecting version")
+            return
+          end
+          p += 1
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          unless p < close && ((q = str.getbyte(p)) == 34 || q == 39)
+            record_error("String not started expecting ' or \"")
+            return
+          end
+          qend = str.byteindex(q == 34 ? '"' : "'", p + 1)
+          unless qend && qend < close
+            record_error("String not closed expecting \" or '")
+            return
+          end
+          ver = str.byteslice(p + 1, qend - p - 1)
+          if ver != "1.0"
+            record_error("Version mismatch between document and entity")
+          end
+          p = qend + 1
+          ws_before = p
+          p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+          record_error("Blank needed here") if p == ws_before && p < close
+        end
+
+        # Encoding is REQUIRED in TextDecl
+        unless p + 8 <= close && str.byteslice(p, 8) == "encoding"
+          record_error("Malformed text declaration expecting encoding")
+          return
+        end
+        p += 8
+        p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+        unless p < close && str.getbyte(p) == 61
+          record_error("parsing XML declaration: '=' expected")
+          return
+        end
+        p += 1
+        p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+        unless p < close && ((q = str.getbyte(p)) == 34 || q == 39)
+          record_error("String not started expecting ' or \"")
+          return
+        end
+        qend = str.byteindex(q == 34 ? '"' : "'", p + 1)
+        unless qend && qend < close
+          record_error("String not closed expecting \" or '")
+          return
+        end
+        enc = str.byteslice(p + 1, qend - p - 1)
+        record_error("Invalid XML encoding name") unless RE_ENC_NAME.match?(enc)
+        p = qend + 1
+        p += 1 while p < close && xml_ws_byte?(str.getbyte(p))
+        record_error("parsing XML declaration: '?>' expected") if p < close
+      end
+
+      RE_PUBID_CHAR = /\A[ \r\nA-Za-z0-9\-'()+,.:\/=?;!*\#@$_%]*\z/.freeze
+
       def parse_doctype(parent)
+        ws_start = @pos
         skip_ws
+        if @pos == ws_start
+          record_error("Space required after 'DOCTYPE'")
+        end
         name = scan_name
         unless name
           record_error("xmlParseDocTypeDecl : no DOCTYPE name !")
@@ -2125,20 +2998,32 @@ module Nokogiri
           return
         end
 
+        ws_after_name = @pos
         skip_ws
+        had_ws = @pos > ws_after_name
         external_id = nil
         system_id = nil
 
-        if @pos + 6 <= @len && @str.byteslice(@pos, 6) == "PUBLIC"
+        if @pos + 6 <= @len && @str.byteslice(@pos, 6) == "PUBLIC" &&
+           (@pos + 6 >= @len || !name_char_byte?(@str.getbyte(@pos + 6)))
+          record_error("Space required after the DOCTYPE name") unless had_ws
           @pos += 6
+          ws_p = @pos
           skip_ws
-          external_id = scan_quoted_string
+          record_error("Space required after 'PUBLIC'") if @pos == ws_p
+          external_id = scan_pubid_literal
+          ws_s = @pos
           skip_ws
-          system_id = scan_quoted_string
-        elsif @pos + 6 <= @len && @str.byteslice(@pos, 6) == "SYSTEM"
+          record_error("Space required after the Public Identifier") if @pos == ws_s
+          system_id = scan_system_literal
+        elsif @pos + 6 <= @len && @str.byteslice(@pos, 6) == "SYSTEM" &&
+              (@pos + 6 >= @len || !name_char_byte?(@str.getbyte(@pos + 6)))
+          record_error("Space required after the DOCTYPE name") unless had_ws
           @pos += 6
+          ws_s = @pos
           skip_ws
-          system_id = scan_quoted_string
+          record_error("Space required after 'SYSTEM'") if @pos == ws_s
+          system_id = scan_system_literal
         end
 
         skip_ws
@@ -2146,10 +3031,11 @@ module Nokogiri
         dtd = XML::DTD._fast_new(@doc, name, external_id, system_id)
         @doc._internal_subset = dtd
         parent._append_child_fast(dtd)
+        @has_ext_dtd_decl = true if system_id && !system_id.empty?
 
         if @pos < @len && @str.getbyte(@pos) == 91 # '[' internal subset
           @pos += 1
-          parse_internal_subset(dtd)
+          parse_dtd_subset(dtd, is_external: false)
         end
 
         skip_ws
@@ -2168,6 +3054,54 @@ module Nokogiri
           end
           @has_unloaded_ext_dtd = true unless loaded
         end
+      end
+
+      def name_char_byte?(b)
+        (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 58 || b == 45 || b == 95 || b == 46 || b >= 128
+      end
+
+      def scan_pubid_literal
+        val = scan_quoted_string_strict("Unfinished System or Public ID \" or ' expected")
+        return nil unless val
+        unless RE_PUBID_CHAR.match?(val)
+          record_error("Invalid PubidChar in Public ID")
+        end
+        val
+      end
+
+      def scan_system_literal(forbid_fragment: true)
+        val = scan_quoted_string_strict("SystemLiteral \" or ' expected")
+        return nil unless val
+        if forbid_fragment && val.byteindex("#")
+          record_error("Fragment not allowed")
+        end
+        val
+      end
+
+      def scan_quoted_string_strict(missing_msg)
+        dtd_pop_exhausted
+        if @pos >= @len
+          record_error(missing_msg)
+          return nil
+        end
+        q = @str.getbyte(@pos)
+        unless q == 34 || q == 39
+          record_error(missing_msg)
+          return nil
+        end
+        @pos += 1
+        start = @pos
+        qchar = q == 34 ? '"' : "'"
+        qend = @str.byteindex(qchar, start)
+        unless qend
+          record_error("String not closed expecting \" or '")
+          val = @str.byteslice(start, @len - start)
+          @pos = @len
+          return val
+        end
+        val = @str.byteslice(start, qend - start)
+        @pos = qend + 1
+        val
       end
 
       def _resolve_local_system_id(system_id, base_hint = nil)
@@ -2193,21 +3127,32 @@ module Nokogiri
         nil
       end
 
-      def expand_external_entity(parent, buf, decl, line)
+      def expand_external_entity(parent, name, decl, line)
+        active = active_entities_map
+        if active[name]
+          record_error("Detected an entity reference loop")
+          return
+        end
+
         base_hint = @ext_entity_bases ? @ext_entity_bases[decl.name] : nil
         ext_path = _resolve_local_system_id(decl.system_id, base_hint)
         return unless ext_path
 
         ext_raw = File.binread(ext_path)
-        ext_raw = ext_raw.sub(/\A(?:\xEF\xBB\xBF)?<\?xml\b.*?\?>\r?\n?/m, "")
         return if ext_raw.empty?
+        return if check_entity_amplification!(ext_raw.bytesize)
 
-        unless buf.empty?
-          append_text_node(parent, buf, line)
-          buf.clear
+        saved_doc_enc = @doc._encoding
+        active[name] = true
+        begin
+          sub = self.class.new(@doc, ext_raw, ext_path, nil, @options)
+          sub.parse_fragment_into(parent, parent, active_entities: active, entity_stats: entity_stats_pair, in_entity: true, strip_text_decl: true)
+        ensure
+          @doc._encoding = saved_doc_enc
+          active.delete(name)
         end
-        sub = self.class.new(@doc, ext_raw, ext_path, nil, @options)
-        sub.parse_fragment_into(parent, parent)
+      rescue XML::SyntaxError
+        raise
       rescue StandardError
         nil
       end
@@ -2222,20 +3167,32 @@ module Nokogiri
         saved_len = @len
         saved_pos = @pos
         saved_base = @dtd_base_dir
+        saved_inputs = @dtd_inputs
+        saved_ext = @dtd_is_external
+        saved_in_pe = @dtd_in_pe
         begin
-          dtd_text = File.read(path, encoding: Encoding::UTF_8)
+          dtd_text = read_xml_entity_file(path)
+          return false unless dtd_text
           @str = dtd_text
           @len = dtd_text.bytesize
           @pos = 0
           @dtd_base_dir = File.dirname(path)
-          parse_internal_subset(ext_dtd)
+          @dtd_inputs = []
+          @dtd_is_external = true
+          @dtd_in_pe = false
+          parse_dtd_subset(ext_dtd, is_external: true)
           true
         ensure
           @str = saved_str
           @len = saved_len
           @pos = saved_pos
           @dtd_base_dir = saved_base
+          @dtd_inputs = saved_inputs
+          @dtd_is_external = saved_ext
+          @dtd_in_pe = saved_in_pe
         end
+      rescue XML::SyntaxError
+        raise
       rescue StandardError
         nil
       end
@@ -2261,68 +3218,457 @@ module Nokogiri
         val
       end
 
-      def parse_internal_subset(dtd)
-        str = @str
-        len = @len
+      # --- Strict XML 1.0 DTD Subset & PE Input Stack ---
 
-        while @pos < len
-          skip_ws
-          break if @pos >= len
-
-          b = str.getbyte(@pos)
-          if b == 93 # ']'
-            @pos += 1
-            return
-          elsif b == 60 # '<'
-            if @pos + 3 < len && str.byteslice(@pos, 4) == "<!--"
-              @pos += 4
-              close = str.byteindex("-->", @pos)
-              @pos = close ? close + 3 : len
-            elsif @pos + 2 < len && str.byteslice(@pos, 2) == "<?"
-              @pos += 2
-              close = str.byteindex("?>", @pos)
-              @pos = close ? close + 2 : len
-            elsif @pos + 9 < len && str.byteslice(@pos, 9) == "<!ENTITY "
-              parse_entity_decl(dtd)
-            elsif @pos + 10 < len && str.byteslice(@pos, 10) == "<!ELEMENT "
-              parse_element_decl(dtd)
-            elsif @pos + 10 < len && str.byteslice(@pos, 10) == "<!ATTLIST "
-              parse_attlist_decl(dtd)
-            elsif @pos + 11 < len && str.byteslice(@pos, 11) == "<!NOTATION "
-              parse_notation_decl(dtd)
-            else
-              gt = str.byteindex(">", @pos)
-              @pos = gt ? gt + 1 : len
-            end
-          elsif b == 37 # '%' parameter entity reference
-            semi = str.byteindex(";", @pos)
-            @pos = semi ? semi + 1 : @pos + 1
-          else
-            @pos += 1
-          end
+      def dtd_pop_exhausted
+        inputs = @dtd_inputs
+        return unless inputs
+        while @pos >= @len && !inputs.empty?
+          prev = inputs.pop
+          @str = prev[0]
+          @len = prev[1]
+          @pos = prev[2]
+          @dtd_base_dir = prev[3]
+          @active_entities&.delete(prev[4]) if prev[4]
+          @dtd_in_pe = prev[5]
         end
       end
 
-      def parse_entity_decl(dtd)
-        @pos += 9 # skip "<!ENTITY "
-        skip_ws
-        is_param = false
-        if @pos < @len && @str.getbyte(@pos) == 37 # '%'
-          is_param = true
-          @pos += 1
-          skip_ws
+      def dtd_peek_byte
+        dtd_pop_exhausted
+        @pos < @len ? @str.getbyte(@pos) : -1
+      end
+
+      def dtd_pe_allowed_here?
+        @dtd_is_external || @dtd_in_pe
+      end
+
+      def dtd_push_pe(dtd, wrap_spaces: true)
+        @has_pe_ref = true
+        # Current @pos is at '%'
+        @pos += 1
+        pe_name = scan_name
+        unless pe_name
+          record_error("PEReference: no name")
+          return false
+        end
+        unless @pos < @len && @str.getbyte(@pos) == 59 # ';'
+          record_error("PEReference: expecting ';'")
+          return false
+        end
+        @pos += 1
+
+        pe_decl = @doc.internal_subset&._param_entity(pe_name)
+        pe_decl ||= dtd._param_entity(pe_name)
+        pe_decl ||= @doc.external_subset&._param_entity(pe_name)
+        unless pe_decl
+          # Undeclared PE: FATAL if no external subset (or standalone="yes"), ERROR otherwise.
+          lvl = (@doc._standalone == "yes" || !@has_ext_dtd_decl) ? 3 : 2
+          record_error("Entity '#{pe_name}' not defined", level: lvl)
+          return false
         end
 
-        name = scan_name
-        skip_ws
+        active_key = "%#{pe_name}"
+        active = active_entities_map
+        if active[active_key]
+          record_error("Detected an entity reference loop")
+          return false
+        end
+
+        pe_base = @dtd_base_dir
+        pe_text = if pe_decl.content
+          pe_decl.content
+        elsif pe_decl.system_id && !pe_decl.system_id.empty?
+          base_hint = @ext_entity_bases ? @ext_entity_bases[active_key] : @dtd_base_dir
+          ext_path = _resolve_local_system_id(pe_decl.system_id, base_hint)
+          if ext_path
+            pe_base = File.dirname(ext_path)
+            read_xml_entity_file(ext_path)
+          end
+        end
+        return false unless pe_text
+        return false if check_entity_amplification!(pe_text.bytesize)
+
+        (@dtd_inputs ||= []) << [@str, @len, @pos, @dtd_base_dir, active_key, @dtd_in_pe]
+        active[active_key] = true
+        @str = wrap_spaces ? " #{pe_text} " : pe_text
+        @len = @str.bytesize
+        @pos = 0
+        @dtd_base_dir = pe_base
+        @dtd_in_pe = true
+        true
+      end
+
+      # Skip XML whitespace in DTD; expands inline %pe; when allowed (external subset / inside PE).
+      # Returns true if at least one whitespace byte (or PE boundary) was consumed.
+      def dtd_skip_ws(dtd, allow_pe: true)
+        had_ws = false
+        while true
+          dtd_pop_exhausted
+          break if @pos >= @len
+          b = @str.getbyte(@pos)
+          if b == 32 || b == 9 || b == 10 || b == 13
+            @pos += 1
+            had_ws = true
+          elsif b == 37 && allow_pe # '%'
+            if dtd_pe_allowed_here?
+              break unless dtd_push_pe(dtd, wrap_spaces: true)
+              had_ws = true
+            else
+              record_error("PEReferences forbidden in internal subset")
+              break
+            end
+          else
+            break
+          end
+        end
+        had_ws
+      end
+
+      def dtd_scan_name(dtd, allow_pe: true)
+        while true
+          b = dtd_peek_byte
+          return nil if b < 0
+          if b == 37 && allow_pe
+            if dtd_pe_allowed_here?
+              return nil unless dtd_push_pe(dtd, wrap_spaces: true)
+              dtd_skip_ws(dtd, allow_pe: true)
+              next
+            else
+              record_error("PEReferences forbidden in internal subset")
+              return nil
+            end
+          end
+          break
+        end
+        scan_name
+      end
+
+      def dtd_scan_nmtoken(dtd)
+        while true
+          b = dtd_peek_byte
+          return nil if b < 0
+          if b == 37
+            if dtd_pe_allowed_here?
+              return nil unless dtd_push_pe(dtd, wrap_spaces: true)
+              dtd_skip_ws(dtd, allow_pe: true)
+              next
+            else
+              record_error("PEReferences forbidden in internal subset")
+              return nil
+            end
+          end
+          break
+        end
+
+        str = @str
+        len = @len
+        start = @pos
+        pos = start
+        while pos < len
+          b = str.getbyte(pos)
+          if b < 128
+            unless (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 58 || b == 45 || b == 95 || b == 46
+              break
+            end
+            pos += 1
+          else
+            cp, clen = decode_utf8_cp(str, pos, len)
+            break unless cp && valid_name_char_cp?(cp)
+            pos += clen
+          end
+        end
+        @pos = pos
+        pos > start ? str.byteslice(start, pos - start) : nil
+      end
+
+      def dtd_match_keyword?(kw)
+        dtd_pop_exhausted
+        klen = kw.bytesize
+        return false if @pos + klen > @len
+        return false unless @str.byteslice(@pos, klen) == kw
+        @pos + klen == @len || !name_char_byte?(@str.getbyte(@pos + klen))
+      end
+
+      def parse_dtd_subset(dtd, is_external:, stop_on_cdend: false)
+        saved_ext = @dtd_is_external
+        @dtd_is_external = is_external
+        @dtd_inputs ||= []
+        begin
+          while true
+            # Skip plain whitespace (at subset top-level, %pe; is handled explicitly below)
+            while true
+              dtd_pop_exhausted
+              break if @pos >= @len
+              b = @str.getbyte(@pos)
+              break unless b == 32 || b == 9 || b == 10 || b == 13
+              @pos += 1
+            end
+            break if @pos >= @len
+
+            b = @str.getbyte(@pos)
+            if b == 93 # ']'
+              if stop_on_cdend && @pos + 2 < @len && @str.getbyte(@pos + 1) == 93 && @str.getbyte(@pos + 2) == 62 # ']]>'
+                @pos += 3
+                return :cdend
+              elsif !is_external && !@dtd_in_pe && !stop_on_cdend
+                @pos += 1
+                return :end
+              else
+                record_error(is_external ? "Content error in the external subset" : "Content error in the internal subset")
+                @pos += 1
+              end
+            elsif b == 60 # '<'
+              if @pos + 3 < @len && @str.byteslice(@pos, 4) == "<!--"
+                @pos += 4
+                cstart = @pos
+                close = @str.byteindex("-->", @pos)
+                if close
+                  ccontent = @str.byteslice(cstart, close - cstart)
+                  if ccontent.byteindex("--") || ccontent.end_with?("-")
+                    record_error("Double hyphen within comment")
+                  end
+                  if ccontent.byteindex("\r")
+                    ccontent = ccontent.gsub("\r\n", "\n")
+                    ccontent.tr!("\r", "\n")
+                  end
+                  dtd._append_child_fast(XML::Comment._fast_new(@doc, ccontent, @line))
+                  @pos = close + 3
+                else
+                  record_error("Comment not terminated")
+                  @pos = @len
+                end
+              elsif @pos + 1 < @len && @str.getbyte(@pos + 1) == 63 # '<?'
+                @pos += 2
+                pi_target = scan_name
+                unless pi_target
+                  record_error("xmlParsePI : no target name")
+                  close = @str.byteindex("?>", @pos)
+                  @pos = close ? close + 2 : @len
+                  next
+                end
+                if pi_target.casecmp?("xml")
+                  record_error("XML declaration allowed only at the start of the document")
+                  close = @str.byteindex("?>", @pos)
+                  @pos = close ? close + 2 : @len
+                  next
+                end
+                if @pos < @len
+                  nb = @str.getbyte(@pos)
+                  unless (nb == 63 && @pos + 1 < @len && @str.getbyte(@pos + 1) == 62) || xml_ws_byte?(nb)
+                    record_error("ParsePI: PI #{pi_target} space expected")
+                  end
+                end
+                if pi_target.byteindex(":")
+                  record_error("colons are forbidden from PI names '#{pi_target}'", level: 2, domain: 3)
+                end
+                close = @str.byteindex("?>", @pos)
+                if close
+                  dstart = @pos
+                  while dstart < close
+                    wb = @str.getbyte(dstart)
+                    break unless wb == 32 || wb == 9 || wb == 10 || wb == 13
+                    dstart += 1
+                  end
+                  pi_data = (@pos == close) ? nil : (dstart < close ? @str.byteslice(dstart, close - dstart) : "")
+                  if pi_data && pi_data.byteindex("\r")
+                    pi_data = pi_data.gsub("\r\n", "\n")
+                    pi_data.tr!("\r", "\n")
+                  end
+                  dtd._append_child_fast(XML::ProcessingInstruction._fast_new(@doc, pi_target, pi_data, @line))
+                  @pos = close + 2
+                else
+                  record_error("ParsePI: PI #{pi_target} never end ...")
+                  @pos = @len
+                end
+              elsif @pos + 2 < @len && @str.getbyte(@pos + 1) == 33 && @str.getbyte(@pos + 2) == 91 # '<!['
+                if is_external || @dtd_in_pe
+                  parse_conditional_section(dtd)
+                else
+                  record_error("Content error in the internal subset")
+                  @pos += 3
+                end
+              elsif @pos + 8 <= @len && @str.byteslice(@pos, 8) == "<!ENTITY"
+                parse_entity_decl(dtd)
+              elsif @pos + 9 <= @len && @str.byteslice(@pos, 9) == "<!ELEMENT"
+                parse_element_decl(dtd)
+              elsif @pos + 9 <= @len && @str.byteslice(@pos, 9) == "<!ATTLIST"
+                parse_attlist_decl(dtd)
+              elsif @pos + 10 <= @len && @str.byteslice(@pos, 10) == "<!NOTATION"
+                parse_notation_decl(dtd)
+              else
+                record_error(is_external ? "Content error in the external subset" : "Content error in the internal subset")
+                gt = @str.byteindex(">", @pos)
+                @pos = gt ? gt + 1 : @len
+              end
+            elsif b == 37 # '%' top-level PEReference
+              dtd_push_pe(dtd, wrap_spaces: false)
+            else
+              record_error(is_external ? "Content error in the external subset" : "Content error in the internal subset")
+              @pos += 1
+            end
+          end
+
+          if stop_on_cdend
+            record_error("XML conditional section not closed")
+          elsif !is_external && !@dtd_in_pe
+            record_error("DOCTYPE improperly terminated")
+          end
+          :eof
+        ensure
+          # Clean up any leftover PE frames if exiting early
+          @dtd_is_external = saved_ext
+        end
+      end
+
+      def parse_conditional_section(dtd)
+        start_depth = @dtd_inputs ? @dtd_inputs.length : 0
+        @pos += 3 # skip "<!["
+        dtd_skip_ws(dtd, allow_pe: true)
+        kw = dtd_scan_name(dtd, allow_pe: true)
+        unless kw == "INCLUDE" || kw == "IGNORE"
+          record_error("conditional section INCLUDE or IGNORE keyword expected")
+          return
+        end
+        dtd_skip_ws(dtd, allow_pe: true)
+        unless dtd_peek_byte == 91 # '['
+          record_error("XML conditional section '[' expected")
+          return
+        end
+        @pos += 1
+
+        if kw == "INCLUDE"
+          parse_dtd_subset(dtd, is_external: true, stop_on_cdend: true)
+        else
+          # IGNORE section: track nested '<![ ... ]]>' depth without interpreting markup
+          depth = 1
+          while depth > 0
+            dtd_pop_exhausted
+            if @pos >= @len
+              record_error("XML conditional section not closed")
+              return
+            end
+            next_open = @str.byteindex("<![", @pos)
+            next_close = @str.byteindex("]]>", @pos)
+            if next_close.nil?
+              record_error("XML conditional section not closed")
+              @pos = @len
+              return
+            elsif next_open && next_open < next_close
+              depth += 1
+              @pos = next_open + 3
+            else
+              depth -= 1
+              @pos = next_close + 3
+            end
+          end
+        end
+        end_depth = @dtd_inputs ? @dtd_inputs.length : 0
+        if @dtdvalid && end_depth != start_depth
+          record_error("All markup of the conditional section is not in the same entity", level: 2, code: 531, domain: 23)
+        end
+      end
+
+      def xml_ws_byte?(b)
+        b == 32 || b == 9 || b == 10 || b == 13
+      end
+
+      def read_xml_entity_file(path)
+        raw = File.binread(path)
+        return "" if raw.empty?
+
+        saved_doc_enc = @doc._encoding
+        sub = self.class.new(@doc, raw, path, nil, @options)
+        sub.send(:prepare_input, raw, nil)
+        @doc._encoding = saved_doc_enc
+        s = sub.instance_variable_get(:@str)
+        if s && s.bytesize >= 6 && s.getbyte(0) == 60 && s.getbyte(1) == 63 &&
+           s.getbyte(2) == 120 && s.getbyte(3) == 109 && s.getbyte(4) == 108 &&
+           xml_ws_byte?(s.getbyte(5))
+          close = s.byteindex("?>", 6)
+          if close
+            validate_text_decl(s, 6, close) unless @recover
+            s = s.byteslice(close + 2, s.bytesize - close - 2)
+          else
+            record_error("parsing XML declaration: '?>' expected")
+          end
+        end
+        if s && !@recover
+          if (m = s.match(/[\x00-\x08\x0B\x0C\x0E-\x1F]/))
+            record_error("PCDATA invalid Char value #{m[0].getbyte(0)}")
+          end
+          unless s.ascii_only?
+            if s.byteindex("\uFFFE")
+              record_error("PCDATA invalid Char value 65534")
+            elsif s.byteindex("\uFFFF")
+              record_error("PCDATA invalid Char value 65535")
+            end
+          end
+        end
+        s || ""
+      rescue XML::SyntaxError
+        @doc._encoding = saved_doc_enc if defined?(saved_doc_enc)
+        raise
+      rescue StandardError
+        @doc._encoding = saved_doc_enc if defined?(saved_doc_enc)
+        nil
+      end
+
+      def parse_entity_decl(dtd)
+        decl_depth = @dtd_inputs ? @dtd_inputs.length : 0
+        @pos += 8 # skip "<!ENTITY"
+        had_ws = dtd_skip_ws(dtd, allow_pe: false)
+        unless had_ws
+          record_error("Space required after 'ENTITY'")
+        end
+
+        is_param = false
+        if dtd_peek_byte == 37 # '%'
+          # Distinguish '<!ENTITY % name ...>' (PEDecl: '%' followed by XML whitespace)
+          # from '<!ENTITY %pe; ...>' (PEReference inside external DTD markup decl).
+          nb = (@pos + 1 < @len) ? @str.getbyte(@pos + 1) : -1
+          if xml_ws_byte?(nb)
+            is_param = true
+            @pos += 1
+            dtd_skip_ws(dtd, allow_pe: true)
+          elsif dtd_pe_allowed_here?
+            dtd_push_pe(dtd, wrap_spaces: true)
+            dtd_skip_ws(dtd, allow_pe: false)
+            if dtd_peek_byte == 37
+              nb2 = (@pos + 1 < @len) ? @str.getbyte(@pos + 1) : -1
+              if xml_ws_byte?(nb2)
+                is_param = true
+                @pos += 1
+                dtd_skip_ws(dtd, allow_pe: true)
+              end
+            end
+          else
+            # e.g. '<!ENTITY %foo "bar">' missing space after '%' in internal subset!
+            is_param = true
+            @pos += 1
+            record_error("Space required after '%'")
+          end
+        end
+
+        name = dtd_scan_name(dtd, allow_pe: true)
         unless name
+          record_error("xmlParseEntityDecl: no name")
           gt = @str.byteindex(">", @pos)
           @pos = gt ? gt + 1 : @len
           return
         end
+        if name.byteindex(":")
+          record_error("colons are forbidden from entities names '#{name}'", level: 2, domain: 3)
+        end
+
+        had_ws_name = dtd_skip_ws(dtd, allow_pe: true)
+        unless had_ws_name
+          record_error("Space required after the entity name")
+        end
 
         ext_id = nil
         sys_id = nil
+        raw_content = nil
         content = nil
         etype = if is_param
           XML::EntityDecl::INTERNAL_PARAMETER
@@ -2330,59 +3676,291 @@ module Nokogiri
           XML::EntityDecl::INTERNAL_GENERAL
         end
 
-        if @pos < @len && (@str.getbyte(@pos) == 34 || @str.getbyte(@pos) == 39)
-          content = scan_quoted_string
-        elsif @pos + 6 <= @len && @str.byteslice(@pos, 6) == "SYSTEM"
+        b = dtd_peek_byte
+        if b == 34 || b == 39 # '"' or "'"
+          raw_content = scan_quoted_string_strict("Entity value required")
+          content = parse_entity_value(raw_content, dtd)
+        elsif dtd_match_keyword?("SYSTEM")
           @pos += 6
-          skip_ws
-          sys_id = scan_quoted_string
+          unless dtd_skip_ws(dtd, allow_pe: true)
+            record_error("Space required after 'SYSTEM'")
+          end
+          sys_id = scan_system_literal
           etype = is_param ? XML::EntityDecl::EXTERNAL_PARAMETER : XML::EntityDecl::EXTERNAL_GENERAL_PARSED
-        elsif @pos + 6 <= @len && @str.byteslice(@pos, 6) == "PUBLIC"
+        elsif dtd_match_keyword?("PUBLIC")
           @pos += 6
-          skip_ws
-          ext_id = scan_quoted_string
-          skip_ws
-          sys_id = scan_quoted_string
+          unless dtd_skip_ws(dtd, allow_pe: true)
+            record_error("Space required after 'PUBLIC'")
+          end
+          ext_id = scan_pubid_literal
+          unless dtd_skip_ws(dtd, allow_pe: true)
+            record_error("Space required after the Public Identifier")
+          end
+          sys_id = scan_system_literal
           etype = is_param ? XML::EntityDecl::EXTERNAL_PARAMETER : XML::EntityDecl::EXTERNAL_GENERAL_PARSED
+        else
+          record_error("Entity value required")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+          return
         end
 
-        skip_ws
-        if @pos + 5 <= @len && @str.byteslice(@pos, 5) == "NDATA"
+        had_ws_after_val = dtd_skip_ws(dtd, allow_pe: true)
+        if !is_param && (etype == XML::EntityDecl::EXTERNAL_GENERAL_PARSED) && dtd_match_keyword?("NDATA")
+          record_error("Space required before 'NDATA'") unless had_ws_after_val
           @pos += 5
-          skip_ws
-          ndata_name = scan_name
+          unless dtd_skip_ws(dtd, allow_pe: true)
+            record_error("Space required after 'NDATA'")
+          end
+          ndata_name = dtd_scan_name(dtd, allow_pe: true)
+          unless ndata_name
+            record_error("Name expected in NDATA")
+          end
           content = ndata_name
+          raw_content = nil
           etype = XML::EntityDecl::EXTERNAL_GENERAL_UNPARSED
-          skip_ws
+          dtd_skip_ws(dtd, allow_pe: true)
         end
 
-        gt = @str.byteindex(">", @pos)
-        @pos = gt ? gt + 1 : @len
+        if dtd_peek_byte == 62 # '>'
+          @pos += 1
+          end_depth = @dtd_inputs ? @dtd_inputs.length : 0
+          if end_depth < decl_depth
+            record_error("Entity declaration doesn't start and stop in the same entity", level: 3)
+          elsif @dtdvalid && end_depth != decl_depth
+            record_error("Entity declaration doesn't start and stop in the same entity", level: 2, code: 531, domain: 23)
+          end
+        else
+          record_error("xmlParseEntityDecl: entity #{name} not terminated")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+        end
 
-        # XML 1.0 §4.2 / libxml2: first declaration of an entity wins; duplicates are ignored.
-        return if !is_param && dtd._has_entity?(name)
+        # XML 1.0 §4.2 / libxml2: predefined entities & duplicate declarations are ignored (first wins).
+        if is_param
+          return if dtd._has_param_entity?(name)
+          decl = XML::EntityDecl._fast_new(@doc, name, etype, ext_id, sys_id, content, raw_content)
+          dtd._register_param_entity(decl)
+          if sys_id && @dtd_base_dir
+            (@ext_entity_bases ||= {})["%#{name}"] ||= @dtd_base_dir
+          end
+          dtd._append_child_fast(decl)
+          return
+        end
 
-        decl = XML::EntityDecl._fast_new(@doc, name, etype, ext_id, sys_id, content)
-        @doc._set_entity(name, decl) unless is_param
-        if !is_param && sys_id && @dtd_base_dir
+        if PREDEFINED_ENTITIES.key?(name)
+          pre_val = PREDEFINED_ENTITIES[name]
+          if content && !((name == "lt" && content == "<") || (name == "amp" && content == "&"))
+            decoded_pre = self.class._decode_entities_into(content, @doc, false, nil)
+            if decoded_pre == pre_val && !dtd._has_entity?(name)
+              decl = XML::EntityDecl._fast_new(@doc, name, etype, ext_id, sys_id, content, raw_content)
+              dtd._register_entity(decl)
+              dtd._append_child_fast(decl)
+            end
+          end
+          return
+        end
+        return if dtd._has_entity?(name)
+
+        decl = XML::EntityDecl._fast_new(@doc, name, etype, ext_id, sys_id, content, raw_content)
+        @doc._set_entity(name, decl) unless @doc._entities && @doc._entities.key?(name)
+        if sys_id && @dtd_base_dir
           (@ext_entity_bases ||= {})[name] ||= @dtd_base_dir
         end
-        dtd._register_entity(decl) unless is_param
+        dtd._register_entity(decl)
         dtd._append_child_fast(decl)
       end
 
+      def parse_entity_value(raw, dtd)
+        return "" if raw.nil? || raw.empty?
+
+        len = raw.bytesize
+        out = String.new(capacity: len, encoding: Encoding::UTF_8)
+        pos = 0
+        while pos < len
+          b = raw.getbyte(pos)
+          if b == 38 # '&'
+            if pos + 1 < len && raw.getbyte(pos + 1) == 35 # '&#'
+              semi = raw.byteindex(";", pos + 2)
+              if semi
+                cp = self.class._parse_char_ref(raw, pos + 2, semi)
+                if cp && self.class._valid_xml_char?(cp)
+                  out << cp
+                  pos = semi + 1
+                  next
+                else
+                  if pos + 2 < len && raw.getbyte(pos + 2) == 120
+                    record_error("CharRef: invalid hexadecimal value")
+                  else
+                    record_error("CharRef: invalid decimal value")
+                  end
+                  pos = semi + 1
+                  next
+                end
+              else
+                record_error("CharRef: invalid decimal value")
+                out << "&"
+                pos += 1
+                next
+              end
+            else
+              # General EntityRef syntax validation inside EntityValue (bypassed, NOT expanded!)
+              nstart = pos + 1
+              nend = scan_name_end_in(raw, nstart, len)
+              if nend == nstart
+                record_error("xmlParseStringEntityRef: no name")
+                out << "&"
+                pos += 1
+              elsif nend >= len || raw.getbyte(nend) != 59 # ';'
+                record_error("EntityRef: expecting ';'")
+                out << raw.byteslice(pos, nend - pos)
+                pos = nend
+              else
+                out << raw.byteslice(pos, nend - pos + 1)
+                pos = nend + 1
+              end
+            end
+          elsif b == 37 # '%'
+            nstart = pos + 1
+            nend = scan_name_end_in(raw, nstart, len)
+            if !dtd_pe_allowed_here?
+              if nend > nstart && nend < len && raw.getbyte(nend) == 59
+                record_error("PEReferences forbidden in internal subset")
+              else
+                record_error("EntityValue: '%' forbidden except for entities references")
+              end
+              out << "%"
+              pos += 1
+            elsif nend == nstart
+              record_error("xmlParseStringPEReference: no name")
+              out << "%"
+              pos += 1
+            elsif nend >= len || raw.getbyte(nend) != 59
+              record_error("EntityValue: '%' forbidden except for entities references")
+              out << raw.byteslice(pos, nend - pos)
+              pos = nend
+            else
+              pe_name = raw.byteslice(nstart, nend - nstart)
+              pe_decl = @doc.internal_subset&._param_entity(pe_name) || dtd._param_entity(pe_name) || @doc.external_subset&._param_entity(pe_name)
+              if pe_decl
+                active_key = "%#{pe_name}"
+                active = active_entities_map
+                if active[active_key]
+                  record_error("Detected an entity reference loop")
+                else
+                  pe_val = if pe_decl.content
+                    pe_decl.content
+                  elsif pe_decl.system_id && !pe_decl.system_id.empty?
+                    base_hint = @ext_entity_bases ? @ext_entity_bases[active_key] : @dtd_base_dir
+                    ext_path = _resolve_local_system_id(pe_decl.system_id, base_hint)
+                    ext_path ? read_xml_entity_file(ext_path) : nil
+                  end
+                  if pe_val && !check_entity_amplification!(pe_val.bytesize)
+                    active[active_key] = true
+                    begin
+                      out << parse_entity_value(pe_val, dtd)
+                    ensure
+                      active.delete(active_key)
+                    end
+                  end
+                end
+              else
+                lvl = (@doc._standalone == "yes" || !@has_ext_dtd_decl) ? 3 : 2
+                record_error("Entity '#{pe_name}' not defined", level: lvl)
+              end
+              pos = nend + 1
+            end
+          else
+            # Fast copy up to next '&' or '%'
+            na = raw.byteindex("&", pos) || len
+            np = raw.byteindex("%", pos) || len
+            nxt = na < np ? na : np
+            out << raw.byteslice(pos, nxt - pos)
+            pos = nxt
+          end
+        end
+        out
+      end
+
+      def scan_name_end_in(str, start, len)
+        return start if start >= len
+        b0 = str.getbyte(start)
+        if b0 < 128
+          return start unless (b0 >= 97 && b0 <= 122) || (b0 >= 65 && b0 <= 90) || b0 == 95 || b0 == 58
+          pos = start + 1
+        else
+          cp, clen = decode_utf8_cp(str, start, len)
+          return start unless cp && valid_name_start_cp?(cp)
+          pos = start + clen
+        end
+        while pos < len
+          b = str.getbyte(pos)
+          if b < 128
+            break unless (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 58 || b == 45 || b == 95 || b == 46
+            pos += 1
+          else
+            cp, clen = decode_utf8_cp(str, pos, len)
+            break unless cp && valid_name_char_cp?(cp)
+            pos += clen
+          end
+        end
+        pos
+      end
+
       def parse_element_decl(dtd)
-        decl_start = @pos
-        @pos += 10 # skip "<!ELEMENT "
-        skip_ws
-        name = scan_name
-        skip_ws
-        gt = @str.byteindex(">", @pos)
-        spec_end = gt || @len
-        spec = @str.byteslice(@pos, spec_end - @pos).strip
-        raw_decl = @str.byteslice(decl_start, (gt ? gt + 1 : @len) - decl_start)
-        @pos = gt ? gt + 1 : @len
-        return unless name
+        decl_depth = @dtd_inputs ? @dtd_inputs.length : 0
+        @pos += 9 # skip "<!ELEMENT"
+        unless dtd_skip_ws(dtd, allow_pe: true)
+          record_error("Space required after 'ELEMENT'")
+        end
+        name = dtd_scan_name(dtd, allow_pe: true)
+        unless name
+          record_error("xmlParseElementDecl: no name for Element")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+          return
+        end
+        unless dtd_skip_ws(dtd, allow_pe: true)
+          record_error("Space required after the element name")
+        end
+
+        etype = nil
+        content_model = nil
+
+        if dtd_match_keyword?("EMPTY")
+          @pos += 5
+          etype = XML::ElementDecl::EMPTY
+        elsif dtd_match_keyword?("ANY")
+          @pos += 3
+          etype = XML::ElementDecl::ANY
+        elsif dtd_peek_byte == 40 # '('
+          etype, content_model = parse_element_content_decl(dtd)
+        else
+          record_error("xmlParseElementDecl: 'EMPTY', 'ANY' or '(' expected")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+          return
+        end
+
+        dtd_skip_ws(dtd, allow_pe: true)
+        if dtd_peek_byte == 62 # '>'
+          @pos += 1
+          end_depth = @dtd_inputs ? @dtd_inputs.length : 0
+          if end_depth < decl_depth
+            record_error("Element declaration doesn't start and stop in the same entity", level: 3)
+          elsif @dtdvalid && end_depth != decl_depth
+            record_error("Element declaration doesn't start and stop in the same entity", level: 2, code: 531, domain: 23)
+          end
+        else
+          record_error("expected '>'")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+        end
+
+        if dtd._has_element?(name)
+          dtd._record_dup_element(name)
+          return
+        end
 
         prefix = nil
         local = name
@@ -2391,219 +3969,471 @@ module Nokogiri
           local = name[(ci + 1)..]
         end
 
-        etype, content_model = case spec
-        when "EMPTY"
-          [XML::ElementDecl::EMPTY, nil]
-        when "ANY"
-          [XML::ElementDecl::ANY, nil]
-        else
-          cm = parse_element_content_spec(spec)
-          et = spec.include?("#PCDATA") ? XML::ElementDecl::MIXED : XML::ElementDecl::ELEMENT
-          [et, cm]
-        end
-
-        decl = XML::ElementDecl._fast_new(@doc, local, etype, content_model, prefix, raw_decl)
+        decl = XML::ElementDecl._fast_new(@doc, local, etype, content_model, prefix, nil)
         dtd._register_element(decl)
         dtd._append_child_fast(decl)
       end
 
-      def parse_element_content_spec(spec)
-        s = spec.strip
-        return nil if s.empty?
+      def parse_element_content_decl(dtd)
+        grp_depth = @dtd_inputs ? @dtd_inputs.length : 0
+        @pos += 1 # skip '('
+        dtd_skip_ws(dtd, allow_pe: true)
 
-        parse_ec_expr(s, 0)[0]
-      end
-
-      def parse_ec_expr(s, pos)
-        pos += 1 while pos < s.length && s[pos] =~ /\s/
-        if s[pos] == "("
-          pos += 1
-          items = []
-          sep = nil
-          while true
-            pos += 1 while pos < s.length && s[pos] =~ /\s/
-            break if pos >= s.length || s[pos] == ")"
-
-            item, pos = parse_ec_expr(s, pos)
-            items << item if item
-            pos += 1 while pos < s.length && s[pos] =~ /\s/
-            if s[pos] == "," || s[pos] == "|"
-              sep ||= s[pos]
-              pos += 1
-            elsif s[pos] == ")"
-              break
-            else
-              break
-            end
-          end
-          pos += 1 if s[pos] == ")"
-          occur, pos = parse_ec_occur(s, pos)
-
-          if items.length == 1
-            node = items[0]
-            if occur != XML::ElementContent::ONCE
-              node = XML::ElementContent.new(
-                @doc,
-                type: node.type,
-                occur: occur,
-                name: node.name,
-                prefix: node.prefix,
-                c1: node.c1,
-                c2: node.c2,
-              )
-            end
-            return [node, pos]
-          end
-
-          type = sep == "|" ? XML::ElementContent::OR : XML::ElementContent::SEQ
-          # Build right-associative binary tree (matching libxml2 xmlElementContent)
-          tree = items[-1]
-          i = items.length - 2
-          while i >= 0
-            node_occur = (i == 0) ? occur : XML::ElementContent::ONCE
-            tree = XML::ElementContent.new(@doc, type: type, occur: node_occur, c1: items[i], c2: tree)
-            i -= 1
-          end
-          [tree, pos]
-        else
-          start = pos
-          pos += 1 while pos < s.length && s[pos] !~ /[\s,|()*+?]/
-          token = s[start...pos]
-          occur, pos = parse_ec_occur(s, pos)
-          if token == "#PCDATA"
-            [XML::ElementContent.new(@doc, type: XML::ElementContent::PCDATA, occur: occur), pos]
+        # Check for Mixed content: '(' S? '#PCDATA' ...
+        if dtd_peek_byte == 35 # '#'
+          if @pos + 7 <= @len && @str.byteslice(@pos, 7) == "#PCDATA" &&
+             (@pos + 7 >= @len || !name_char_byte?(@str.getbyte(@pos + 7)))
+            @pos += 7
+            cm = parse_mixed_content_decl(dtd, grp_depth)
+            return [XML::ElementDecl::MIXED, cm]
           else
-            pref = nil
-            nm = token
-            if (ci = token.index(":"))
-              pref = token[0, ci]
-              nm = token[(ci + 1)..]
-            end
-            [XML::ElementContent.new(@doc, type: XML::ElementContent::ELEMENT, occur: occur, name: nm, prefix: pref), pos]
+            record_error("ContentDecl : Name or '(' expected")
+            return [XML::ElementDecl::ELEMENT, nil]
           end
         end
+
+        cm = parse_children_group_body(dtd, grp_depth)
+        [XML::ElementDecl::ELEMENT, cm]
       end
 
-      def parse_ec_occur(s, pos)
-        case s[pos]
-        when "?" then [XML::ElementContent::OPT, pos + 1]
-        when "*" then [XML::ElementContent::MULT, pos + 1]
-        when "+" then [XML::ElementContent::PLUS, pos + 1]
-        else [XML::ElementContent::ONCE, pos]
+      def parse_mixed_content_decl(dtd, grp_depth = 0)
+        dtd_skip_ws(dtd, allow_pe: true)
+        b = dtd_peek_byte
+        if b == 41 # ')'
+          @pos += 1
+          end_depth = @dtd_inputs ? @dtd_inputs.length : 0
+          if @dtdvalid && end_depth != grp_depth
+            record_error("Element content declaration doesn't start and stop in the same entity", level: 2, code: 531, domain: 23)
+          end
+          # '(#PCDATA)' or '(#PCDATA)*' are valid; '(#PCDATA)?' and '(#PCDATA)+' are NOT!
+          nb = dtd_peek_byte
+          if nb == 42 # '*'
+            @pos += 1
+            return XML::ElementContent.new(@doc, type: XML::ElementContent::PCDATA, occur: XML::ElementContent::MULT)
+          elsif nb == 63 || nb == 43 # '?' or '+'
+            record_error("MixedContentDecl : '|' or ')*' expected")
+            @pos += 1
+          end
+          return XML::ElementContent.new(@doc, type: XML::ElementContent::PCDATA, occur: XML::ElementContent::ONCE)
+        end
+
+        items = [XML::ElementContent.new(@doc, type: XML::ElementContent::PCDATA, occur: XML::ElementContent::ONCE)]
+        while true
+          b = dtd_peek_byte
+          if b == 124 # '|'
+            @pos += 1
+            dtd_skip_ws(dtd, allow_pe: true)
+            nm = dtd_scan_name(dtd, allow_pe: true)
+            unless nm
+              record_error("xmlParseElementMixedContentDecl : Name expected")
+              break
+            end
+            pref = nil
+            loc = nm
+            if (ci = nm.index(":"))
+              pref = nm[0, ci]
+              loc = nm[(ci + 1)..]
+            end
+            items << XML::ElementContent.new(@doc, type: XML::ElementContent::ELEMENT, occur: XML::ElementContent::ONCE, name: loc, prefix: pref)
+            dtd_skip_ws(dtd, allow_pe: true)
+          elsif b == 41 # ')'
+            @pos += 1
+            end_depth = @dtd_inputs ? @dtd_inputs.length : 0
+            if @dtdvalid && end_depth != grp_depth
+              record_error("Element content declaration doesn't start and stop in the same entity", level: 2, code: 531, domain: 23)
+            end
+            if dtd_peek_byte == 42 # '*' REQUIRED when names are listed in Mixed!
+              @pos += 1
+            else
+              record_error("MixedContentDecl : '|' or ')*' expected")
+            end
+            break
+          else
+            record_error("MixedContentDecl : '|' or ')*' expected")
+            break
+          end
+        end
+
+        # Build right-associative OR tree with occur: MULT on root
+        tree = items[-1]
+        i = items.length - 2
+        while i >= 0
+          occ = (i == 0) ? XML::ElementContent::MULT : XML::ElementContent::ONCE
+          tree = XML::ElementContent.new(@doc, type: XML::ElementContent::OR, occur: occ, c1: items[i], c2: tree)
+          i -= 1
+        end
+        tree
+      end
+
+      def parse_children_group_body(dtd, grp_depth = 0)
+        items = []
+        sep = nil
+
+        while true
+          dtd_skip_ws(dtd, allow_pe: true)
+          b = dtd_peek_byte
+          if b == 40 # '(' nested group
+            sub_depth = @dtd_inputs ? @dtd_inputs.length : 0
+            @pos += 1
+            item = parse_children_group_body(dtd, sub_depth)
+            items << item if item
+          else
+            nm = dtd_scan_name(dtd, allow_pe: true)
+            unless nm
+              record_error("ContentDecl : Name or '(' expected")
+              break
+            end
+            occ = parse_dtd_occur
+            pref = nil
+            loc = nm
+            if (ci = nm.index(":"))
+              pref = nm[0, ci]
+              loc = nm[(ci + 1)..]
+            end
+            items << XML::ElementContent.new(@doc, type: XML::ElementContent::ELEMENT, occur: occ, name: loc, prefix: pref)
+          end
+
+          dtd_skip_ws(dtd, allow_pe: true)
+          b = dtd_peek_byte
+          if b == 44 || b == 124 # ',' or '|'
+            if sep.nil?
+              sep = b
+            elsif sep != b
+              record_error("ContentDecl : ',' '|' or ')' expected")
+              break
+            end
+            @pos += 1
+          elsif b == 41 # ')'
+            @pos += 1
+            end_depth = @dtd_inputs ? @dtd_inputs.length : 0
+            if @dtdvalid && end_depth != grp_depth
+              record_error("Element content declaration doesn't start and stop in the same entity", level: 2, code: 531, domain: 23)
+            end
+            break
+          else
+            record_error(items.length == 1 ? "xmlParseElementChildrenContentDecl : ')' expected" : "ContentDecl : ',' '|' or ')' expected")
+            break
+          end
+        end
+
+        occur = parse_dtd_occur
+        return nil if items.empty?
+
+        if items.length == 1
+          node = items[0]
+          if occur != XML::ElementContent::ONCE
+            if node.occur == XML::ElementContent::ONCE
+              node = XML::ElementContent.new(@doc, type: node.type, occur: occur, name: node.name, prefix: node.prefix, c1: node.c1, c2: node.c2)
+            else
+              # Preserve both inner and outer occurrence (e.g. (a+)? or (a+)*)
+              combined = if occur == XML::ElementContent::MULT || node.occur == XML::ElementContent::MULT
+                XML::ElementContent::MULT
+              elsif (occur == XML::ElementContent::OPT && node.occur == XML::ElementContent::PLUS) ||
+                    (occur == XML::ElementContent::PLUS && node.occur == XML::ElementContent::OPT)
+                XML::ElementContent::MULT
+              else
+                occur
+              end
+              node = XML::ElementContent.new(@doc, type: node.type, occur: combined, name: node.name, prefix: node.prefix, c1: node.c1, c2: node.c2)
+            end
+          end
+          return node
+        end
+
+        type = (sep == 124) ? XML::ElementContent::OR : XML::ElementContent::SEQ
+        tree = items[-1]
+        i = items.length - 2
+        while i >= 0
+          node_occur = (i == 0) ? occur : XML::ElementContent::ONCE
+          tree = XML::ElementContent.new(@doc, type: type, occur: node_occur, c1: items[i], c2: tree)
+          i -= 1
+        end
+        tree
+      end
+
+      def parse_dtd_occur
+        b = dtd_peek_byte
+        if b == 63 # '?'
+          @pos += 1
+          XML::ElementContent::OPT
+        elsif b == 42 # '*'
+          @pos += 1
+          XML::ElementContent::MULT
+        elsif b == 43 # '+'
+          @pos += 1
+          XML::ElementContent::PLUS
+        else
+          XML::ElementContent::ONCE
         end
       end
 
       def parse_attlist_decl(dtd)
-        decl_start = @pos
-        @pos += 10 # skip "<!ATTLIST "
-        skip_ws
-        elem_name = scan_name
-        gt = @str.byteindex(">", @pos)
-        body_end = gt || @len
-        body = @str.byteslice(@pos, body_end - @pos).strip
-        raw_decl = @str.byteslice(decl_start, (gt ? gt + 1 : @len) - decl_start)
-        @pos = gt ? gt + 1 : @len
-        return unless elem_name
+        decl_depth = @dtd_inputs ? @dtd_inputs.length : 0
+        @pos += 9 # skip "<!ATTLIST"
+        unless dtd_skip_ws(dtd, allow_pe: true)
+          record_error("Space required after 'ATTLIST'")
+        end
+        elem_name = dtd_scan_name(dtd, allow_pe: true)
+        unless elem_name
+          record_error("ATTLIST: no name for Element")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+          return
+        end
 
-        # Parse one or more (attr_name type default) tuples
-        bpos = 0
-        blen = body.length
-        while bpos < blen
-          bpos += 1 while bpos < blen && body[bpos] =~ /\s/
-          break if bpos >= blen
+        while true
+          had_ws = dtd_skip_ws(dtd, allow_pe: true)
+          b = dtd_peek_byte
+          if b == 62 # '>'
+            @pos += 1
+            end_depth = @dtd_inputs ? @dtd_inputs.length : 0
+            if end_depth < decl_depth
+              record_error("Attribute list declaration doesn't start and stop in the same entity", level: 3)
+            elsif @dtdvalid && end_depth != decl_depth
+              record_error("Attribute list declaration doesn't start and stop in the same entity", level: 2, code: 531, domain: 23)
+            end
+            break
+          elsif b < 0
+            record_error("expected '>'")
+            break
+          end
 
-          # Attribute name
-          nstart = bpos
-          bpos += 1 while bpos < blen && body[bpos] !~ /\s/
-          aname = body[nstart...bpos]
-          bpos += 1 while bpos < blen && body[bpos] =~ /\s/
-          break if bpos >= blen
+          unless had_ws
+            record_error("Space required after the attribute default value")
+          end
 
-          # Type or enumeration
+          aname = dtd_scan_name(dtd, allow_pe: true)
+          unless aname
+            record_error("ATTLIST: no name for Attribute")
+            gt = @str.byteindex(">", @pos)
+            @pos = gt ? gt + 1 : @len
+            break
+          end
+
+          unless dtd_skip_ws(dtd, allow_pe: true)
+            record_error("Space required after the attribute name")
+          end
+
+          # Attribute Type
           enum = []
           atype = nil
-          if body[bpos] == "("
-            cend = body.index(")", bpos)
-            break unless cend
-            enum = body[(bpos + 1)...cend].split("|").map(&:strip)
+          tb = dtd_peek_byte
+          if tb == 40 # '(' Enumeration
+            @pos += 1
             atype = XML::AttributeDecl::ENUMERATION
-            bpos = cend + 1
+            dtd_skip_ws(dtd, allow_pe: true)
+            tok = dtd_scan_nmtoken(dtd)
+            unless tok
+              record_error("NmToken expected in ATTLIST enumeration")
+              gt = @str.byteindex(">", @pos)
+              @pos = gt ? gt + 1 : @len
+              break
+            end
+            enum << tok
+            while true
+              dtd_skip_ws(dtd, allow_pe: true)
+              eb = dtd_peek_byte
+              if eb == 124 # '|'
+                @pos += 1
+                dtd_skip_ws(dtd, allow_pe: true)
+                tok = dtd_scan_nmtoken(dtd)
+                unless tok
+                  record_error("NmToken expected in ATTLIST enumeration")
+                  break
+                end
+                enum << tok
+              elsif eb == 41 # ')'
+                @pos += 1
+                break
+              else
+                record_error("')' required to finish ATTLIST enumeration")
+                break
+              end
+            end
           else
-            tstart = bpos
-            bpos += 1 while bpos < blen && body[bpos] !~ /\s/
-            tname = body[tstart...bpos]
-            atype = XML::AttributeDecl::TYPE_MAP.fetch(tname, XML::AttributeDecl::CDATA)
+            tname = dtd_scan_name(dtd, allow_pe: true)
             if tname == "NOTATION"
-              bpos += 1 while bpos < blen && body[bpos] =~ /\s/
-              if body[bpos] == "("
-                cend = body.index(")", bpos)
-                if cend
-                  enum = body[(bpos + 1)...cend].split("|").map(&:strip)
-                  bpos = cend + 1
+              atype = XML::AttributeDecl::NOTATION
+              unless dtd_skip_ws(dtd, allow_pe: true)
+                record_error("Space required after 'NOTATION'")
+              end
+              unless dtd_peek_byte == 40 # '('
+                record_error("'(' required to start ATTLIST enumeration")
+                gt = @str.byteindex(">", @pos)
+                @pos = gt ? gt + 1 : @len
+                break
+              end
+              @pos += 1
+              dtd_skip_ws(dtd, allow_pe: true)
+              ntok = dtd_scan_name(dtd, allow_pe: true)
+              unless ntok
+                record_error("NOTATION: Name expected here")
+                gt = @str.byteindex(">", @pos)
+                @pos = gt ? gt + 1 : @len
+                break
+              end
+              enum << ntok
+              while true
+                dtd_skip_ws(dtd, allow_pe: true)
+                eb = dtd_peek_byte
+                if eb == 124 # '|'
+                  @pos += 1
+                  dtd_skip_ws(dtd, allow_pe: true)
+                  ntok = dtd_scan_name(dtd, allow_pe: true)
+                  unless ntok
+                    record_error("NOTATION: Name expected here")
+                    break
+                  end
+                  enum << ntok
+                elsif eb == 41 # ')'
+                  @pos += 1
+                  break
+                else
+                  record_error("')' required to finish ATTLIST enumeration")
+                  break
                 end
               end
+            elsif tname && XML::AttributeDecl::TYPE_MAP.key?(tname)
+              atype = XML::AttributeDecl::TYPE_MAP[tname]
+            else
+              record_error("'(' required to start ATTLIST enumeration")
+              gt = @str.byteindex(">", @pos)
+              @pos = gt ? gt + 1 : @len
+              break
             end
           end
 
-          bpos += 1 while bpos < blen && body[bpos] =~ /\s/
-          break if bpos >= blen
+          unless dtd_skip_ws(dtd, allow_pe: true)
+            record_error("Space required after the attribute type")
+          end
 
-          # Default declaration
+          # DefaultDecl
           default_val = nil
-          if body[bpos] == "#"
-            dstart = bpos
-            bpos += 1 while bpos < blen && body[bpos] !~ /\s/
-            kw = body[dstart...bpos]
-            if kw == "#FIXED"
-              bpos += 1 while bpos < blen && body[bpos] =~ /\s/
-              if bpos < blen && (body[bpos] == '"' || body[bpos] == "'")
-                q = body[bpos]
-                qend = body.index(q, bpos + 1)
-                if qend
-                  default_val = body[(bpos + 1)...qend]
-                  bpos = qend + 1
-                end
+          default_decl_type = :none
+          db = dtd_peek_byte
+          if db == 35 # '#'
+            @pos += 1
+            kw = dtd_scan_name(dtd, allow_pe: false)
+            if kw == "REQUIRED"
+              default_decl_type = :required
+            elsif kw == "IMPLIED"
+              default_decl_type = :implied
+            elsif kw == "FIXED"
+              default_decl_type = :fixed
+              unless dtd_skip_ws(dtd, allow_pe: true)
+                record_error("Space required after '#FIXED'")
               end
+              raw_def = scan_quoted_string_strict("AttValue: \" or ' expected")
+              default_val = normalize_dtd_attr_default(raw_def, atype) if raw_def
+            else
+              record_error("AttValue: \" or ' expected")
+              gt = @str.byteindex(">", @pos)
+              @pos = gt ? gt + 1 : @len
+              break
             end
-          elsif body[bpos] == '"' || body[bpos] == "'"
-            q = body[bpos]
-            qend = body.index(q, bpos + 1)
-            if qend
-              default_val = body[(bpos + 1)...qend]
-              bpos = qend + 1
-            end
+          elsif db == 34 || db == 39 # '"' or "'"
+            default_decl_type = :default
+            raw_def = scan_quoted_string_strict("AttValue: \" or ' expected")
+            default_val = normalize_dtd_attr_default(raw_def, atype) if raw_def
+          else
+            record_error("AttValue: \" or ' expected")
+            gt = @str.byteindex(">", @pos)
+            @pos = gt ? gt + 1 : @len
+            break
           end
 
-          decl = XML::AttributeDecl._fast_new(@doc, aname, atype, default_val, enum, elem_name, raw_decl)
+          # XML 1.0 §3.3 / libxml2: first declaration for an attribute of a given element wins.
+          next if dtd._has_attr_decl?(elem_name, aname)
+
+          decl = XML::AttributeDecl._fast_new(@doc, aname, atype, default_val, enum, elem_name, nil, default_decl_type)
           dtd._register_attribute(decl)
+          @has_dtd_attrs = true
           dtd._append_child_fast(decl)
-          if (ed = dtd.elements[elem_name])
+          if (ed = dtd._element_decl(elem_name))
             ed._add_attr_decl(decl)
           end
         end
       end
 
+      def normalize_dtd_attr_default(val, atype)
+        if val.byteindex("<")
+          record_error("Unescaped '<' not allowed in attributes values")
+        end
+        if val.byteindex("\r") || val.byteindex("\n") || val.byteindex("\t")
+          val = val.gsub("\r\n", " ")
+          val.tr!("\r\n\t", "   ")
+        end
+        if val.byteindex("&")
+          val = self.class._decode_entities_into(val, @doc, true, entity_error_callback, 0, active_entities_map, entity_stats_pair, @huge, @has_unloaded_ext_dtd, true)
+        end
+        if atype != XML::AttributeDecl::CDATA
+          val = collapse_xml_spaces(val)
+        end
+        val
+      end
+
       def parse_notation_decl(dtd)
-        @pos += 11 # skip "<!NOTATION "
-        skip_ws
-        name = scan_name
-        skip_ws
+        decl_depth = @dtd_inputs ? @dtd_inputs.length : 0
+        @pos += 10 # skip "<!NOTATION"
+        unless dtd_skip_ws(dtd, allow_pe: true)
+          record_error("Space required after 'NOTATION'")
+        end
+        name = dtd_scan_name(dtd, allow_pe: true)
+        unless name
+          record_error("Name expected in NOTATION declaration")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+          return
+        end
+        if name.byteindex(":")
+          record_error("colons are forbidden from notation names '#{name}'", level: 2, domain: 3)
+        end
+        unless dtd_skip_ws(dtd, allow_pe: true)
+          record_error("Space required after '#{name}'")
+        end
+
         pub_id = nil
         sys_id = nil
-        if @pos + 6 <= @len && @str.byteslice(@pos, 6) == "PUBLIC"
+        if dtd_match_keyword?("PUBLIC")
           @pos += 6
-          skip_ws
-          pub_id = scan_quoted_string
-          skip_ws
-          sys_id = scan_quoted_string
-        elsif @pos + 6 <= @len && @str.byteslice(@pos, 6) == "SYSTEM"
+          unless dtd_skip_ws(dtd, allow_pe: true)
+            record_error("Space required after 'PUBLIC'")
+          end
+          pub_id = scan_pubid_literal
+          had_ws_pub = dtd_skip_ws(dtd, allow_pe: true)
+          nb = dtd_peek_byte
+          if nb == 34 || nb == 39 # optional SystemLiteral in NOTATION PUBLIC
+            record_error("Space required after the Public Identifier") unless had_ws_pub
+            sys_id = scan_system_literal(forbid_fragment: false)
+          end
+        elsif dtd_match_keyword?("SYSTEM")
           @pos += 6
-          skip_ws
-          sys_id = scan_quoted_string
+          unless dtd_skip_ws(dtd, allow_pe: true)
+            record_error("Space required after 'SYSTEM'")
+          end
+          sys_id = scan_system_literal(forbid_fragment: false)
+        else
+          record_error("SAX.xmlSAX2NotationDecl(#{name}) externalID or PublicID missing")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+          return
         end
-        gt = @str.byteindex(">", @pos)
-        @pos = gt ? gt + 1 : @len
-        dtd._register_notation(XML::Notation.new(name, pub_id, sys_id)) if name
+
+        dtd_skip_ws(dtd, allow_pe: true)
+        if dtd_peek_byte == 62 # '>'
+          @pos += 1
+          end_depth = @dtd_inputs ? @dtd_inputs.length : 0
+          if end_depth < decl_depth
+            record_error("Notation declaration doesn't start and stop in the same entity", level: 3)
+          elsif @dtdvalid && end_depth != decl_depth
+            record_error("Notation declaration doesn't start and stop in the same entity", level: 2, code: 531, domain: 23)
+          end
+        else
+          record_error("'>' required to close NOTATION declaration")
+          gt = @str.byteindex(">", @pos)
+          @pos = gt ? gt + 1 : @len
+        end
+        dtd._register_notation(XML::Notation.new(name, pub_id, sys_id))
       end
 
       def record_error(message, level: 3, code: 1, domain: 1)
@@ -2618,7 +4448,7 @@ module Nokogiri
           column: col,
         )
         @doc.errors << err
-        raise err if level >= 2 && !@recover
+        raise err if level >= 3 && !@recover
       end
     end
   end

@@ -12,6 +12,10 @@ module Nokogiri
       max_errors: DEFAULT_MAX_ERRORS,
       max_tree_depth: DEFAULT_MAX_TREE_DEPTH,
       parse_noscript_content_as_text: false)
+      if string && string.getbyte(0) == 0xEF && string.bytesize >= 3 &&
+          string.getbyte(1) == 0xBB && string.getbyte(2) == 0xBF
+        string = string.byteslice(3, string.bytesize - 3)
+      end
       Nokogiri::Pure::Html5::TreeBuilder._parse_document_fast(
         string,
         url,
@@ -28,6 +32,10 @@ module Nokogiri
       max_errors: DEFAULT_MAX_ERRORS,
       max_tree_depth: DEFAULT_MAX_TREE_DEPTH,
       parse_noscript_content_as_text: false)
+      if string && string.getbyte(0) == 0xEF && string.bytesize >= 3 &&
+          string.getbyte(1) == 0xBB && string.getbyte(2) == 0xBF
+        string = string.byteslice(3, string.bytesize - 3)
+      end
       Nokogiri::Pure::Html5::TreeBuilder._parse_fragment_fast(
         fragment,
         string,

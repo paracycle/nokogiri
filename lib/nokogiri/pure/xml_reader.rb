@@ -126,9 +126,12 @@ module Nokogiri
         @base_depths       = []
         @cur_base          = nil
 
-        # DTD entities
+        # DTD entities & attlist metadata
         @entities             = nil
+        @param_entities       = nil
         @ext_entities         = nil
+        @attlist_non_cdata    = nil
+        @default_xmlns        = nil
         @ext_entity_depth     = 0
         @has_unloaded_ext_dtd = false
 
@@ -751,12 +754,12 @@ module Nokogiri
             @val_str     = nil
 
             if has_amp
-              if @ext_entities && splice_external_entity_in_text(pos, text_end)
+              if @ext_entities && (@options & XML::ParseOptions::NOENT) != 0 && splice_external_entity_in_text(pos, text_end)
                 str = @str
                 len = @len
                 next
               end
-              if (@entities && (@options & XML::ParseOptions::NOENT) == 0) && emit_internal_entity_ref_in_text(pos, text_end)
+              if ((@entities || @ext_entities) && (@options & XML::ParseOptions::NOENT) == 0) && emit_internal_entity_ref_in_text(pos, text_end)
                 return self
               end
               if @has_unloaded_ext_dtd && emit_unloaded_entity_ref_in_text(pos, text_end)
@@ -894,6 +897,10 @@ module Nokogiri
         elsif b0 == 0 && b1 == 0 && blen >= 4 && bytes.getbyte(2) == 0xFE && bytes.getbyte(3) == 0xFF
           bom_enc = Encoding::UTF_32BE
           bom_skip = 4
+        elsif b0 == 0x3C && b1 == 0x00
+          bom_enc = Encoding::UTF_16LE
+        elsif b0 == 0x00 && b1 == 0x3C
+          bom_enc = Encoding::UTF_16BE
         end
 
         work = bom_skip > 0 ? bytes.byteslice(bom_skip, blen - bom_skip) : bytes
@@ -1166,6 +1173,16 @@ module Nokogiri
           b = str.getbyte(i)
           if quote != 0
             quote = 0 if b == quote
+          elsif in_subset && b == 60 && i + 3 < len && str.getbyte(i + 1) == 33 && str.getbyte(i + 2) == 45 && str.getbyte(i + 3) == 45
+            close = str.byteindex("-->", i + 4)
+            return false unless close
+            i = close + 3
+            next
+          elsif in_subset && b == 60 && i + 1 < len && str.getbyte(i + 1) == 63
+            close = str.byteindex("?>", i + 2)
+            return false unless close
+            i = close + 2
+            next
           elsif b == 34 || b == 39
             quote = b
           elsif in_subset
@@ -1215,7 +1232,7 @@ module Nokogiri
         end
 
         # Instant fast path for attribute-less start tags like <name>, <email>, <items>, <title>, <quantity> (~50% of all tags!)
-        if pos < len && str.getbyte(pos) == 62 # '>'
+        if @default_xmlns.nil? && pos < len && str.getbyte(pos) == 62 # '>'
           qname = if ascii && nl <= 8
             @name_pool[key1] || (@name_pool[key1] = -str.byteslice(ns, nl))
           else
@@ -1243,6 +1260,8 @@ module Nokogiri
         has_any_attr = false
         self_closing = false
         scope_pushed = false
+        first_xmlns_key = nil
+        seen_xmlns_map = nil
 
         while pos < len
           b = str.getbyte(pos)
@@ -1322,6 +1341,16 @@ module Nokogiri
 
           # Inline check for 'xml' (120, 109, 108) so xlink:href NEVER calls handle_xml_attr!
           if anl >= 5 && str.getbyte(ans) == 120 && str.getbyte(ans + 1) == 109 && str.getbyte(ans + 2) == 108
+            if str.getbyte(ans + 3) == 110 && str.getbyte(ans + 4) == 115 && (anl == 5 || str.getbyte(ans + 5) == 58)
+              xkey = intern_slice(str, ans, anl)
+              if first_xmlns_key.nil?
+                first_xmlns_key = xkey
+              elsif first_xmlns_key == xkey || (seen_xmlns_map && seen_xmlns_map[xkey])
+                raise_syntax_error("Attribute #{xkey} redefined")
+              else
+                (seen_xmlns_map ||= { first_xmlns_key => true })[xkey] = true
+              end
+            end
             if handle_xml_attr(str, ans, anl, vs, qend, new_depth)
               scope_pushed = true
             end
@@ -1334,13 +1363,40 @@ module Nokogiri
           raise_syntax_error("Couldn't find end of Start Tag")
         end
 
-        @scope_top_depth = new_depth if scope_pushed
-
         qname = if ascii && nl <= 8
           @name_pool[key1] || (@name_pool[key1] = -str.byteslice(ns, nl))
         else
           intern_slice_long(str, ns, nl)
         end
+
+        if @default_xmlns && (dlist = @default_xmlns[qname])
+          di = 0
+          while di < dlist.length
+            dkey = dlist[di]
+            dval = dlist[di + 1]
+            already = (first_xmlns_key == dkey) || (seen_xmlns_map && seen_xmlns_map[dkey])
+            unless already
+              if dkey == "xmlns"
+                @ns_prefixes << nil
+                @ns_uris     << dval
+                @ns_depths   << new_depth
+                @default_ns_uri = dval.empty? ? nil : dval
+                scope_pushed = true
+                has_any_attr = true
+              elsif dkey.start_with?("xmlns:")
+                pref = -dkey.byteslice(6, dkey.bytesize - 6)
+                @ns_prefixes << pref
+                @ns_uris     << dval
+                @ns_depths   << new_depth
+                scope_pushed = true
+                has_any_attr = true
+              end
+            end
+            di += 2
+          end
+        end
+
+        @scope_top_depth = new_depth if scope_pushed
 
         @pos               = pos
         @tok_end           = pos
@@ -1386,8 +1442,11 @@ module Nokogiri
             @default_ns_uri = val.empty? ? nil : val
             return true
           elsif str.getbyte(ans + 5) == 58 # 'xmlns:'
+            return false if anl == 6 # malformed "xmlns:"
             pref = -str.byteslice(ans + 6, anl - 6)
             val = normalize_attr_span_slow(str, vs, qend)
+            return false if pref == "xml" && val != XML_NS_URI
+            return false if pref == "xmlns" || val.empty?
             @ns_prefixes << pref
             @ns_uris     << val
             @ns_depths   << new_depth
@@ -1629,8 +1688,22 @@ module Nokogiri
           elsif in_subset
             if b == 93
               in_subset = false
-            elsif b == 60 && pos + 9 < len && str.byteslice(pos, 9) == "<!ENTITY "
+            elsif b == 60 && pos + 3 < len && str.getbyte(pos + 1) == 33 && str.getbyte(pos + 2) == 45 && str.getbyte(pos + 3) == 45 # '<!--'
+              close = str.byteindex("-->", pos + 4)
+              pos = close ? close + 3 : len
+              next
+            elsif b == 60 && pos + 1 < len && str.getbyte(pos + 1) == 63 # '<?'
+              close = str.byteindex("?>", pos + 2)
+              pos = close ? close + 2 : len
+              next
+            elsif b == 60 && pos + 9 < len && str.byteslice(pos, 8) == "<!ENTITY" && (table[str.getbyte(pos + 8)] & MASK_WS) != 0
               pos = parse_dtd_entity(str, pos + 9, len, nil)
+              next
+            elsif b == 60 && pos + 10 < len && str.byteslice(pos, 9) == "<!ATTLIST" && (table[str.getbyte(pos + 9)] & MASK_WS) != 0
+              pos = parse_dtd_attlist(str, pos + 10, len)
+              next
+            elsif b == 37 # '%' PE reference in internal subset
+              pos = expand_reader_pe(str, pos + 1, len)
               next
             end
           elsif b == 91
@@ -1763,14 +1836,15 @@ module Nokogiri
         str = @str
         amp = @next_amp
         entities = @entities
+        ext_entities = @ext_entities
         while amp && amp < text_end
           semi = str.byteindex(";", amp + 1)
-          if semi && semi < text_end && semi - amp <= 64
+          if semi && semi < text_end && semi > amp + 1
             ref_start = amp + 1
             ref_len = semi - ref_start
-            if ref_len > 0 && str.getbyte(ref_start) != 35 # '#'
+            if str.getbyte(ref_start) != 35 # '#'
               ename = str.byteslice(ref_start, ref_len)
-              if entities.key?(ename)
+              if (entities && entities.key?(ename)) || (ext_entities && ext_entities.key?(ename))
                 if amp > pos
                   @pos = amp
                   @val_len = amp - pos
@@ -1856,12 +1930,23 @@ module Nokogiri
         while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
           pos += 1
         end
-        if ename && !is_param && pos < len
+        if ename && is_param && pos < len
           q = str.getbyte(pos)
           if q == 34 || q == 39
             qend = str.byteindex(q == 34 ? '"' : "'", pos + 1)
             if qend
-              (@entities ||= {})[ename] ||= str.byteslice(pos + 1, qend - pos - 1)
+              raw_v = str.byteslice(pos + 1, qend - pos - 1)
+              (@param_entities ||= {})[ename] ||= XmlParser._expand_entity_value_charrefs(raw_v)
+              pos = qend + 1
+            end
+          end
+        elsif ename && !is_param && pos < len
+          q = str.getbyte(pos)
+          if q == 34 || q == 39
+            qend = str.byteindex(q == 34 ? '"' : "'", pos + 1)
+            if qend
+              raw_v = str.byteslice(pos + 1, qend - pos - 1)
+              (@entities ||= {})[ename] ||= XmlParser._expand_entity_value_charrefs(raw_v)
               pos = qend + 1
             end
           elsif pos + 6 < len && str.byteslice(pos, 6) == "SYSTEM"
@@ -1902,6 +1987,141 @@ module Nokogiri
             end
           end
         end
+        gt = str.byteindex(">", pos)
+        gt ? gt + 1 : len
+      end
+
+      def expand_reader_pe(str, pos, len, depth = 0)
+        table = CHAR_CLASS
+        ns = pos
+        while pos < len && (table[str.getbyte(pos)] & MASK_NAME_CHAR) != 0
+          pos += 1
+        end
+        ename = pos > ns ? str.byteslice(ns, pos - ns) : nil
+        pos += 1 if pos < len && str.getbyte(pos) == 59 # ';'
+        if ename && @param_entities && (pe_val = @param_entities[ename]) && depth < 40
+          parse_dtd_fragment_str(pe_val, depth + 1)
+        end
+        pos
+      end
+
+      def parse_dtd_fragment_str(fstr, depth)
+        flen = fstr.bytesize
+        table = CHAR_CLASS
+        p = 0
+        while p < flen
+          b = fstr.getbyte(p)
+          if b == 60 && p + 3 < flen && fstr.byteslice(p, 4) == "<!--"
+            c = fstr.byteindex("-->", p + 4)
+            p = c ? c + 3 : flen
+          elsif b == 60 && p + 9 < flen && fstr.byteslice(p, 8) == "<!ENTITY" && (table[fstr.getbyte(p + 8)] & MASK_WS) != 0
+            p = parse_dtd_entity(fstr, p + 9, flen, nil)
+          elsif b == 60 && p + 10 < flen && fstr.byteslice(p, 9) == "<!ATTLIST" && (table[fstr.getbyte(p + 9)] & MASK_WS) != 0
+            p = parse_dtd_attlist(fstr, p + 10, flen)
+          elsif b == 37
+            p = expand_reader_pe(fstr, p + 1, flen, depth)
+          else
+            p += 1
+          end
+        end
+      end
+
+      def parse_dtd_attlist(str, pos, len)
+        table = CHAR_CLASS
+        while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
+          pos += 1
+        end
+        ens = pos
+        while pos < len && (table[str.getbyte(pos)] & MASK_NAME_CHAR) != 0
+          pos += 1
+        end
+        elem_name = pos > ens ? str.byteslice(ens, pos - ens) : nil
+        return (str.byteindex(">", pos) || (len - 1)) + 1 unless elem_name
+
+        while pos < len
+          while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
+            pos += 1
+          end
+          break if pos >= len
+          if str.getbyte(pos) == 62 # '>'
+            return pos + 1
+          end
+
+          ans = pos
+          while pos < len && (table[str.getbyte(pos)] & MASK_NAME_CHAR) != 0
+            pos += 1
+          end
+          aname = pos > ans ? str.byteslice(ans, pos - ans) : nil
+          break unless aname
+          while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
+            pos += 1
+          end
+          break if pos >= len
+
+          is_non_cdata = false
+          if str.getbyte(pos) == 40 # '('
+            is_non_cdata = true
+            rp = str.byteindex(")", pos)
+            pos = rp ? rp + 1 : len
+          else
+            ts = pos
+            while pos < len && (table[str.getbyte(pos)] & MASK_NAME_CHAR) != 0
+              pos += 1
+            end
+            tname = str.byteslice(ts, pos - ts)
+            is_non_cdata = (tname != "CDATA")
+            while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
+              pos += 1
+            end
+            if tname == "NOTATION" && pos < len && str.getbyte(pos) == 40
+              rp = str.byteindex(")", pos)
+              pos = rp ? rp + 1 : len
+            end
+          end
+
+          if is_non_cdata
+            ((@attlist_non_cdata ||= {})[elem_name] ||= {})[aname] = true
+          end
+
+          while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
+            pos += 1
+          end
+          break if pos >= len
+
+          def_val = nil
+          if str.getbyte(pos) == 35 # '#'
+            pos += 1
+            ks = pos
+            while pos < len && (table[str.getbyte(pos)] & MASK_NAME_CHAR) != 0
+              pos += 1
+            end
+            kw = str.byteslice(ks, pos - ks)
+            if kw == "FIXED"
+              while pos < len && (table[str.getbyte(pos)] & MASK_WS) != 0
+                pos += 1
+              end
+              if pos < len && ((q = str.getbyte(pos)) == 34 || q == 39)
+                qend = str.byteindex(q == 34 ? '"' : "'", pos + 1)
+                if qend
+                  def_val = str.byteslice(pos + 1, qend - pos - 1)
+                  pos = qend + 1
+                end
+              end
+            end
+          elsif (q = str.getbyte(pos)) == 34 || q == 39
+            qend = str.byteindex(q == 34 ? '"' : "'", pos + 1)
+            if qend
+              def_val = str.byteslice(pos + 1, qend - pos - 1)
+              pos = qend + 1
+            end
+          end
+
+          if def_val && (aname == "xmlns" || aname.start_with?("xmlns:"))
+            dlist = ((@default_xmlns ||= {})[elem_name] ||= [])
+            dlist << aname << def_val
+          end
+        end
+
         gt = str.byteindex(">", pos)
         gt ? gt + 1 : len
       end
@@ -2011,24 +2231,49 @@ module Nokogiri
         qn = name
         colon = @name_colon
         if colon >= 0
-          pair = @qname_split[qn]
-          if pair
-            @prefix_str = pair[0]
-            @local_str  = pair[1]
+          if colon == 0 || colon + 1 >= qn.bytesize || qn.byteindex(":", colon + 1)
+            @prefix_str = nil
+            @local_str  = qn
+            @ns_uri_str = nil
           else
-            prefix = -qn.byteslice(0, colon)
-            local = -qn.byteslice(colon + 1, qn.bytesize - colon - 1)
-            @qname_split[qn] = [prefix, local]
-            @prefix_str = prefix
-            @local_str  = local
+            pair = @qname_split[qn]
+            if pair
+              prefix = pair[0]
+              local  = pair[1]
+            else
+              prefix = -qn.byteslice(0, colon)
+              local = -qn.byteslice(colon + 1, qn.bytesize - colon - 1)
+              @qname_split[qn] = [prefix, local]
+            end
+            uri = lookup_ns_uri(prefix)
+            if uri
+              @prefix_str = prefix
+              @local_str  = local
+              @ns_uri_str = uri
+            else
+              @prefix_str = nil
+              @local_str  = qn
+              @ns_uri_str = nil
+            end
           end
-          @ns_uri_str = lookup_ns_uri(@prefix_str)
         else
           @prefix_str = nil
           @local_str  = qn
           @ns_uri_str = @default_ns_uri
         end
         @ns_resolved = true
+      end
+
+      def collapse_reader_spaces(val)
+        len = val.bytesize
+        return val if len == 0
+        s = 0
+        s += 1 while s < len && val.getbyte(s) == 32
+        e = len
+        e -= 1 while e > s && val.getbyte(e - 1) == 32
+        sub = (s == 0 && e == len) ? val : val.byteslice(s, e - s)
+        return sub unless sub.byteindex("  ")
+        sub.gsub(/ {2,}/, " ")
       end
 
       def ensure_attrs_parsed
@@ -2040,6 +2285,8 @@ module Nokogiri
         aend = @attr_end
         table = CHAR_CLASS
         atbl = ATTR_SPECIAL_BYTE
+        non_cdata_map = @attlist_non_cdata ? @attlist_non_cdata[name] : nil
+        seen_ns_keys = nil
 
         while pos < aend
           while pos < aend && (table[src.getbyte(pos)] & MASK_WS) != 0
@@ -2061,7 +2308,7 @@ module Nokogiri
           is_ns = (key.getbyte(0) == 120 && key.bytesize >= 5 &&
             key.getbyte(1) == 109 && key.getbyte(2) == 108 &&
             key.getbyte(3) == 110 && key.getbyte(4) == 115 &&
-            (key.bytesize == 5 || key.getbyte(5) == 58))
+            (key.bytesize == 5 || (key.bytesize > 6 && key.getbyte(5) == 58)))
 
           while pos < aend && (table[src.getbyte(pos)] & MASK_WS) != 0
             pos += 1
@@ -2085,8 +2332,20 @@ module Nokogiri
               pos += 1
             end
             break if pos >= aend
-            val = has_special ? normalize_attr_span_slow(src, vs, pos) : src.byteslice(vs, pos - vs)
-            if !is_ns && colon >= 0
+            is_nc = non_cdata_map && non_cdata_map[key]
+            val = if has_special
+              normalize_attr_span_slow(src, vs, pos, is_nc)
+            else
+              v = src.byteslice(vs, pos - vs)
+              is_nc ? collapse_reader_spaces(v) : v
+            end
+            if is_ns
+              if key == "xmlns:xml" && val != XML_NS_URI
+                pos += 1
+                next
+              end
+              (seen_ns_keys ||= {})[key] = true
+            elsif colon >= 0 && colon > 0 && colon + 1 < nl && !key.byteindex(":", colon + 1)
               uri = lookup_ns_uri(-src.byteslice(ns, colon))
               if uri && !uri.empty?
                 local_key = -src.byteslice(ns + colon + 1, nl - colon - 1)
@@ -2096,6 +2355,18 @@ module Nokogiri
             pos += 1
           else
             break
+          end
+        end
+
+        if @default_xmlns && (dlist = @default_xmlns[name])
+          di = 0
+          while di < dlist.length
+            dkey = dlist[di]
+            dval = dlist[di + 1]
+            unless seen_ns_keys && seen_ns_keys[dkey]
+              out << dkey << dval << true << dkey
+            end
+            di += 2
           end
         end
 
@@ -2182,7 +2453,7 @@ module Nokogiri
         h
       end
 
-      def normalize_attr_span_slow(src, vs, qend)
+      def normalize_attr_span_slow(src, vs, qend, non_cdata = false)
         return +"" if qend <= vs
 
         val = src.byteslice(vs, qend - vs)
@@ -2191,9 +2462,26 @@ module Nokogiri
           val.tr!("\r\n\t", "   ")
         end
         if val.byteindex("&")
-          val = decode_entities_span_strict(val, 0, val.bytesize, 0)
+          if non_cdata && (@options & XML::ParseOptions::NOENT) == 0 && @entities && reader_has_custom_entity?(val)
+            val = collapse_reader_spaces(val)
+            return decode_entities_span_strict(val, 0, val.bytesize, 0, true)
+          end
+          val = decode_entities_span_strict(val, 0, val.bytesize, 0, true)
         end
-        val
+        non_cdata ? collapse_reader_spaces(val) : val
+      end
+
+      def reader_has_custom_entity?(val)
+        amp = val.byteindex("&")
+        while amp
+          semi = val.byteindex(";", amp + 1)
+          if semi && semi > amp + 1 && val.getbyte(amp + 1) != 35
+            ename = val.byteslice(amp + 1, semi - amp - 1)
+            return true if !PREDEFINED.key?(ename) && @entities.key?(ename)
+          end
+          amp = val.byteindex("&", amp + 1)
+        end
+        false
       end
 
       # Single-allocation text entity & CR decoder directly over @str[@val_start, @val_len]!
@@ -2202,14 +2490,14 @@ module Nokogiri
           s = @str.byteslice(@val_start, @val_len)
           s.gsub!("\r\n", "\n")
           s.tr!("\r", "\n") if s.byteindex("\r")
-          @val_has_amp ? decode_entities_span_strict(s, 0, s.bytesize, 0) : s
+          @val_has_amp ? decode_entities_span_strict(s, 0, s.bytesize, 0, false) : s
         else
-          decode_entities_span_strict(@str, @val_start, @val_start + @val_len, 0)
+          decode_entities_span_strict(@str, @val_start, @val_start + @val_len, 0, false)
         end
       end
 
       # Zero-kwargs, single-output-String strict entity decoder!
-      def decode_entities_span_strict(str, pos, end_pos, depth)
+      def decode_entities_span_strict(str, pos, end_pos, depth, in_attr = false)
         amp = str.byteindex("&", pos)
         if !amp || amp >= end_pos
           return str.byteslice(pos, end_pos - pos)
@@ -2222,7 +2510,7 @@ module Nokogiri
           out << str.byteslice(pos, amp - pos) if amp > pos
 
           semi = str.byteindex(";", amp + 1)
-          unless semi && semi < end_pos && semi - amp <= 64
+          unless semi && semi < end_pos && semi > amp + 1
             raise_syntax_error("xmlParseEntityRef: no name")
           end
 
@@ -2245,7 +2533,7 @@ module Nokogiri
             elsif b0 == 103
               out << ">"
             else
-              decode_named_entity_strict(out, str.byteslice(ref_start, ref_len), entities, depth)
+              decode_named_entity_strict(out, str.byteslice(ref_start, ref_len), entities, depth, in_attr)
             end
           elsif ref_len == 4
             b0 = str.getbyte(ref_start)
@@ -2254,10 +2542,10 @@ module Nokogiri
             elsif b0 == 97 && str.getbyte(ref_start + 1) == 112 && str.getbyte(ref_start + 2) == 111 && str.getbyte(ref_start + 3) == 115
               out << "'"
             else
-              decode_named_entity_strict(out, str.byteslice(ref_start, ref_len), entities, depth)
+              decode_named_entity_strict(out, str.byteslice(ref_start, ref_len), entities, depth, in_attr)
             end
           else
-            decode_named_entity_strict(out, str.byteslice(ref_start, ref_len), entities, depth)
+            decode_named_entity_strict(out, str.byteslice(ref_start, ref_len), entities, depth, in_attr)
           end
 
           pos = semi + 1
@@ -2268,15 +2556,20 @@ module Nokogiri
         out
       end
 
-      def decode_named_entity_strict(out, ename, entities, depth)
+      def decode_named_entity_strict(out, ename, entities, depth, in_attr = false)
         if entities && (ev = entities[ename])
           if depth < 40
-            out << (ev.byteindex("&") ? decode_entities_span_strict(ev, 0, ev.bytesize, depth + 1) : ev)
+            expanded = ev.byteindex("&") ? decode_entities_span_strict(ev, 0, ev.bytesize, depth + 1, in_attr) : ev
+            if in_attr && (expanded.byteindex("\r") || expanded.byteindex("\n") || expanded.byteindex("\t"))
+              expanded = expanded.tr("\r\n\t", "   ")
+            end
+            out << expanded
           else
             raise_syntax_error("Detected an entity reference loop")
           end
         elsif @ext_entities && @ext_entities.key?(ename)
-          # Declared external entity without NOENT (or blocked by NONET): do not raise undefined-entity error
+          nil
+        elsif @has_unloaded_ext_dtd
           nil
         else
           raise_syntax_error("Entity '#{ename}' not defined")

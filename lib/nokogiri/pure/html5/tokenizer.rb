@@ -96,6 +96,13 @@ module Nokogiri
           tbl.freeze
         end
 
+        # Additional WHATWG tokenizer error messages beyond TokenizerHelpers::ERROR_MESSAGES
+        EXTRA_ERROR_MESSAGES = {
+          "abrupt-doctype-public-identifier" => "Abrupt doctype public identifier.",
+          "abrupt-doctype-system-identifier" => "Abrupt doctype system identifier.",
+          "unexpected-equals-sign-before-attribute-name" => "Unexpected '=' before an attribute name.",
+        }.freeze
+
         attr_accessor :state
 
         def initialize(input, tree_builder, max_attributes = 400, recording_errors = false)
@@ -145,9 +152,6 @@ module Nokogiri
           @tok_charref_return_state = STATE_DATA
           @tok_script_double_escaped = false
           @tok_done = false
-          if @len >= 3 && @input.getbyte(0) == 0xEF && @input.getbyte(1) == 0xBB && @input.getbyte(2) == 0xBF
-            @pos = 3
-          end
         end
 
         def stop!
@@ -481,10 +485,12 @@ module Nokogiri
           if @pos < @len
             byte = @input.getbyte(@pos)
             if byte == 0
-              tokenizer_error("unexpected-null-character")
-              @tok_cdata << "\uFFFD"
+              emit_cdata
+              @tree_builder.on_null_char(@line, @col)
               @pos += 1
               @col += 1
+              @tok_cdata_line = @line
+              @tok_cdata_col = @col
             elsif byte == 13
               @pos += 1
               @pos += 1 if @pos < @len && @input.getbyte(@pos) == 10
@@ -1011,6 +1017,8 @@ module Nokogiri
               else
                 if byte == 34 || byte == 39 || byte == 60
                   tokenizer_error("unexpected-character-in-attribute-name")
+                elsif byte == 61
+                  tokenizer_error("unexpected-equals-sign-before-attribute-name")
                 end
                 add_attribute_name_byte(byte)
               end
@@ -1080,6 +1088,9 @@ module Nokogiri
                 tokenizer_error("unexpected-null-character")
                 append_attr_replacement
               else
+                if byte == 34 || byte == 39 || byte == 60
+                  tokenizer_error("unexpected-character-in-attribute-name")
+                end
                 add_attribute_name_byte(byte)
               end
               consume_byte
@@ -1238,7 +1249,7 @@ module Nokogiri
             @state = STATE_COMMENT_START
           elsif ascii_word_at?("DOCTYPE", @pos)
             advance_ascii_word("DOCTYPE")
-            @tok_doctype_name = String.new("", capacity: 16, encoding: Encoding::UTF_8)
+            @tok_doctype_name = nil
             @tok_doctype_public_id = nil
             @tok_doctype_system_id = nil
             @tok_doctype_force_quirks = false
@@ -1313,6 +1324,9 @@ module Nokogiri
               @state = STATE_COMMENT
             end
             return
+          elsif @state >= STATE_COMMENT_LESS_THAN_SIGN && @state <= STATE_COMMENT_LESS_THAN_SIGN_BANG_DASH_DASH
+            state_comment_less_than
+            return
           elsif @state == STATE_COMMENT_END_DASH
             if @pos >= @len
               tokenizer_error("eof-in-comment")
@@ -1345,6 +1359,10 @@ module Nokogiri
               tokenizer_error("incorrectly-closed-comment")
               consume_byte
               emit_comment
+            elsif @pos < @len && @input.getbyte(@pos) == 45
+              @tok_comment << "--!"
+              consume_byte
+              @state = STATE_COMMENT_END_DASH
             else
               @tok_comment << "--!"
               @state = STATE_COMMENT
@@ -1371,11 +1389,6 @@ module Nokogiri
           elsif starts_with_at?("--->", @pos)
             @tok_comment << "-"
             consume_byte
-          elsif starts_with_at?("<!--", @pos)
-            tokenizer_error("nested-comment")
-            @tok_comment << "<!--"
-            advance_range(@pos, @pos + 4)
-            @pos += 4
           else
             byte = @input.getbyte(@pos)
             if byte == 0
@@ -1384,6 +1397,10 @@ module Nokogiri
               consume_byte
             elsif byte == 13
               consume_newline_into(@tok_comment)
+            elsif byte == 60
+              @tok_comment << "<"
+              consume_byte
+              @state = STATE_COMMENT_LESS_THAN_SIGN
             elsif byte == 45
               if @pos + 1 < @len && @input.getbyte(@pos + 1) == 45
                 @pos += 2
@@ -1400,9 +1417,46 @@ module Nokogiri
           end
         end
 
+        def state_comment_less_than
+          if @state == STATE_COMMENT_LESS_THAN_SIGN
+            if @pos < @len && @input.getbyte(@pos) == 33
+              @tok_comment << "!"
+              consume_byte
+              @state = STATE_COMMENT_LESS_THAN_SIGN_BANG
+            elsif @pos < @len && @input.getbyte(@pos) == 60
+              @tok_comment << "<"
+              consume_byte
+            else
+              @state = STATE_COMMENT
+            end
+          elsif @state == STATE_COMMENT_LESS_THAN_SIGN_BANG
+            if @pos < @len && @input.getbyte(@pos) == 45
+              consume_byte
+              @state = STATE_COMMENT_LESS_THAN_SIGN_BANG_DASH
+            else
+              @state = STATE_COMMENT
+            end
+          elsif @state == STATE_COMMENT_LESS_THAN_SIGN_BANG_DASH
+            if @pos < @len && @input.getbyte(@pos) == 45
+              consume_byte
+              @state = STATE_COMMENT_LESS_THAN_SIGN_BANG_DASH_DASH
+            else
+              @state = STATE_COMMENT_END_DASH
+            end
+          elsif @pos >= @len || @input.getbyte(@pos) == 62
+            @state = STATE_COMMENT_END
+          else
+            tokenizer_error("nested-comment")
+            @state = STATE_COMMENT_END
+          end
+        end
+
         def state_doctype
           if @pos >= @len
-            tokenizer_error("eof-in-doctype")
+            unless @state == STATE_BOGUS_DOCTYPE
+              tokenizer_error("eof-in-doctype")
+              @tok_doctype_force_quirks = true
+            end
             emit_doctype
             return
           end
@@ -1426,6 +1480,7 @@ module Nokogiri
               consume_byte
               emit_doctype
             else
+              @tok_doctype_name = String.new("", capacity: 16, encoding: Encoding::UTF_8)
               if byte == 0
                 tokenizer_error("unexpected-null-character")
                 @tok_doctype_name << "\uFFFD"
@@ -1571,7 +1626,6 @@ module Nokogiri
               emit_doctype
             else
               tokenizer_error("unexpected-character-after-doctype-system-identifier")
-              @tok_doctype_force_quirks = true
               @state = STATE_BOGUS_DOCTYPE
             end
           elsif @state == STATE_BOGUS_DOCTYPE
@@ -2117,6 +2171,11 @@ module Nokogiri
           if byte == @tok_doctype_quote
             consume_byte
             @state = public_id ? STATE_AFTER_DOCTYPE_PUBLIC_IDENTIFIER : STATE_AFTER_DOCTYPE_SYSTEM_IDENTIFIER
+          elsif byte == 62
+            tokenizer_error(public_id ? "abrupt-doctype-public-identifier" : "abrupt-doctype-system-identifier")
+            @tok_doctype_force_quirks = true
+            consume_byte
+            emit_doctype
           elsif byte == 0
             tokenizer_error("unexpected-null-character")
             target << "\uFFFD"
@@ -2127,6 +2186,13 @@ module Nokogiri
             target << @input.byteslice(@pos, 1)
             consume_byte
           end
+        end
+
+        def tokenizer_error(code, line = @line, col = @col)
+          if @recording_errors
+            @tree_builder.record_error(code, ERROR_MESSAGES[code] || EXTRA_ERROR_MESSAGES[code], line, col)
+          end
+          nil
         end
 
         def emit_doctype
@@ -2285,7 +2351,9 @@ module Nokogiri
           elsif @state >= STATE_COMMENT_START && @state <= STATE_COMMENT_END_BANG
             tokenizer_error("eof-in-comment")
             emit_comment
-          elsif @state >= STATE_DOCTYPE && @state <= STATE_BOGUS_DOCTYPE
+          elsif @state == STATE_BOGUS_DOCTYPE
+            emit_doctype
+          elsif @state >= STATE_DOCTYPE && @state < STATE_BOGUS_DOCTYPE
             tokenizer_error("eof-in-doctype")
             @tok_doctype_force_quirks = true
             emit_doctype

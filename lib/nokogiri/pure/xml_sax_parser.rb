@@ -130,7 +130,9 @@ module Nokogiri
 
         # DTD entity declarations: name => [:internal | :external, value_or_sysid]
         @entities          = nil
+        @param_entities    = nil
         @default_attrs     = nil
+        @attlist_non_cdata = nil
         @entity_exp_bytes  = 0
         @entity_exp_depth  = 0
         @enc_conv          = nil
@@ -273,7 +275,9 @@ module Nokogiri
 
           unless last_chunk
             return nil if @raw_buf.bytesize < 5
-            if @raw_buf.getbyte(0) == 60 && @raw_buf.getbyte(1) == 63
+            b0 = @raw_buf.getbyte(0)
+            b1 = @raw_buf.getbyte(1)
+            if b0 == 60 && b1 == 63
               return nil unless @raw_buf.byteindex("?>")
             end
           end
@@ -287,6 +291,9 @@ module Nokogiri
         @next_cr  = @str.byteindex("\r", @pos) || @len
 
         if @at_doc_start && (@len > 0 || last_chunk)
+          if !last_chunk && @len < 5 && "<?xml".start_with?(@str)
+            return nil
+          end
           if @len >= 5 && @str.getbyte(0) == 60 && @str.getbyte(1) == 63 && @str.byteslice(0, 5) == "<?xml"
             if !last_chunk && !@str.byteindex("?>", 5)
               return nil
@@ -542,6 +549,10 @@ module Nokogiri
         elsif b0 == 0 && b1 == 0 && rlen >= 4 && raw.getbyte(2) == 0xFE && raw.getbyte(3) == 0xFF
           bom_enc = Encoding::UTF_32BE
           bom_skip = 4
+        elsif b0 == 0x3C && b1 == 0x00
+          bom_enc = Encoding::UTF_16LE
+        elsif b0 == 0x00 && b1 == 0x3C
+          bom_enc = Encoding::UTF_16BE
         end
 
         if bom_skip > 0
@@ -987,6 +998,16 @@ module Nokogiri
           b = str.getbyte(i)
           if quote != 0
             quote = 0 if b == quote
+          elsif in_subset && b == 60 && i + 3 < len && str.getbyte(i + 1) == 33 && str.getbyte(i + 2) == 45 && str.getbyte(i + 3) == 45 # '<!--'
+            close = str.byteindex("-->", i + 4)
+            return false unless close
+            i = close + 3
+            next
+          elsif in_subset && b == 60 && i + 1 < len && str.getbyte(i + 1) == 63 # '<?'
+            close = str.byteindex("?>", i + 2)
+            return false unless close
+            i = close + 2
+            next
           elsif b == 34 || b == 39
             quote = b
           elsif in_subset
@@ -1149,6 +1170,8 @@ module Nokogiri
         ns_pushed = 0
         self_closing = false
         new_depth = @depth + 1
+        seen_xmlns = nil
+        non_cdata_map = @attlist_non_cdata ? @attlist_non_cdata[qname] : nil
 
         while pos < len
           b = str.getbyte(pos)
@@ -1270,7 +1293,10 @@ module Nokogiri
             end
             if has_special
               @pos = pos
-              val = normalize_attr_value_slow(val)
+              is_x = anl >= 5 && attr_qname.getbyte(0) == 120 && attr_qname.getbyte(1) == 109 &&
+                attr_qname.getbyte(2) == 108 && attr_qname.getbyte(3) == 110 && attr_qname.getbyte(4) == 115 &&
+                (anl == 5 || attr_qname.getbyte(5) == 58)
+              val = normalize_attr_value_slow(val, is_x)
               return if @stopped
             end
           else
@@ -1284,30 +1310,61 @@ module Nokogiri
               pos += 1
             end
             @pos = pos
-            val = normalize_attr_value_slow(str.byteslice(vstart, pos - vstart))
+            is_x = anl >= 5 && attr_qname.getbyte(0) == 120 && attr_qname.getbyte(1) == 109 &&
+              attr_qname.getbyte(2) == 108 && attr_qname.getbyte(3) == 110 && attr_qname.getbyte(4) == 115 &&
+              (anl == 5 || attr_qname.getbyte(5) == 58)
+            val = normalize_attr_value_slow(str.byteslice(vstart, pos - vstart), is_x)
             return if @stopped
+          end
+
+          if non_cdata_map && non_cdata_map[attr_qname]
+            val = collapse_sax_spaces(val)
           end
 
           # Pure inlined byte check for xmlns / xmlns:prefix (0 String#start_with? calls!)
           if anl >= 5 && attr_qname.getbyte(0) == 120 && attr_qname.getbyte(1) == 109 &&
               attr_qname.getbyte(2) == 108 && attr_qname.getbyte(3) == 110 && attr_qname.getbyte(4) == 115 &&
               (anl == 5 || attr_qname.getbyte(5) == 58)
-            ns_prefix = anl == 5 ? nil : -attr_qname.byteslice(6, anl - 6)
-            if @cb_warning && !val.empty? && !val.byteindex(":")
-              @handler.warning("xmlns#{ns_prefix ? ":#{ns_prefix}" : ""}: URI #{val} is not absolute")
-            end
-            @ns_prefixes << ns_prefix
-            @ns_uris     << val
-            @ns_depths   << new_depth
-            @ns_top_depth = new_depth
-            if ns_prefix.nil?
-              @default_ns_uri = val.empty? ? nil : val
-            end
-            ns_pushed += 1
-            if fast_v1
-              (v1_ns ||= []) << [attr_qname, val]
-            elsif @cb_start_ns
-              pending_ns << ns_prefix << val
+            if seen_xmlns && seen_xmlns[attr_qname]
+              @pos = pos
+              record_error("Attribute #{attr_qname} redefined")
+              return if @stopped
+            else
+              (seen_xmlns ||= {})[attr_qname] = true
+              if anl == 6 # "xmlns:" (malformed QName)
+                record_ns_error("Failed to parse QName 'xmlns:'")
+                if fast_v1
+                  (v1_attrs ||= []) << [attr_qname, val]
+                elsif @cb_start_ns
+                  pending_attrs << attr_qname << val << -1
+                end
+              else
+                ns_prefix = anl == 5 ? nil : -attr_qname.byteslice(6, anl - 6)
+                if ns_prefix == "xml" && val != "http://www.w3.org/XML/1998/namespace"
+                  record_ns_error("xml namespace prefix mapped to wrong URI")
+                elsif ns_prefix == "xmlns"
+                  record_ns_error("redefinition of the xmlns prefix is forbidden")
+                elsif ns_prefix && val.empty?
+                  record_ns_error("xmlns:#{ns_prefix}: Empty XML namespace is not allowed")
+                else
+                  if @cb_warning && !val.empty? && !val.byteindex(":")
+                    @handler.warning("xmlns#{ns_prefix ? ":#{ns_prefix}" : ""}: URI #{val} is not absolute")
+                  end
+                  @ns_prefixes << ns_prefix
+                  @ns_uris     << val
+                  @ns_depths   << new_depth
+                  @ns_top_depth = new_depth
+                  if ns_prefix.nil?
+                    @default_ns_uri = val.empty? ? nil : val
+                  end
+                  ns_pushed += 1
+                  if fast_v1
+                    (v1_ns ||= []) << [attr_qname, val]
+                  elsif @cb_start_ns
+                    pending_ns << ns_prefix << val
+                  end
+                end
+              end
             end
           elsif fast_v1
             (v1_attrs ||= []) << [attr_qname, val]
@@ -1318,15 +1375,31 @@ module Nokogiri
 
         @pos = pos
 
-        # Apply DTD <!ATTLIST> default attributes when present (nil on 99.9% of docs!)
+        # Apply DTD <!ATTLIST> default attributes & default xmlns / xmlns:* when present (nil on 99.9% of docs!)
         if @default_attrs && (def_list = @default_attrs[qname])
           di = 0
           dlen = def_list.length
           while di < dlen
             daname = def_list[di]
             daval  = def_list[di + 1]
-            # xmlns / xmlns:* default attrs are namespace declarations, not regular attributes
             if daname == "xmlns" || daname.start_with?("xmlns:")
+              if !(seen_xmlns && seen_xmlns[daname])
+                (seen_xmlns ||= {})[daname] = true
+                ns_prefix = daname.bytesize == 5 ? nil : -daname.byteslice(6, daname.bytesize - 6)
+                @ns_prefixes << ns_prefix
+                @ns_uris     << daval
+                @ns_depths   << new_depth
+                @ns_top_depth = new_depth
+                if ns_prefix.nil?
+                  @default_ns_uri = daval.empty? ? nil : daval
+                end
+                ns_pushed += 1
+                if fast_v1
+                  (v1_ns ||= []) << [daname, daval]
+                elsif @cb_start_ns
+                  pending_ns << ns_prefix << daval
+                end
+              end
               di += 2
               next
             end
@@ -1390,19 +1463,25 @@ module Nokogiri
       def dispatch_start_tag_ns(qname, qname_colon, pending_attrs, pending_ns, ns_pushed, self_closing, new_depth)
         if @cb_start_ns || @cb_end_ns
           if qname_colon >= 0
-            pair = @qname_split[qname]
-            if pair
-              elem_prefix = pair[0]
-              elem_local  = pair[1]
+            if qname_colon == 0 || qname_colon + 1 >= qname.bytesize || qname.byteindex(":", qname_colon + 1)
+              record_ns_error("Failed to parse QName '#{qname}'")
+              elem_prefix = nil
+              elem_local  = qname
+              elem_uri    = nil
             else
-              elem_prefix = -qname.byteslice(0, qname_colon)
-              elem_local  = -qname.byteslice(qname_colon + 1, qname.bytesize - qname_colon - 1)
-              @qname_split[qname] = [elem_prefix, elem_local]
-            end
-            elem_uri = lookup_ns_uri(elem_prefix)
-            if elem_uri.nil?
-              record_error("Namespace prefix #{elem_prefix} on #{elem_local} is not defined")
-              return if @stopped
+              pair = @qname_split[qname]
+              if pair
+                elem_prefix = pair[0]
+                elem_local  = pair[1]
+              else
+                elem_prefix = -qname.byteslice(0, qname_colon)
+                elem_local  = -qname.byteslice(qname_colon + 1, qname.bytesize - qname_colon - 1)
+                @qname_split[qname] = [elem_prefix, elem_local]
+              end
+              elem_uri = lookup_ns_uri(elem_prefix)
+              if elem_uri.nil?
+                record_ns_error("Namespace prefix #{elem_prefix} on #{elem_local} is not defined")
+              end
             end
           else
             elem_prefix = nil
@@ -1444,22 +1523,41 @@ module Nokogiri
               av = pending_attrs[pi + 1]
               acolon = pending_attrs[pi + 2]
               if acolon >= 0
-                apair = qsplit[aq]
-                if apair
-                  ap = apair[0]
-                  al = apair[1]
+                if acolon == 0 || acolon + 1 >= aq.bytesize || aq.byteindex(":", acolon + 1)
+                  record_ns_error("Failed to parse QName '#{aq}'")
+                  arr[ai] = ATTR_STRUCT.new(aq, nil, nil, av)
                 else
-                  ap = -aq.byteslice(0, acolon)
-                  al = -aq.byteslice(acolon + 1, aq.bytesize - acolon - 1)
-                  qsplit[aq] = [ap, al]
+                  apair = qsplit[aq]
+                  if apair
+                    ap = apair[0]
+                    al = apair[1]
+                  else
+                    ap = -aq.byteslice(0, acolon)
+                    al = -aq.byteslice(acolon + 1, aq.bytesize - acolon - 1)
+                    qsplit[aq] = [ap, al]
+                  end
+                  au = lookup_ns_uri(ap)
+                  if au.nil?
+                    record_ns_error("Namespace prefix #{ap} for #{al} on #{elem_local} is not defined")
+                  end
+                  arr[ai] = ATTR_STRUCT.new(al, ap, au, av)
                 end
-                au = lookup_ns_uri(ap)
-                arr[ai] = ATTR_STRUCT.new(al, ap, au, av)
               else
                 arr[ai] = ATTR_STRUCT.new(aq, nil, nil, av)
               end
               pi += 3
               ai += 1
+            end
+            # Check duplicate / colliding attributes (err_9) without bloating hot dispatch_start_tag_ns
+            arr_len = arr.length
+            if arr_len == 2
+              if arr[0].localname.equal?(arr[1].localname)
+                check_duplicate_ns_attrs(arr)
+                return if @stopped
+              end
+            elsif arr_len > 2
+              check_duplicate_ns_attrs(arr)
+              return if @stopped
             end
             arr
           end
@@ -1486,7 +1584,45 @@ module Nokogiri
         end
       end
 
-      def normalize_attr_value_slow(val)
+      def check_duplicate_ns_attrs(arr)
+        arr_len = arr.length
+        i = 0
+        while i < arr_len
+          a1 = arr[i]
+          l1 = a1.localname
+          j = i + 1
+          while j < arr_len
+            a2 = arr[j]
+            l2 = a2.localname
+            if l1.equal?(l2) || l1 == l2
+              u1 = a1.uri
+              u2 = a2.uri
+              if u1.nil? && u2.nil? && a1.prefix == a2.prefix
+                record_error("Attribute #{l1} redefined")
+                return
+              elsif u1 && u1 == u2 && a1.prefix != a2.prefix
+                record_ns_error("Namespaced Attribute #{l1} in '#{u1}' redefined")
+              end
+            end
+            j += 1
+          end
+          i += 1
+        end
+      end
+
+      def collapse_sax_spaces(val)
+        len = val.bytesize
+        return val if len == 0
+        s = 0
+        s += 1 while s < len && val.getbyte(s) == 32
+        e = len
+        e -= 1 while e > s && val.getbyte(e - 1) == 32
+        sub = (s == 0 && e == len) ? val : val.byteslice(s, e - s)
+        return sub unless sub.byteindex("  ")
+        sub.gsub(/ {2,}/, " ")
+      end
+
+      def normalize_attr_value_slow(val, force_replace = false)
         return val if val.empty?
 
         if val.byteindex("\r") || val.byteindex("\n") || val.byteindex("\t")
@@ -1495,7 +1631,7 @@ module Nokogiri
         end
 
         if val.byteindex("&")
-          val = decode_attr_entities(val)
+          val = decode_attr_entities(val, 0, force_replace || @replace_entities)
         end
         val
       end
@@ -1512,7 +1648,7 @@ module Nokogiri
         while amp
           out << str.byteslice(pos, amp - pos) if amp > pos
           semi = str.byteindex(";", amp + 1)
-          if semi && semi - amp <= 64
+          if semi && semi > amp + 1
             ref_start = amp + 1
             ref_len = semi - ref_start
             if ref_len > 0 && str.getbyte(ref_start) == 35 # '#'
@@ -1751,7 +1887,7 @@ module Nokogiri
           buf << str.byteslice(pos, amp - pos) if amp > pos
 
           semi = str.byteindex(";", amp + 1)
-          if semi && semi < end_pos && semi - amp <= 64
+          if semi && semi < end_pos && semi > amp + 1
             ref_start = amp + 1
             ref_len = semi - ref_start
             if ref_len > 0 && str.getbyte(ref_start) == 35 # '#'
@@ -1820,6 +1956,10 @@ module Nokogiri
                   else
                     resolved = val.byteindex("&") ? decode_attr_entities(val, 0, true) : val
                     return if @stopped
+                    if resolved.byteindex("\r")
+                      resolved = resolved.gsub("\r\n", "\n")
+                      resolved.tr!("\r", "\n")
+                    end
                     if !@replace_entities
                       if !buf.empty?
                         @handler.characters(buf) if @cb_chars
@@ -2048,19 +2188,58 @@ module Nokogiri
           elsif b == 60
             if @pos + 3 < len && str.byteslice(@pos, 4) == "<!--"
               @pos += 4
+              cstart = @pos
               c = str.byteindex("-->", @pos)
-              @pos = c ? c + 3 : len
+              if c
+                if @cb_comment
+                  ctext = str.byteslice(cstart, c - cstart)
+                  if ctext.byteindex("\r")
+                    ctext = ctext.gsub("\r\n", "\n")
+                    ctext.tr!("\r", "\n")
+                  end
+                  @handler.comment(ctext)
+                end
+                @pos = c + 3
+              else
+                @pos = len
+              end
             elsif @pos + 2 < len && str.byteslice(@pos, 2) == "<?"
               @pos += 2
               c = str.byteindex("?>", @pos)
               @pos = c ? c + 2 : len
-            elsif @pos + 9 < len && str.byteslice(@pos, 9) == "<!ENTITY "
+            elsif @pos + 9 < len && str.byteslice(@pos, 8) == "<!ENTITY" && (CHAR_CLASS[str.getbyte(@pos + 8)] & MASK_WS) != 0
               parse_entity_decl
-            elsif @pos + 10 < len && str.byteslice(@pos, 10) == "<!ATTLIST "
+            elsif @pos + 10 < len && str.byteslice(@pos, 9) == "<!ATTLIST" && (CHAR_CLASS[str.getbyte(@pos + 9)] & MASK_WS) != 0
               parse_attlist_decl
             else
               gt = str.byteindex(">", @pos)
               @pos = gt ? gt + 1 : len
+            end
+          elsif b == 37 # '%' top-level PE ref in internal subset
+            @pos += 1
+            pe_name = scan_name
+            if pe_name && @pos < len && str.getbyte(@pos) == 59
+              @pos += 1
+              if @param_entities && (pe_val = @param_entities[pe_name]) && @entity_exp_depth < 40
+                @entity_exp_depth += 1
+                saved_str = @str
+                saved_len = @len
+                saved_pos = @pos
+                begin
+                  @str = pe_val
+                  @len = pe_val.bytesize
+                  @pos = 0
+                  parse_internal_subset
+                ensure
+                  @str = saved_str
+                  @len = saved_len
+                  @pos = saved_pos
+                  @entity_exp_depth -= 1
+                end
+              end
+            else
+              semi = str.byteindex(";", @pos)
+              @pos = semi ? semi + 1 : @pos + 1
             end
           else
             @pos += 1
@@ -2069,7 +2248,7 @@ module Nokogiri
       end
 
       def parse_entity_decl
-        @pos += 9
+        @pos += 8
         skip_ws
         is_param = false
         if @pos < @len && @str.getbyte(@pos) == 37
@@ -2080,7 +2259,13 @@ module Nokogiri
         name = scan_name
         skip_ws
 
-        if name && !is_param
+        if name && is_param
+          if @pos < @len && (@str.getbyte(@pos) == 34 || @str.getbyte(@pos) == 39)
+            val = scan_quoted_string
+            expanded = XmlParser._expand_entity_value_charrefs(val || "")
+            (@param_entities ||= {})[name] ||= expanded
+          end
+        elsif name
           if @pos + 6 <= @len && @str.byteslice(@pos, 6) == "SYSTEM"
             @pos += 6
             skip_ws
@@ -2095,7 +2280,8 @@ module Nokogiri
             (@entities ||= {})[name] ||= [:external, sysid]
           else
             val = scan_quoted_string
-            (@entities ||= {})[name] ||= [:internal, val || ""]
+            expanded = XmlParser._expand_entity_value_charrefs(val || "")
+            (@entities ||= {})[name] ||= [:internal, expanded]
           end
         end
 
@@ -2104,7 +2290,7 @@ module Nokogiri
       end
 
       def parse_attlist_decl
-        @pos += 10
+        @pos += 9
         skip_ws
         elem_name = scan_name
         return unless elem_name
@@ -2123,17 +2309,23 @@ module Nokogiri
           break unless attr_name
           skip_ws
 
-          # Skip attribute type: either (a|b|c) enumeration, NOTATION (a|b), or keyword like CDATA/ID/NMTOKEN
+          is_non_cdata = false
           if @pos < len && str.getbyte(@pos) == 40 # '('
+            is_non_cdata = true
             rp = str.byteindex(")", @pos)
             @pos = rp ? rp + 1 : len
           else
             atype = scan_name
+            is_non_cdata = (atype != "CDATA")
             skip_ws
             if atype == "NOTATION" && @pos < len && str.getbyte(@pos) == 40
               rp = str.byteindex(")", @pos)
               @pos = rp ? rp + 1 : len
             end
+          end
+
+          if is_non_cdata
+            ((@attlist_non_cdata ||= {})[elem_name] ||= {})[attr_name] = true
           end
 
           skip_ws
@@ -2145,6 +2337,8 @@ module Nokogiri
             if kw == "FIXED"
               val = scan_quoted_string
               if val
+                val = normalize_attr_value_slow(val, true)
+                val = collapse_sax_spaces(val) if is_non_cdata
                 list = ((@default_attrs ||= {})[elem_name] ||= [])
                 list << attr_name << val
               end
@@ -2152,6 +2346,8 @@ module Nokogiri
           elsif str.getbyte(@pos) == 34 || str.getbyte(@pos) == 39
             val = scan_quoted_string
             if val
+              val = normalize_attr_value_slow(val, true)
+              val = collapse_sax_spaces(val) if is_non_cdata
               list = ((@default_attrs ||= {})[elem_name] ||= [])
               list << attr_name << val
             end
@@ -2250,6 +2446,11 @@ module Nokogiri
       end
 
       # --- Error Handling ---
+      def record_ns_error(message)
+        msg = message.encoding == Encoding::UTF_8 ? message : message.encode(Encoding::UTF_8)
+        @handler.error(msg) if @cb_error
+      end
+
       def record_error(message)
         msg = message.encoding == Encoding::UTF_8 ? message : message.encode(Encoding::UTF_8)
         @handler.error(msg) if @cb_error

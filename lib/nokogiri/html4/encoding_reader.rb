@@ -59,9 +59,7 @@ module Nokogiri
         handler = SAXHandler.new
         parser = Nokogiri::HTML4::SAX::PushParser.new(handler, nil, nil)
         begin
-          # Scan only the head portion (up to 4KB) when detecting encoding
-          sample = bin.bytesize > 4096 ? bin.byteslice(0, 4096) : bin
-          parser << sample
+          parser << bin
         rescue Nokogiri::SyntaxError
           # Ignore syntax errors during encoding sniffing
         end

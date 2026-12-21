@@ -18,6 +18,14 @@ module Nokogiri
         "script" => true, "style" => true,
       }.freeze
 
+      HTML4_ENTITY_NAMES = begin
+        names = {}
+        HTML4::EntityLookup::ENTITIES.each do |name, entry|
+          names[entry[0]] ||= name
+        end
+        names.freeze
+      end
+
       BOOLEAN_ATTRS = Html4Parser::BOOLEAN_ATTRS
 
       URI_ATTRS = {
@@ -115,6 +123,11 @@ module Nokogiri
         def initialize(encoding, indentation, save_options, cap)
           @buf           = Pure::BinaryBuffer.new(cap)
           @encoding      = encoding
+          @meta_encoding = if encoding && (encoding.casecmp?("utf-8") || encoding.casecmp?("utf8"))
+            "UTF-8"
+          else
+            encoding
+          end
           @indentation   = indentation
           @format        = (save_options & SO::FORMAT) != 0
           @indent_active = @format && !indentation.empty?
@@ -388,10 +401,38 @@ module Nokogiri
               out << "&#xFFFD;"
             elsif cp >= 128 && @escape_non_ascii
               if as_html
-                out << "&#" << cp.to_s << ";"
+                append_html_entity_reference(out, cp)
               else
                 out << "&#x" << cp.to_s(16).upcase << ";"
               end
+            else
+              out << cp
+            end
+          end
+          out
+        end
+
+        def append_html_entity_reference(out, cp)
+          if (name = HTML4_ENTITY_NAMES[cp])
+            out << "&" << name << ";"
+          else
+            out << "&#" << cp.to_s << ";"
+          end
+        end
+
+        def escape_html_attr_non_ascii(s)
+          out = String.new("", capacity: s.bytesize + 32, encoding: Encoding::UTF_8)
+          s.each_codepoint do |cp|
+            if cp == 38
+              out << "&amp;"
+            elsif cp == 60
+              out << "&lt;"
+            elsif cp == 62
+              out << "&gt;"
+            elsif cp == 34
+              out << "&quot;"
+            elsif cp >= 128
+              append_html_entity_reference(out, cp)
             else
               out << cp
             end
@@ -424,6 +465,8 @@ module Nokogiri
               end
               return s
             end
+            return escape_html_attr_non_ascii(s) if @escape_non_ascii && !s.ascii_only?
+
             if Serializer::HAS_ERB_ESCAPE && len > 12
               escaped = Serializer::ERB_ESCAPE.html_escape(s)
               return escaped if escaped.equal?(s) || s.byteindex("'").nil?
@@ -602,9 +645,9 @@ module Nokogiri
 
             if is_meta_rewrite
               if aname == "charset"
-                av = @encoding
+                av = @meta_encoding
               elsif is_content_type_meta && aname == "content" && av
-                av = av.sub(/(charset\s*=\s*)[\w-]+/i, "\\1#{@encoding}")
+                av = av.sub(/(charset\s*=\s*)[\w-]+/i, "\\1#{@meta_encoding}")
               end
             end
 
@@ -715,16 +758,16 @@ module Nokogiri
 
             if inject_meta
               if first.nil?
-                buf.append_as_bytes('<meta charset="', @encoding, '">')
+                buf.append_as_bytes('<meta charset="', @meta_encoding, '">')
                 buf.append_as_bytes(close_s || "</head>")
                 return
               elsif @format
                 ft = first._node_type
                 buf << "\n"
-                buf.append_as_bytes('<meta charset="', @encoding, '">')
+                buf.append_as_bytes('<meta charset="', @meta_encoding, '">')
                 buf << "\n" if ft != XML::Node::TEXT_NODE && ft != XML::Node::ENTITY_REF_NODE
               else
-                buf.append_as_bytes('<meta charset="', @encoding, '">')
+                buf.append_as_bytes('<meta charset="', @meta_encoding, '">')
               end
             end
           else

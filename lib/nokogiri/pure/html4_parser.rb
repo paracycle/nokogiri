@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "html5/entities"
+
 module Nokogiri
   module Pure
     # ZJIT-optimized pure-Ruby HTML4 parser (libxml2-compatible).
@@ -236,8 +238,10 @@ module Nokogiri
          TAG_IMG, TAG_INPUT, TAG_ISINDEX, TAG_LINK, TAG_META, TAG_PARAM,
          TAG_EMBED, TAG_SOURCE, TAG_TRACK, TAG_WBR].each { |id| f[id] |= FLAG_VOID }
 
-        # Raw text elements
-        [TAG_SCRIPT, TAG_STYLE, TAG_XMP, TAG_NOEMBED, TAG_PLAINTEXT].each { |id| f[id] |= FLAG_RAW_TEXT }
+        # Raw text elements (libxml2 DATA_RAWTEXT / DATA_SCRIPT)
+        [TAG_SCRIPT, TAG_STYLE, TAG_XMP, TAG_NOEMBED, TAG_NOFRAMES, TAG_IFRAME, TAG_PLAINTEXT].each do |id|
+          f[id] |= FLAG_RAW_TEXT
+        end
 
         # RCDATA elements
         [TAG_TITLE, TAG_TEXTAREA].each { |id| f[id] |= FLAG_RCDATA }
@@ -433,8 +437,23 @@ module Nokogiri
       MAX_DEPTH      = 256
       MAX_DEPTH_HUGE = 2048
 
-      ENTITY_CHARS        = HTML4::EntityLookup::ENTITY_CHARS
-      ENTITY_CHARS_PACKED = HTML4::EntityLookup::ENTITY_CHARS_PACKED
+      ENTITY_CHARS = HTML4::EntityLookup::ENTITY_CHARS
+      ENTITY_CHARS_PACKED = begin
+        tbl = {}
+        Html5::Entities::SEMI_ENTITIES.each do |name, value|
+          nlen = name.bytesize
+          next if nlen > 7
+
+          key = 1
+          i = 0
+          while i < nlen
+            key = (key << 8) | name.getbyte(i)
+            i += 1
+          end
+          tbl[key] = value
+        end
+        tbl.freeze
+      end
 
       class << self
         def parse(input, url, encoding, options_int, doc_class = HTML4::Document)
@@ -489,7 +508,6 @@ module Nokogiri
           end
 
           packed_tbl  = ENTITY_CHARS_PACKED
-          named_tbl   = ENTITY_CHARS
           ascii_chars = ASCII_CHARS
 
           # Ultra-fast 0-alloc path for single-entity spans (e.g. "&#40;", "&#41;", "&nbsp;", "&quot;")
@@ -569,7 +587,11 @@ module Nokogiri
                 end
                 if all_alnum
                   nlen = semi_pos - ref_start
-                  ch = (nlen <= 7) ? packed_tbl[key] : named_tbl[str.byteslice(ref_start, nlen)]
+                  ch = if nlen <= 7
+                    packed_tbl[key]
+                  else
+                    Html5::Entities::SEMI_ENTITIES[str.byteslice(ref_start, nlen)]
+                  end
                   return ch if ch
                 end
               end
@@ -642,7 +664,7 @@ module Nokogiri
                 end
               elsif (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) # A-Z / a-z
                 j = ref_start
-                limit = ref_start + 10
+                limit = ref_start + 32 # longest HTML5 named reference plus its semicolon
                 limit = end_pos if limit > end_pos
                 key = 1
                 found_semi = false
@@ -663,7 +685,7 @@ module Nokogiri
                   ch = if nlen <= 7
                     packed_tbl[key]
                   else
-                    named_tbl[str.byteslice(ref_start, nlen)]
+                    Html5::Entities::SEMI_ENTITIES[str.byteslice(ref_start, nlen)]
                   end
                   if ch
                     out << ch
@@ -672,15 +694,15 @@ module Nokogiri
                     next
                   end
                 elsif j > ref_start
-                  # Semicolon-less HTML4 named entity (libxml2 HTMLparser.c rules):
+                  # Semicolon-less legacy HTML entity (libxml2 HTMLparser.c rules):
                   # - In attribute values: decode only if NOT followed by [A-Za-z0-9=]
-                  # - In text: longest prefix match in ENTITY_CHARS
+                  # - In text: longest prefix match in the legacy entity table
                   if in_attr
                     next_b = j < end_pos ? str.getbyte(j) : -1
                     unless next_b == 61 || (next_b >= 48 && next_b <= 57) ||
                         (next_b >= 65 && next_b <= 90) || (next_b >= 97 && next_b <= 122)
                       nlen = j - ref_start
-                      ch = (nlen <= 7) ? packed_tbl[key] : named_tbl[str.byteslice(ref_start, nlen)]
+                      ch = Html5::Entities::LEGACY_ENTITIES[str.byteslice(ref_start, nlen)]
                       if ch
                         out << ch
                         pos = j
@@ -692,7 +714,8 @@ module Nokogiri
                     k = j
                     matched_ch = nil
                     while k >= ref_start + 2
-                      ch = named_tbl[str.byteslice(ref_start, k - ref_start)]
+                      nlen = k - ref_start
+                      ch = Html5::Entities::LEGACY_ENTITIES[str.byteslice(ref_start, nlen)]
                       if ch
                         matched_ch = ch
                         break
@@ -909,6 +932,15 @@ module Nokogiri
         else
           s = work.encoding == Encoding::UTF_8 ? work : work.dup.force_encoding(Encoding::UTF_8)
           unless s.valid_encoding?
+            if source_enc.nil? && bom_enc.nil? && (explicit_enc.nil? || explicit_enc.empty?) &&
+                work.encoding == Encoding::ASCII_8BIT
+              @doc._encoding = "windows-1252" unless @is_fragment
+              @str = transcode_to_utf8(work, Encoding::Windows_1252)
+              @len = @str.bytesize
+              @pos = 0
+              @has_nul = !@str.byteindex("\0").nil?
+              return
+            end
             record_error("Invalid bytes in character encoding", 81, 5, 2)
             s = s.scrub
           end
@@ -1145,19 +1177,24 @@ module Nokogiri
                 end
               end
 
-              # If non-whitespace text appears directly inside <head> or <html>, implicitly open <body>
+              # libxml2 emits leading whitespace in <head>/<html> before opening the implicit body.
               unless @in_body
                 if @top_tag_id == TAG_HEAD || @top_tag_id == TAG_HTML
                   i = pos
-                  all_ws = true
-                  while i < text_end
-                    if (table[str.getbyte(i)] & MASK_WS) == 0
-                      all_ws = false
-                      break
-                    end
+                  while i < text_end && (table[str.getbyte(i)] & MASK_WS) != 0
                     i += 1
                   end
-                  parent = ensure_body_for_text(parent) unless all_ws
+                  if i < text_end
+                    if i > pos && !@noblanks
+                      leading = str.byteslice(pos, i - pos)
+                      leading = normalize_cr(leading) if leading.byteindex("\r")
+                      leading = leading.delete("\0") if @has_nul && leading.byteindex("\0")
+                      merge_or_append_text(parent, leading, start_line) unless leading.empty?
+                    end
+                    pos = i
+                    text_len = text_end - pos
+                    parent = ensure_body_for_text(parent)
+                  end
                 end
               end
 
@@ -1736,12 +1773,42 @@ module Nokogiri
 
         close_pos = nil
         after_end = len
+        script_tag = tag_name == "script"
+        script_state = 0 # DATA_SCRIPT, ESC1, ESC2
 
         while search < len
-          cand = str.byteindex("</", search)
+          if script_tag && script_state == 0
+            cand = str.byteindex("<", search)
+            if cand
+              if cand + 3 < len && str.getbyte(cand + 1) == 33 &&
+                  str.getbyte(cand + 2) == 45 && str.getbyte(cand + 3) == 45
+                script_state = 1
+                search = cand + 4
+                next
+              elsif str.getbyte(cand + 1) != 47
+                search = cand + 1
+                next
+              end
+            end
+          elsif script_tag
+            cand = str.byteindex("<", search)
+            dash = str.byteindex("-", search)
+            if dash && (cand.nil? || dash < cand)
+              if dash + 2 < len && str.getbyte(dash + 1) == 45 && str.getbyte(dash + 2) == 62
+                script_state = 0
+                search = dash + 3
+              else
+                search = dash + 1
+              end
+              next
+            end
+          else
+            cand = str.byteindex("</", search)
+          end
           break unless cand
 
-          name_pos = cand + 2
+          solidus = str.getbyte(cand + 1) == 47
+          name_pos = cand + (solidus ? 2 : 1)
           if name_pos + tlen <= len
             match = true
             k = 0
@@ -1755,24 +1822,43 @@ module Nokogiri
             if match
               after_name = name_pos + tlen
               if after_name >= len
-                close_pos = cand
-                after_end = len
-                break
+                if script_tag && !solidus && script_state == 1
+                  script_state = 2
+                  search = after_name
+                  next
+                elsif script_tag && solidus && script_state == 2
+                  script_state = 1
+                  search = after_name
+                  next
+                elsif solidus
+                  close_pos = cand
+                  after_end = len
+                  break
+                else
+                  search = after_name
+                  next
+                end
               end
               ab = str.getbyte(after_name)
-              if ab == 62 # '>'
-                close_pos = cand
-                after_end = after_name + 1
-                break
-              elsif (table[ab] & MASK_WS) != 0 || ab == 47
-                gt = str.byteindex(">", after_name)
-                close_pos = cand
-                after_end = gt ? gt + 1 : len
-                break
+              if ab == 62 || (table[ab] & MASK_WS) != 0 || ab == 47
+                if script_tag && !solidus && script_state == 1
+                  script_state = 2
+                  search = after_name
+                  next
+                elsif script_tag && solidus && script_state == 2
+                  script_state = 1
+                  search = after_name
+                  next
+                else
+                  gt = ab == 62 ? after_name : str.byteindex(">", after_name)
+                  close_pos = cand
+                  after_end = gt ? gt + 1 : len
+                  break
+                end
               end
             end
           end
-          search = cand + 2
+          search = cand + (solidus ? 2 : 1)
         end
 
         content_end = close_pos || len

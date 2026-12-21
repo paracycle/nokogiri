@@ -40,8 +40,27 @@ module Nokogiri
       end
 
       def to_s
-        return @content if @content.is_a?(String)
-        "<!ELEMENT #{@name} ANY>"
+        qname = (@prefix && !@prefix.empty?) ? "#{@prefix}:#{@name}" : @name
+        case @element_type
+        when EMPTY
+          "<!ELEMENT #{qname} EMPTY>"
+        when ANY
+          "<!ELEMENT #{qname} ANY>"
+        when MIXED, ELEMENT
+          if @content_model
+            buf = +"<!ELEMENT #{qname} "
+            _dump_content(buf, @content_model, true)
+            buf << ">"
+            buf
+          elsif @content.is_a?(String)
+            @content
+          else
+            "<!ELEMENT #{qname} ANY>"
+          end
+        else
+          return @content if @content.is_a?(String)
+          "<!ELEMENT #{qname} ANY>"
+        end
       end
 
       undef_method :namespace
@@ -50,6 +69,51 @@ module Nokogiri
       undef_method :line= if method_defined?(:line=)
 
       private
+
+      def _dump_content(buf, node, englob)
+        return unless node
+
+        buf << "(" if englob
+        case node.type
+        when ElementContent::PCDATA
+          buf << "#PCDATA"
+        when ElementContent::ELEMENT
+          if node.prefix && !node.prefix.empty?
+            buf << node.prefix << ":"
+          end
+          buf << node.name if node.name
+        when ElementContent::SEQ
+          c1 = node.c1
+          c2 = node.c2
+          if c1
+            _dump_content(buf, c1, c1.type == ElementContent::OR || c1.type == ElementContent::SEQ)
+          end
+          buf << " , "
+          if c2
+            wrap2 = ((c2.type == ElementContent::OR || c2.occur != ElementContent::ONCE) &&
+                     c2.type != ElementContent::ELEMENT)
+            _dump_content(buf, c2, wrap2)
+          end
+        when ElementContent::OR
+          c1 = node.c1
+          c2 = node.c2
+          if c1
+            _dump_content(buf, c1, c1.type == ElementContent::OR || c1.type == ElementContent::SEQ)
+          end
+          buf << " | "
+          if c2
+            wrap2 = ((c2.type == ElementContent::SEQ || c2.occur != ElementContent::ONCE) &&
+                     c2.type != ElementContent::ELEMENT)
+            _dump_content(buf, c2, wrap2)
+          end
+        end
+        buf << ")" if englob
+        case node.occur
+        when ElementContent::OPT  then buf << "?"
+        when ElementContent::MULT then buf << "*"
+        when ElementContent::PLUS then buf << "+"
+        end
+      end
 
       def inspect_attributes
         [:to_s]

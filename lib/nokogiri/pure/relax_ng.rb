@@ -913,7 +913,9 @@ module Nokogiri
 
           start_pat = compile_pattern(root, "", "", nil, @doc.url)
           resolve_refs!
+          validate_ref_cycles!(start_pat)
           compute_nullable_fixpoint!
+          validate_static_restrictions!(start_pat)
           next_id = 10
           i = 0
           while i < @all_patterns.length
@@ -1456,6 +1458,168 @@ module Nokogiri
             end
           end
         end
+
+        def validate_ref_cycles!(start_pat)
+          active_refs = {}.compare_by_identity
+          completed_refs = {}.compare_by_identity
+          stack = [[start_pat, 0, false]]
+          until stack.empty?
+            pat, depth, leaving_ref = stack.pop
+            if leaving_ref
+              active_refs.delete(pat)
+              completed_refs[pat] = true
+              next
+            end
+
+            if pat.kind == P_REF
+              if active_refs.key?(pat)
+                if active_refs[pat] == depth
+                  raise syntax_error("Detected a cycle in #{pat.name} references", @doc.root._line)
+                end
+                next
+              end
+              next if completed_refs.key?(pat)
+
+              active_refs[pat] = depth
+              stack << [pat, depth, true]
+              stack << [pat.target, depth, false] if pat.target
+            elsif pat.kind == P_ELEMENT
+              stack << [pat.p1, depth + 1, false] if pat.p1
+            else
+              stack << [pat.p1, depth, false] if pat.p1
+              stack << [pat.p2, depth, false] if pat.p2
+            end
+          end
+        end
+
+        def validate_static_restrictions!(start_pat)
+          seen = {}.compare_by_identity
+          stack = [start_pat]
+          while (pat = stack.pop)
+            next if seen.key?(pat)
+
+            seen[pat] = true
+            if pat.kind == P_ELEMENT &&
+                content_type(pat.p1, {}.compare_by_identity) == :error
+              raise syntax_error("Element content type error", @doc.root._line)
+            elsif pat.kind == P_GROUP || pat.kind == P_INTERLEAVE
+              left = top_level_attribute_name_classes(pat.p1)
+              right = top_level_attribute_name_classes(pat.p2)
+              left.each do |left_nc|
+                right.each do |right_nc|
+                  if name_classes_overlap?(left_nc, right_nc)
+                    raise syntax_error("Attributes conflict in group", @doc.root._line)
+                  end
+                end
+              end
+            end
+
+            stack << pat.p1 if pat.p1
+            stack << pat.p2 if pat.p2
+            stack << pat.target if pat.kind == P_REF && pat.target
+          end
+        end
+
+        def top_level_attribute_name_classes(root)
+          out = []
+          seen = {}.compare_by_identity
+          stack = [root]
+          while (pat = stack.pop)
+            next if seen.key?(pat)
+
+            seen[pat] = true
+            case pat.kind
+            when P_ATTRIBUTE
+              out << pat.nc
+            when P_CHOICE, P_GROUP, P_INTERLEAVE
+              stack << pat.p1 if pat.p1
+              stack << pat.p2 if pat.p2
+            when P_ONE_OR_MORE
+              stack << pat.p1 if pat.p1
+            when P_REF
+              stack << pat.target if pat.target
+            end
+          end
+          out
+        end
+
+        def name_classes_overlap?(left, right)
+          namespaces = []
+          locals = []
+          stack = [left, right]
+          until stack.empty?
+            nc = stack.pop
+            case nc.kind
+            when NC_NAME
+              namespaces << nc.ns
+              locals << nc.local
+            when NC_NS
+              namespaces << nc.ns
+              stack << nc.a if nc.a
+            when NC_ANY
+              stack << nc.a if nc.a
+            when NC_CHOICE
+              stack << nc.a
+              stack << nc.b
+            end
+          end
+          namespaces << nil
+          locals << nil
+          namespaces.each do |ns|
+            locals.each do |local|
+              return true if left.matches?(ns, local) && right.matches?(ns, local)
+            end
+          end
+          false
+        end
+
+        def content_type(pat, active_refs)
+          case pat.kind
+          when P_NOT_ALLOWED, P_EMPTY, P_ATTRIBUTE
+            :empty
+          when P_TEXT, P_ELEMENT
+            :complex
+          when P_DATA, P_VALUE
+            :simple
+          when P_REF
+            return :complex if active_refs.key?(pat)
+
+            active_refs[pat] = true
+            result = content_type(pat.target, active_refs)
+            active_refs.delete(pat)
+            result
+          when P_CHOICE
+            max_content_type(content_type(pat.p1, active_refs), content_type(pat.p2, active_refs))
+          when P_GROUP, P_INTERLEAVE
+            left = content_type(pat.p1, active_refs)
+            right = content_type(pat.p2, active_refs)
+            group_content_type(left, right)
+          when P_ONE_OR_MORE
+            child = content_type(pat.p1, active_refs)
+            group_content_type(child, child)
+          when P_LIST
+            :simple
+          else
+            :empty
+          end
+        end
+
+        def group_content_type(left, right)
+          return :error if left == :error || right == :error
+          return right if left == :empty
+          return left if right == :empty
+          return :complex if left == :complex && right == :complex
+
+          :error
+        end
+
+        def max_content_type(left, right)
+          return :error if left == :error || right == :error
+          return :simple if left == :simple || right == :simple
+          return :complex if left == :complex || right == :complex
+
+          :empty
+        end
       end
 
       # --- Brzozowski Derivative Validator ---
@@ -1820,77 +1984,107 @@ module Nokogiri
           cur
         end
 
-        def start_tag_open_deriv(p, ns, local)
-          case p.kind
+        def start_tag_open_deriv(p, ns, local, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_ELEMENT
             p.nc.matches?(ns, local) ? make_after(p.p1, EMPTY) : NOT_ALLOWED
           when P_CHOICE
-            make_choice(start_tag_open_deriv(p.p1, ns, local), start_tag_open_deriv(p.p2, ns, local))
+            make_choice(start_tag_open_deriv(p.p1, ns, local, memo), start_tag_open_deriv(p.p2, ns, local, memo))
           when P_GROUP
-            d1 = apply_after_group(start_tag_open_deriv(p.p1, ns, local), p.p2)
-            p.p1.nullable ? make_choice(d1, start_tag_open_deriv(p.p2, ns, local)) : d1
+            d1 = apply_after_group(start_tag_open_deriv(p.p1, ns, local, memo), p.p2)
+            p.p1.nullable ? make_choice(d1, start_tag_open_deriv(p.p2, ns, local, memo)) : d1
           when P_INTERLEAVE
-            d1 = apply_after_interleave_left(start_tag_open_deriv(p.p1, ns, local), p.p2)
-            d2 = apply_after_interleave_right(start_tag_open_deriv(p.p2, ns, local), p.p1)
+            d1 = apply_after_interleave_left(start_tag_open_deriv(p.p1, ns, local, memo), p.p2)
+            d2 = apply_after_interleave_right(start_tag_open_deriv(p.p2, ns, local, memo), p.p1)
             make_choice(d1, d2)
           when P_ONE_OR_MORE
             opt_self = make_choice(p, EMPTY)
-            apply_after_group(start_tag_open_deriv(p.p1, ns, local), opt_self)
+            apply_after_group(start_tag_open_deriv(p.p1, ns, local, memo), opt_self)
           when P_AFTER
-            apply_after_after(start_tag_open_deriv(p.p1, ns, local), p.p2)
+            apply_after_after(start_tag_open_deriv(p.p1, ns, local, memo), p.p2)
           when P_REF
-            start_tag_open_deriv(p.target, ns, local)
+            derivative_ref(p, memo) { start_tag_open_deriv(p.target, ns, local, memo) }
           else
             NOT_ALLOWED
           end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
         end
 
-        def apply_after_group(p, following)
-          case p.kind
+        def apply_after_group(p, following, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_AFTER
             make_after(p.p1, make_group(p.p2, following))
           when P_CHOICE
-            make_choice(apply_after_group(p.p1, following), apply_after_group(p.p2, following))
+            make_choice(apply_after_group(p.p1, following, memo), apply_after_group(p.p2, following, memo))
+          when P_REF
+            derivative_ref(p, memo) { apply_after_group(p.target, following, memo) }
           else
             NOT_ALLOWED
           end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
         end
 
-        def apply_after_interleave_left(p, right)
-          case p.kind
+        def apply_after_interleave_left(p, right, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_AFTER
             make_after(p.p1, make_interleave(p.p2, right))
           when P_CHOICE
-            make_choice(apply_after_interleave_left(p.p1, right), apply_after_interleave_left(p.p2, right))
+            make_choice(apply_after_interleave_left(p.p1, right, memo), apply_after_interleave_left(p.p2, right, memo))
+          when P_REF
+            derivative_ref(p, memo) { apply_after_interleave_left(p.target, right, memo) }
           else
             NOT_ALLOWED
           end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
         end
 
-        def apply_after_interleave_right(p, left)
-          case p.kind
+        def apply_after_interleave_right(p, left, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_AFTER
             make_after(p.p1, make_interleave(left, p.p2))
           when P_CHOICE
-            make_choice(apply_after_interleave_right(p.p1, left), apply_after_interleave_right(p.p2, left))
+            make_choice(apply_after_interleave_right(p.p1, left, memo), apply_after_interleave_right(p.p2, left, memo))
+          when P_REF
+            derivative_ref(p, memo) { apply_after_interleave_right(p.target, left, memo) }
           else
             NOT_ALLOWED
           end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
         end
 
-        def apply_after_after(p, outer_following)
-          case p.kind
+        def apply_after_after(p, outer_following, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_AFTER
             make_after(p.p1, make_after(p.p2, outer_following))
           when P_CHOICE
-            make_choice(apply_after_after(p.p1, outer_following), apply_after_after(p.p2, outer_following))
+            make_choice(apply_after_after(p.p1, outer_following, memo), apply_after_after(p.p2, outer_following, memo))
+          when P_REF
+            derivative_ref(p, memo) { apply_after_after(p.target, outer_following, memo) }
           else
             NOT_ALLOWED
           end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
         end
 
-        def att_deriv(p, ns, local, value, elem)
-          case p.kind
+        def att_deriv(p, ns, local, value, elem, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_ATTRIBUTE
             if p.nc.matches?(ns, local) && value_match?(p.p1, value, elem)
               EMPTY
@@ -1898,51 +2092,59 @@ module Nokogiri
               NOT_ALLOWED
             end
           when P_CHOICE
-            make_choice(att_deriv(p.p1, ns, local, value, elem), att_deriv(p.p2, ns, local, value, elem))
+            make_choice(att_deriv(p.p1, ns, local, value, elem, memo), att_deriv(p.p2, ns, local, value, elem, memo))
           when P_GROUP
             make_choice(
-              make_group(att_deriv(p.p1, ns, local, value, elem), p.p2),
-              make_group(p.p1, att_deriv(p.p2, ns, local, value, elem)),
+              make_group(att_deriv(p.p1, ns, local, value, elem, memo), p.p2),
+              make_group(p.p1, att_deriv(p.p2, ns, local, value, elem, memo)),
             )
           when P_INTERLEAVE
             make_choice(
-              make_interleave(att_deriv(p.p1, ns, local, value, elem), p.p2),
-              make_interleave(p.p1, att_deriv(p.p2, ns, local, value, elem)),
+              make_interleave(att_deriv(p.p1, ns, local, value, elem, memo), p.p2),
+              make_interleave(p.p1, att_deriv(p.p2, ns, local, value, elem, memo)),
             )
           when P_ONE_OR_MORE
-            make_group(att_deriv(p.p1, ns, local, value, elem), make_choice(p, EMPTY))
+            make_group(att_deriv(p.p1, ns, local, value, elem, memo), make_choice(p, EMPTY))
           when P_AFTER
-            make_after(att_deriv(p.p1, ns, local, value, elem), p.p2)
+            make_after(att_deriv(p.p1, ns, local, value, elem, memo), p.p2)
           when P_REF
-            att_deriv(p.target, ns, local, value, elem)
+            derivative_ref(p, memo) { att_deriv(p.target, ns, local, value, elem, memo) }
           else
             NOT_ALLOWED
           end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
         end
 
-        def start_tag_close_deriv(p)
-          case p.kind
+        def start_tag_close_deriv(p, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_ATTRIBUTE
             NOT_ALLOWED
           when P_CHOICE
-            make_choice(start_tag_close_deriv(p.p1), start_tag_close_deriv(p.p2))
+            make_choice(start_tag_close_deriv(p.p1, memo), start_tag_close_deriv(p.p2, memo))
           when P_GROUP
-            make_group(start_tag_close_deriv(p.p1), start_tag_close_deriv(p.p2))
+            make_group(start_tag_close_deriv(p.p1, memo), start_tag_close_deriv(p.p2, memo))
           when P_INTERLEAVE
-            make_interleave(start_tag_close_deriv(p.p1), start_tag_close_deriv(p.p2))
+            make_interleave(start_tag_close_deriv(p.p1, memo), start_tag_close_deriv(p.p2, memo))
           when P_ONE_OR_MORE
-            make_one_or_more(start_tag_close_deriv(p.p1))
+            make_one_or_more(start_tag_close_deriv(p.p1, memo))
           when P_AFTER
-            make_after(start_tag_close_deriv(p.p1), p.p2)
+            make_after(start_tag_close_deriv(p.p1, memo), p.p2)
           when P_REF
-            start_tag_close_deriv(p.target)
+            derivative_ref(p, memo) { start_tag_close_deriv(p.target, memo) }
           else
             p
           end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
         end
 
-        def text_deriv(p, str, elem)
-          case p.kind
+        def text_deriv(p, str, elem, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_TEXT
             p
           when P_DATA
@@ -1957,24 +2159,26 @@ module Nokogiri
             tokens = str.strip.empty? ? [] : str.strip.split(/[ \t\r\n]+/)
             list_deriv(p.p1, tokens, elem).nullable ? EMPTY : NOT_ALLOWED
           when P_CHOICE
-            make_choice(text_deriv(p.p1, str, elem), text_deriv(p.p2, str, elem))
+            make_choice(text_deriv(p.p1, str, elem, memo), text_deriv(p.p2, str, elem, memo))
           when P_GROUP
-            d1 = make_group(text_deriv(p.p1, str, elem), p.p2)
-            p.p1.nullable ? make_choice(d1, text_deriv(p.p2, str, elem)) : d1
+            d1 = make_group(text_deriv(p.p1, str, elem, memo), p.p2)
+            p.p1.nullable ? make_choice(d1, text_deriv(p.p2, str, elem, memo)) : d1
           when P_INTERLEAVE
             make_choice(
-              make_interleave(text_deriv(p.p1, str, elem), p.p2),
-              make_interleave(p.p1, text_deriv(p.p2, str, elem)),
+              make_interleave(text_deriv(p.p1, str, elem, memo), p.p2),
+              make_interleave(p.p1, text_deriv(p.p2, str, elem, memo)),
             )
           when P_ONE_OR_MORE
-            make_group(text_deriv(p.p1, str, elem), make_choice(p, EMPTY))
+            make_group(text_deriv(p.p1, str, elem, memo), make_choice(p, EMPTY))
           when P_AFTER
-            make_after(text_deriv(p.p1, str, elem), p.p2)
+            make_after(text_deriv(p.p1, str, elem, memo), p.p2)
           when P_REF
-            text_deriv(p.target, str, elem)
+            derivative_ref(p, memo) { text_deriv(p.target, str, elem, memo) }
           else
             NOT_ALLOWED
           end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
         end
 
         def list_deriv(p, tokens, elem)
@@ -1996,14 +2200,77 @@ module Nokogiri
           text_deriv(p, str, elem).nullable
         end
 
-        def end_tag_deriv(p)
-          case p.kind
+        def end_tag_deriv(p, memo = nil)
+          root = memo.nil?
+          memo ||= {}.compare_by_identity
+          result = case p.kind
           when P_AFTER
             p.p1.nullable ? p.p2 : NOT_ALLOWED
           when P_CHOICE
-            make_choice(end_tag_deriv(p.p1), end_tag_deriv(p.p2))
+            make_choice(end_tag_deriv(p.p1, memo), end_tag_deriv(p.p2, memo))
+          when P_REF
+            derivative_ref(p, memo) { end_tag_deriv(p.target, memo) }
           else
             NOT_ALLOWED
+          end
+          refresh_derivative_nullability(result) if root && memo[:cycle]
+          result
+        end
+
+        def derivative_ref(p, memo)
+          entry = memo[p]
+          if entry
+            if entry[0]
+              entry[3] = true
+              memo[:cycle] = true
+              return entry[1]
+            end
+            return entry[2]
+          end
+
+          proxy = Pattern.new(P_REF, nil, nil, nil, nil, nil, nil, nil, nil, p.name, false)
+          entry = [true, proxy, nil, false]
+          memo[p] = entry
+          result = yield
+          proxy.target = result
+          entry[0] = false
+          entry[2] = result
+          entry[3] ? proxy : result
+        end
+
+        def refresh_derivative_nullability(root)
+          seen = {}.compare_by_identity
+          nodes = []
+          stack = [root]
+          until stack.empty?
+            pat = stack.pop
+            next if pat.nil? || seen.key?(pat)
+
+            seen[pat] = true
+            nodes << pat if pat.id == 0 && !pat.frozen?
+            stack << pat.p1
+            stack << pat.p2
+            stack << pat.target
+          end
+
+          nodes.each { |pat| pat.nullable = false }
+          changed = true
+          while changed
+            changed = false
+            nodes.each do |pat|
+              nullable = case pat.kind
+              when P_EMPTY, P_TEXT then true
+              when P_CHOICE then pat.p1.nullable || pat.p2.nullable
+              when P_GROUP, P_INTERLEAVE then pat.p1.nullable && pat.p2.nullable
+              when P_ONE_OR_MORE then pat.p1.nullable
+              when P_REF then pat.target ? pat.target.nullable : false
+              else false
+              end
+              if nullable != pat.nullable
+                pat.nullable = nullable
+                changed = true
+              end
+            end
           end
         end
 

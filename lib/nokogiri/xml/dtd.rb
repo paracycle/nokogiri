@@ -16,21 +16,63 @@ module Nokogiri
 
       def _init_dtd(doc, name, external_id, system_id)
         _init_node(doc, DTD_NODE, name, nil, 0)
-        @external_id = external_id
-        @system_id   = system_id
-        @notations   = {}
-        @elements    = {}
-        @entities    = {}
-        @dtd_attrs   = {}
+        @external_id    = external_id
+        @system_id      = system_id
+        @notations      = {}
+        @elements       = {}
+        @entities       = {}
+        @param_entities = {}
+        @dtd_attrs      = {}
+        @elem_attrs     = {}
+        @dup_elements   = nil
+        @dup_id_attrs   = nil
+        @all_attr_decls = nil
         self
       end
 
+      def _record_dup_element(qname)
+        (@dup_elements ||= []) << qname
+      end
+
+      def _dup_elements
+        @dup_elements
+      end
+
+      def _record_dup_id_attr(elem_name, attr_name)
+        (@dup_id_attrs ||= []) << [elem_name, attr_name]
+      end
+
+      def _dup_id_attrs
+        @dup_id_attrs
+      end
+
+      def _record_attr_decl_all(decl)
+        (@all_attr_decls ||= []) << decl
+      end
+
+      def _all_attr_decls
+        @all_attr_decls
+      end
+
       def _register_notation(notation)
-        @notations[notation.name] = notation
+        @notations[notation.name] ||= notation
+      end
+
+      def _has_notation?(name)
+        @notations.key?(name)
       end
 
       def _register_element(decl)
-        @elements[decl.name] = decl
+        qname = decl.prefix ? "#{decl.prefix}:#{decl.name}" : decl.name
+        @elements[qname] = decl
+      end
+
+      def _has_element?(qname)
+        @elements.key?(qname)
+      end
+
+      def _element_decl(qname)
+        @elements[qname]
       end
 
       def _register_entity(decl)
@@ -41,12 +83,42 @@ module Nokogiri
         @entities.key?(name)
       end
 
+      def _register_param_entity(decl)
+        @param_entities[decl.name] ||= decl
+      end
+
+      def _param_entity(name)
+        @param_entities[name]
+      end
+
+      def _has_param_entity?(name)
+        @param_entities.key?(name)
+      end
+
       def _notations_hash
         @notations
       end
 
       def _register_attribute(decl)
         @dtd_attrs[decl.name] = decl
+        ename = decl._elem_name
+        if ename
+          map = (@elem_attrs[ename] ||= {})
+          map[decl.name] = decl
+        end
+      end
+
+      def _has_attr_decl?(elem_name, attr_name)
+        map = @elem_attrs[elem_name]
+        map ? map.key?(attr_name) : false
+      end
+
+      def _attr_decls_for(elem_name)
+        @elem_attrs[elem_name]
+      end
+
+      def _elem_attrs_hash
+        @elem_attrs
       end
 
       def notations
@@ -78,7 +150,7 @@ module Nokogiri
       end
 
       def validate(document)
-        Pure::DtdValidator.validate(self, document)
+        Pure::DtdValidator.validate(self, document, external_subset: nil)
       end
 
       def html_dtd?
