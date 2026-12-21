@@ -53,7 +53,7 @@ module Nokogiri
 
         bin = chunk.b
         if (m = bin.match(/\A<\?xml[ \t\r\n][^>]*encoding\s*=\s*["']([^"']+)["']/i))
-          return m[1]
+          return m[1].force_encoding(Encoding::UTF_8)
         end
 
         handler = SAXHandler.new

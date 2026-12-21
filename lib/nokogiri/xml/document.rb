@@ -140,7 +140,12 @@ module Nokogiri
       def _version=(v); @version = v; end
       def _url=(v); @url = v; end
       def _encoding; @encoding; end
-      def _encoding=(v); @encoding = v; end
+      def _encoding=(v)
+        if v && v.encoding != Encoding::UTF_8
+          v = (v.encoding == Encoding::US_ASCII || v.encoding == Encoding::ASCII_8BIT) ? v.dup.force_encoding(Encoding::UTF_8) : v.encode(Encoding::UTF_8)
+        end
+        @encoding = v
+      end
       def _internal_subset=(v); @internal_subset = v; end
       def _external_subset=(v); @external_subset = v; end
       def _source_bytesize; @source_bytesize; end
@@ -228,6 +233,9 @@ module Nokogiri
             raise TypeError, "no implicit conversion of #{enc.class} into String"
           end
           enc = enc.to_str
+        end
+        if enc && enc.encoding != Encoding::UTF_8
+          enc = (enc.encoding == Encoding::US_ASCII || enc.encoding == Encoding::ASCII_8BIT) ? enc.dup.force_encoding(Encoding::UTF_8) : enc.encode(Encoding::UTF_8)
         end
         @encoding = enc
       end

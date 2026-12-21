@@ -165,7 +165,7 @@ module Nokogiri
           if chunk.valid_encoding?
             chunk
           else
-            @handler.error("Invalid byte sequence in UTF-8")
+            @handler.error("Invalid bytes in character encoding")
             chunk.scrub
           end
         elsif chunk.encoding == Encoding::ASCII_8BIT
@@ -180,7 +180,7 @@ module Nokogiri
         if source_enc == Encoding::UTF_8
           s = (raw.encoding == Encoding::UTF_8) ? raw : raw.dup.force_encoding(Encoding::UTF_8)
           unless s.valid_encoding?
-            @handler.error("Invalid byte sequence in UTF-8")
+            @handler.error("Invalid bytes in character encoding")
             s = s.scrub
           end
           s
@@ -189,12 +189,12 @@ module Nokogiri
           if s.valid_encoding?
             s.encode(Encoding::UTF_8)
           else
-            @handler.error("Invalid byte sequence in #{source_enc.name}")
+            @handler.error("Invalid bytes in character encoding")
             s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
           end
         end
-      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError => e
-        @handler.error("Invalid byte sequence: #{e.message}")
+      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError
+        @handler.error("Invalid bytes in character encoding")
         raw.dup.force_encoding(Encoding::BINARY).encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
       end
 
@@ -789,42 +789,53 @@ module Nokogiri
       end
 
       def try_parse_bang(str, pos, len, eof)
-        # Need at least 4 bytes to distinguish '<!--'
-        if pos + 3 >= len
-          return eof ? len : nil
+        if pos + 2 >= len
+          return nil unless eof
+          @handler.comment("")
+          return len
         end
 
-        if str.getbyte(pos + 2) == 45 && str.getbyte(pos + 3) == 45 # '<!--'
-          close = str.byteindex("-->", pos + 4)
-          if close
-            @handler.comment(str.byteslice(pos + 4, close - (pos + 4)))
-            return close + 3
-          elsif eof
-            @handler.error("Comment not terminated")
+        b2 = str.getbyte(pos + 2)
+        if b2 == 45 # '<!-'
+          if pos + 3 >= len
+            return nil unless eof
+            @handler.comment("-")
             return len
-          else
-            return nil
+          end
+          if str.getbyte(pos + 3) == 45 # '<!--'
+            close = str.byteindex("-->", pos + 4)
+            if close
+              @handler.comment(str.byteslice(pos + 4, close - (pos + 4)))
+              return close + 3
+            elsif eof
+              @handler.error("Comment not terminated")
+              return len
+            else
+              return nil
+            end
           end
         end
 
-        if pos + 8 < len && str.byteslice(pos + 2, 7) == "[CDATA["
-          close = str.byteindex("]]>", pos + 9)
-          if close
-            @handler.cdata_block(str.byteslice(pos + 9, close - (pos + 9)))
-            return close + 3
-          elsif eof
-            @handler.cdata_block(str.byteslice(pos + 9, len - (pos + 9)))
-            return len
-          else
-            return nil
+        # DOCTYPE (case-insensitive '<!doctype'): skip to '>' without emitting a comment
+        if b2 == 100 || b2 == 68 # 'd' or 'D'
+          if pos + 9 <= len
+            if str.byteslice(pos + 2, 7).casecmp?("doctype")
+              gt = str.byteindex(">", pos + 9)
+              return gt ? gt + 1 : (eof ? len : nil)
+            end
+          elsif !eof
+            tail = str.byteslice(pos + 2, len - (pos + 2))
+            return nil if "doctype".start_with?(tail.downcase)
           end
         end
 
-        # DOCTYPE or bogus declaration: skip to '>'
+        # Bogus comment (including <!>, <!foo>, <![CDATA[...): per libxml2 >= 2.14, emit as comment up to '>'
         gt = str.byteindex(">", pos + 2)
         if gt
+          @handler.comment(str.byteslice(pos + 2, gt - (pos + 2)))
           gt + 1
         elsif eof
+          @handler.comment(str.byteslice(pos + 2, len - (pos + 2)))
           len
         else
           nil

@@ -755,11 +755,12 @@ module Nokogiri
         raise XML::SyntaxError.new(msg)
       end
 
-      def record_error(message)
+      def record_error(message, code = nil, domain = 5, level = 2)
         err = XML::SyntaxError.new(
           message,
-          domain: 5, # XML_FROM_HTML
-          level: 2,
+          domain: domain,
+          code: code,
+          level: level,
           file: @url,
           line: @line,
           column: @pos - @line_start + 1,
@@ -779,7 +780,7 @@ module Nokogiri
           enc = input.encoding
           if (enc == Encoding::UTF_8 || enc == Encoding::US_ASCII) &&
               (explicit_enc.nil? || explicit_enc == "UTF-8" || explicit_enc == "utf-8" || explicit_enc == "US-ASCII")
-            @doc._encoding = explicit_enc || enc.name unless @is_fragment
+            @doc._encoding = explicit_enc || (enc == Encoding::UTF_8 ? "UTF-8" : "US-ASCII") unless @is_fragment
             if input.valid_encoding?
               @str = input
               @len = in_len
@@ -787,7 +788,7 @@ module Nokogiri
               @has_nul = !input.byteindex("\0").nil?
               return
             else
-              record_error("Invalid byte sequence in UTF-8")
+              record_error("Invalid bytes in character encoding", 81, 5, 2)
               @str = input.scrub
               @len = @str.bytesize
               @pos = 0
@@ -847,7 +848,7 @@ module Nokogiri
         else
           s = work.encoding == Encoding::UTF_8 ? work : work.dup.force_encoding(Encoding::UTF_8)
           unless s.valid_encoding?
-            record_error("Invalid byte sequence in UTF-8")
+            record_error("Invalid bytes in character encoding", 81, 5, 2)
             s = s.scrub
           end
           @str = s
@@ -862,11 +863,14 @@ module Nokogiri
         if s.valid_encoding?
           s.encode(Encoding::UTF_8)
         else
-          record_error("Invalid byte sequence in #{source_enc.name}")
+          record_error("Invalid bytes in character encoding", 81, 8, 3)
           s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
         end
-      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError, Encoding::ConverterNotFoundError => e
-        record_error("Encoding conversion error: #{e.message}")
+      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError
+        record_error("Invalid bytes in character encoding", 81, 8, 3)
+        s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      rescue Encoding::ConverterNotFoundError => e
+        record_error("Encoding conversion error: #{e.message}", 32, 1, 1)
         s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
       end
 
@@ -1877,42 +1881,21 @@ module Nokogiri
         end
 
         # DOCTYPE (case-insensitive '<!doctype')
-        if pos + 9 <= len
-          b2 = LOWER_BYTE[str.getbyte(pos + 2)]
-          if b2 == 100 # 'd'
-            if LOWER_BYTE[str.getbyte(pos + 3)] == 111 && # 'o'
-                LOWER_BYTE[str.getbyte(pos + 4)] == 99 && # 'c'
-                LOWER_BYTE[str.getbyte(pos + 5)] == 116 && # 't'
-                LOWER_BYTE[str.getbyte(pos + 6)] == 121 && # 'y'
-                LOWER_BYTE[str.getbyte(pos + 7)] == 112 && # 'p'
-                LOWER_BYTE[str.getbyte(pos + 8)] == 101    # 'e'
-              @pos = pos + 9
-              parse_doctype
-              return parent
-            end
-          elsif b2 == 91 && pos + 8 < len && str.byteslice(pos + 2, 7) == "[CDATA["
-            start = pos + 9
-            close = str.byteindex("]]>", start)
-            if close
-              content = str.byteslice(start, close - start)
-              @pos = close + 3
-            else
-              content = str.byteslice(start, len - start)
-              @pos = len
-            end
-            if @nocdata
-              merge_or_append_text(parent, content, start_line)
-              @can_merge_text = 1
-            else
-              @can_merge_text = 0
-              parent._append_child_fast(XML::CDATA._fast_new(@doc, content, start_line))
-            end
-            return parent
-          end
+        if pos + 9 <= len && LOWER_BYTE[str.getbyte(pos + 2)] == 100 && # 'd'
+            LOWER_BYTE[str.getbyte(pos + 3)] == 111 && # 'o'
+            LOWER_BYTE[str.getbyte(pos + 4)] == 99 &&  # 'c'
+            LOWER_BYTE[str.getbyte(pos + 5)] == 116 && # 't'
+            LOWER_BYTE[str.getbyte(pos + 6)] == 121 && # 'y'
+            LOWER_BYTE[str.getbyte(pos + 7)] == 112 && # 'p'
+            LOWER_BYTE[str.getbyte(pos + 8)] == 101    # 'e'
+          @pos = pos + 9
+          parse_doctype
+          return parent
         end
 
-        # Bogus comment / conditional HTML comment (e.g. <! comment >, <![if foo]>, <![endif]>):
-        # Per WHATWG HTML / libxml2 >= 2.14, emit as a Comment node up to '>' (or EOF).
+        # Bogus comment / conditional HTML comment (e.g. <! comment >, <![if foo]>, <![endif]>, <![CDATA[...):
+        # Per WHATWG HTML / libxml2 >= 2.14, HTML4 has no CDATA sections outside raw-text elements;
+        # emit as a Comment node up to '>' (or EOF).
         gt = str.byteindex(">", pos + 2)
         content = gt ? str.byteslice(pos + 2, gt - (pos + 2)) : str.byteslice(pos + 2, len - (pos + 2))
         content = replace_nul(content) if @has_nul

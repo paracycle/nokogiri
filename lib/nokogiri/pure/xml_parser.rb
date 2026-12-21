@@ -426,7 +426,7 @@ module Nokogiri
                 @pos = 0
                 @doc._encoding = decl_enc if decl_enc
                 unless @str.valid_encoding?
-                  record_error("Input is not proper UTF-8, indicate encoding !")
+                  record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
                   @str = @str.scrub
                   @len = @str.bytesize
                 end
@@ -445,7 +445,7 @@ module Nokogiri
                 s = input.dup.force_encoding(Encoding::UTF_8)
                 @doc._encoding = decl_enc if decl_enc
                 unless s.valid_encoding?
-                  record_error("Input is not proper UTF-8, indicate encoding !")
+                  record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
                   s = s.scrub
                 end
                 @str = s
@@ -540,7 +540,7 @@ module Nokogiri
             @doc._encoding ||= decl_enc if decl_enc
           end
           unless s.valid_encoding?
-            record_error("Input is not proper UTF-8, indicate encoding !")
+            record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
             s = s.scrub
           end
           @str = s
@@ -556,8 +556,11 @@ module Nokogiri
           bytes.dup.force_encoding(source_enc)
         end
         s.encode(Encoding::UTF_8)
-      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError, Encoding::ConverterNotFoundError => e
-        record_error("Encoding conversion error: #{e.message}")
+      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError
+        record_error("Invalid bytes in character encoding", level: 3, code: 81, domain: 8)
+        s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      rescue Encoding::ConverterNotFoundError => e
+        record_error("Encoding conversion error: #{e.message}", level: 3, code: 32, domain: 1)
         s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
       end
 
@@ -2568,12 +2571,12 @@ module Nokogiri
         dtd._register_notation(XML::Notation.new(name, pub_id, sys_id)) if name
       end
 
-      def record_error(message, level: 3)
+      def record_error(message, level: 3, code: 1, domain: 1)
         col = (@pos - @line_start) + 1
         err = XML::SyntaxError.new(
           message,
-          domain: 1,
-          code: 1,
+          domain: domain,
+          code: code,
           level: level,
           file: @url,
           line: @line,

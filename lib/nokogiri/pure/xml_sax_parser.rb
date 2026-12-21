@@ -456,7 +456,7 @@ module Nokogiri
         return s if s.valid_encoding?
 
         fire_start_document unless @doc_started
-        record_error("Invalid byte in UTF-8 input")
+        record_error("Invalid bytes in character encoding")
         return nil if @stopped && !@recovery
 
         s.scrub
@@ -465,9 +465,9 @@ module Nokogiri
       def transcode_bytes_to_utf8(bytes, source_enc)
         s = bytes.encoding == source_enc ? bytes : bytes.dup.force_encoding(source_enc)
         s.encode(Encoding::UTF_8)
-      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError, Encoding::ConverterNotFoundError => e
+      rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError, Encoding::ConverterNotFoundError
         fire_start_document unless @doc_started
-        record_error("Invalid byte: #{e.message}")
+        record_error("Invalid bytes in character encoding")
         return nil if @stopped && !@recovery
 
         s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
