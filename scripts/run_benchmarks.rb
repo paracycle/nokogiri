@@ -12,8 +12,15 @@ require_relative "../bench/workloads"
 
 ROOT = File.expand_path("..", __dir__)
 PURE_LIB = File.join(ROOT, "lib")
-METRICS_DIR = File.join(ROOT, "metrics")
-BASELINE_PATH = File.join(METRICS_DIR, "benchmark_baseline.json")
+TRACKED_METRICS_DIR = File.join(ROOT, "metrics")
+METRICS_DIR = begin
+  env_dir = ENV["NOKOGIRI_METRICS_DIR"]
+  env_dir && !env_dir.empty? ? File.expand_path(env_dir) : TRACKED_METRICS_DIR
+end
+BASELINE_PATH = begin
+  live_baseline = File.join(METRICS_DIR, "benchmark_baseline.json")
+  File.exist?(live_baseline) ? live_baseline : File.join(TRACKED_METRICS_DIR, "benchmark_baseline.json")
+end
 WORKER_SCRIPT = File.join(ROOT, "bench", "worker.rb")
 DEFAULT_RUBY = ENV.fetch("RUBY_HEAD", RbConfig.ruby)
 
@@ -200,11 +207,17 @@ end
 
 is_full_run = options[:only].empty? && options[:category].nil?
 benchmarks_path = File.join(METRICS_DIR, "benchmarks.json")
+existing_benchmarks_path = if File.exist?(benchmarks_path)
+  benchmarks_path
+else
+  tracked = File.join(TRACKED_METRICS_DIR, "benchmarks.json")
+  File.exist?(tracked) ? tracked : nil
+end
 
 existing_by_id = {}
-if File.exist?(benchmarks_path)
+if existing_benchmarks_path
   begin
-    JSON.parse(File.read(benchmarks_path)).fetch("benchmarks", []).each do |b|
+    JSON.parse(File.read(existing_benchmarks_path)).fetch("benchmarks", []).each do |b|
       existing_by_id[b["id"]] = b
     end
   rescue StandardError

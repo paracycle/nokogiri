@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "open3"
+require "rbconfig"
+require "stringio"
 require "tmpdir"
 require "nokogiri"
 
@@ -416,6 +419,62 @@ class PureLibxml2SubsystemsTest < Minitest::Test
     assert_equal("   ", imp.at_css("head").children.first.content)
   end
 
+  def test_html4_meta_charset_casing_matches_libxml2
+    # 1. http-equiv Content-Type preserves caller encoding casing (libxml2 2.15.4)
+    html_ct = '<!DOCTYPE html><html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head><body>hello</body></html>'
+    doc_ct = Nokogiri::HTML4.parse(html_ct)
+    assert_equal("UTF-8", doc_ct.encoding)
+    assert_equal("utf-8", doc_ct.meta_encoding)
+    assert_includes(doc_ct.to_html, 'content="text/html; charset=UTF-8"')
+    assert_includes(doc_ct.to_html(encoding: "utf-8"), 'content="text/html; charset=utf-8"')
+    assert_includes(doc_ct.to_html(encoding: "UTF-8"), 'content="text/html; charset=UTF-8"')
+    assert_includes(doc_ct.serialize(encoding: "utf-8"), 'content="text/html; charset=utf-8"')
+
+    iso_lower = doc_ct.to_html(encoding: "iso-8859-1")
+    assert_equal(Encoding::ISO_8859_1, iso_lower.encoding)
+    assert_includes(iso_lower.encode("UTF-8"), 'content="text/html; charset=iso-8859-1"')
+
+    iso_upper = doc_ct.to_html(encoding: "ISO-8859-1")
+    assert_equal(Encoding::ISO_8859_1, iso_upper.encoding)
+    assert_includes(iso_upper.encode("UTF-8"), 'content="text/html; charset=ISO-8859-1"')
+
+    io = StringIO.new
+    doc_ct.write_to(io, encoding: "utf-8")
+    assert_includes(io.string, 'content="text/html; charset=utf-8"')
+    assert_equal("utf-8", doc_ct.meta_encoding) # DOM attribute unchanged
+
+    # 2. <meta charset="utf-8"> with and without explicit encoding:
+    html_mc = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>hello</body></html>'
+    doc_mc = Nokogiri::HTML4.parse(html_mc)
+    assert_includes(doc_mc.to_html, '<meta charset="UTF-8">')
+    assert_includes(doc_mc.to_html(encoding: "utf-8"), '<meta charset="utf-8">')
+    assert_includes(doc_mc.to_html(encoding: "UTF-8"), '<meta charset="UTF-8">')
+    assert_includes(doc_mc.to_html(encoding: "iso-8859-1").encode("UTF-8"), '<meta charset="iso-8859-1">')
+    assert_includes(doc_mc.to_html(encoding: "ISO-8859-1").encode("UTF-8"), '<meta charset="ISO-8859-1">')
+
+    # 3. Auto-injected <meta charset="..."> inside <head>
+    doc_nometa = Nokogiri::HTML4.parse("<!DOCTYPE html><html><head><title>x</title></head><body>hi</body></html>")
+    assert_includes(doc_nometa.to_html, '<meta charset="UTF-8">')
+    assert_includes(doc_nometa.to_html(encoding: "utf-8"), '<meta charset="utf-8">')
+    assert_includes(doc_nometa.to_html(encoding: "iso-8859-1").encode("UTF-8"), '<meta charset="iso-8859-1">')
+
+    # 4. Binary (ASCII-8BIT) input with lowercase utf-8 meta canonicalizes doc.encoding to "UTF-8"
+    doc_bin = Nokogiri::HTML4.parse(html_ct.b)
+    assert_equal("UTF-8", doc_bin.encoding)
+    assert_equal("utf-8", doc_bin.meta_encoding)
+    assert_includes(doc_bin.to_html, 'content="text/html; charset=UTF-8"')
+    assert_includes(doc_bin.to_html(encoding: "utf-8"), 'content="text/html; charset=utf-8"')
+
+    # 5. meta_encoding= and doc.encoding=
+    doc_ct.meta_encoding = "utf-8"
+    assert_equal("utf-8", doc_ct.meta_encoding)
+    assert_includes(doc_ct.to_html, 'content="text/html; charset=UTF-8"')
+    assert_includes(doc_ct.to_html(encoding: "utf-8"), 'content="text/html; charset=utf-8"')
+
+    doc_ct.encoding = "utf-8"
+    assert_includes(doc_ct.to_html, 'content="text/html; charset=utf-8"')
+  end
+
   # --- 7. Ractor Safety ---
 
   def test_all_six_subsystems_are_ractor_safe
@@ -450,5 +509,43 @@ class PureLibxml2SubsystemsTest < Minitest::Test
     end.value
 
     assert_equal([1230.0, "1.23456789012346e+19", "UTF-8", ["elem"], true, true, true, true, "\u0102"], result)
+  end
+
+  def test_selector_cache_without_ractor_main_predicate
+    skip("Ractor not available") unless defined?(Ractor)
+
+    lib_dir = File.expand_path("../../lib", __dir__)
+    script = <<~RUBY
+      Ractor.singleton_class.undef_method(:main?) if Ractor.respond_to?(:main?)
+      raise "Ractor.main? still defined" if Ractor.respond_to?(:main?)
+
+      require "nokogiri"
+
+      Nokogiri::CSS::SelectorCache.clear_cache
+      Nokogiri::CSS::SelectorCache["k"] = "v"
+      raise "main [] failed" unless Nokogiri::CSS::SelectorCache["k"] == "v"
+
+      xp = Nokogiri::CSS.xpath_for("div.foo > span")
+      raise "xpath_for failed" unless xp == ["//div[contains(concat(' ',normalize-space(@class),' '),' foo ')]/span"]
+
+      ractor_res = Ractor.new do
+        Nokogiri::CSS::SelectorCache["rk"] = "rv"
+        got = Nokogiri::CSS::SelectorCache["rk"]
+        Nokogiri::CSS::SelectorCache.clear_cache
+        after = Nokogiri::CSS::SelectorCache["rk"]
+        Nokogiri::CSS::SelectorCache.clear_cache(true)
+        [got, after, Nokogiri::CSS.xpath_for("p > a")]
+      end.value
+      raise "ractor cache failed: \#{ractor_res.inspect}" unless ractor_res == ["rv", nil, ["//p/a"]]
+
+      Nokogiri::CSS::SelectorCache.clear_cache(true)
+      raise "main clear_cache failed" unless Nokogiri::CSS::SelectorCache["k"].nil?
+      print "OK"
+    RUBY
+
+    out, err, status = Open3.capture3(RbConfig.ruby, "-w", "-I#{lib_dir}", "-e", script)
+    assert(status.success?, "Subprocess failed: stdout=#{out.inspect} stderr=#{err.inspect}")
+    assert_equal("OK", out)
+    assert_equal("", err, "Expected zero -w warnings, got: #{err}")
   end
 end

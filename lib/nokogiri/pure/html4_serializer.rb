@@ -123,11 +123,6 @@ module Nokogiri
         def initialize(encoding, indentation, save_options, cap)
           @buf           = Pure::BinaryBuffer.new(cap)
           @encoding      = encoding
-          @meta_encoding = if encoding && (encoding.casecmp?("utf-8") || encoding.casecmp?("utf8"))
-            "UTF-8"
-          else
-            encoding
-          end
           @indentation   = indentation
           @format        = (save_options & SO::FORMAT) != 0
           @indent_active = @format && !indentation.empty?
@@ -645,9 +640,9 @@ module Nokogiri
 
             if is_meta_rewrite
               if aname == "charset"
-                av = @meta_encoding
+                av = @encoding
               elsif is_content_type_meta && aname == "content" && av
-                av = av.sub(/(charset\s*=\s*)[\w-]+/i, "\\1#{@meta_encoding}")
+                av = av.sub(/(charset\s*=\s*)[\w-]+/i, "\\1#{@encoding}")
               end
             end
 
@@ -758,16 +753,16 @@ module Nokogiri
 
             if inject_meta
               if first.nil?
-                buf.append_as_bytes('<meta charset="', @meta_encoding, '">')
+                buf.append_as_bytes('<meta charset="', @encoding, '">')
                 buf.append_as_bytes(close_s || "</head>")
                 return
               elsif @format
                 ft = first._node_type
                 buf << "\n"
-                buf.append_as_bytes('<meta charset="', @meta_encoding, '">')
+                buf.append_as_bytes('<meta charset="', @encoding, '">')
                 buf << "\n" if ft != XML::Node::TEXT_NODE && ft != XML::Node::ENTITY_REF_NODE
               else
-                buf.append_as_bytes('<meta charset="', @meta_encoding, '">')
+                buf.append_as_bytes('<meta charset="', @encoding, '">')
               end
             end
           else

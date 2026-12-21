@@ -864,7 +864,13 @@ module Nokogiri
           enc = input.encoding
           if (enc == Encoding::UTF_8 || enc == Encoding::US_ASCII) &&
               (explicit_enc.nil? || explicit_enc == "UTF-8" || explicit_enc == "utf-8" || explicit_enc == "US-ASCII")
-            @doc._encoding = explicit_enc || (enc == Encoding::UTF_8 ? "UTF-8" : "US-ASCII") unless @is_fragment
+            @doc._encoding = if explicit_enc.nil?
+              enc == Encoding::UTF_8 ? "UTF-8" : "US-ASCII"
+            elsif explicit_enc == "utf-8"
+              "UTF-8"
+            else
+              explicit_enc
+            end unless @is_fragment
             if input.valid_encoding?
               @str = input
               @len = in_len
@@ -908,7 +914,8 @@ module Nokogiri
         source_enc = nil
 
         if explicit_enc && !explicit_enc.empty?
-          @doc._encoding = explicit_enc.to_s unless @is_fragment
+          enc_str = explicit_enc.to_s
+          @doc._encoding = (enc_str.casecmp?("utf-8") || enc_str.casecmp?("utf8")) ? "UTF-8" : enc_str unless @is_fragment
           source_enc = Nokogiri::EncodingHandler.resolve_encoding(explicit_enc)
         end
 

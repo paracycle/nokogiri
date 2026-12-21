@@ -25,7 +25,11 @@ require "time"
 ROOT = File.expand_path("..", __dir__)
 WORKER_SCRIPT = File.join(__dir__, "diff_fuzz_worker.rb")
 PURE_LIB = File.join(ROOT, "lib")
-METRICS_DIR = File.join(ROOT, "metrics")
+TRACKED_METRICS_DIR = File.join(ROOT, "metrics")
+METRICS_DIR = begin
+  env_dir = ENV["NOKOGIRI_METRICS_DIR"]
+  env_dir && !env_dir.empty? ? File.expand_path(env_dir) : TRACKED_METRICS_DIR
+end
 DEFAULT_RECORD_PATH = File.join(METRICS_DIR, "fuzzing.json")
 DEFAULT_RUBY = ENV.fetch("RUBY_HEAD", RbConfig.ruby)
 
@@ -2340,9 +2344,15 @@ begin
     native_ver = workers[:native]&.handshake&.dig("version") || "unknown"
 
     prev_campaign_cases = CAMPAIGN_BASE_CASES
-    if File.exist?(options[:record_path])
+    prev_record_path = if File.exist?(options[:record_path])
+      options[:record_path]
+    else
+      tracked = File.join(TRACKED_METRICS_DIR, "fuzzing.json")
+      File.exist?(tracked) ? tracked : nil
+    end
+    if prev_record_path
       begin
-        prev = JSON.parse(File.read(options[:record_path]))
+        prev = JSON.parse(File.read(prev_record_path))
         prev_total = prev.dig("campaign", "total_cases_run").to_i
         prev_campaign_cases = [prev_total, CAMPAIGN_BASE_CASES].max
       rescue StandardError

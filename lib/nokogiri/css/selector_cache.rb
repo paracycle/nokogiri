@@ -8,7 +8,7 @@ module Nokogiri
 
       class << self
         def [](key)
-          if !defined?(Ractor) || Ractor.main?
+          if !defined?(Ractor) || Ractor.current == Ractor.main
             @mutex.synchronize { @cache[key] }
           else
             (Thread.current[:nokogiri_css_selector_cache] ||= {})[key]
@@ -16,7 +16,7 @@ module Nokogiri
         end
 
         def []=(key, value)
-          if !defined?(Ractor) || Ractor.main?
+          if !defined?(Ractor) || Ractor.current == Ractor.main
             @mutex.synchronize { @cache[key] = value }
           else
             (Thread.current[:nokogiri_css_selector_cache] ||= {})[key] = value
@@ -24,7 +24,7 @@ module Nokogiri
         end
 
         def clear_cache(create_new_object = false)
-          if !defined?(Ractor) || Ractor.main?
+          if !defined?(Ractor) || Ractor.current == Ractor.main
             @mutex.synchronize do
               if create_new_object
                 @cache = {}
