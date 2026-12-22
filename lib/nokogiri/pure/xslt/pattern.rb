@@ -278,6 +278,7 @@ module Nokogiri
             nt = node._node_type
             if step.axis == AXIS_ATTR
               return false unless nt == ATTRIBUTE_NODE
+              return true if step.test_type == TEST_NODE
               return _principal_name_matches?(step, node)
             end
 

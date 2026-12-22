@@ -12,6 +12,7 @@ task :check_manifest, [:verbose] do |_, args|
     .bundle
     .DS_Store
     .git
+    .github
     .ruby-lsp
     .vscode
     bench

@@ -72,10 +72,16 @@ module Nokogiri
         @in_body          = false
         @seen_head        = false
         @seen_body        = false
+        @at_doc_start     = true
 
-        # Incremental buffer for PushParser
+        # Incremental buffer for PushParser & streaming parse_io/parse_file
         @buffer           = +""
         @raw_buf          = String.new(encoding: Encoding::ASCII_8BIT)
+        @stream_enc       = encoding
+        @enc_resolved     = false
+        @bom_enc          = nil
+        @meta_enc_applied = false
+        @enc_conv         = nil
         @raw_mode_tag     = nil # Tag name if paused inside <script>/<style>/<title>/<textarea>
         @raw_mode_rcdata  = false
         @line             = 1
@@ -97,18 +103,96 @@ module Nokogiri
         finish_document
       end
 
+      # Incremental streaming IO parser (O(1) buffer memory, emits callbacks before EOF)
+      def parse_io(io)
+        mode, reusable = classify_stream_io(io)
+        if mode == :readpartial
+          if reusable
+            buf = String.new(capacity: 16384, encoding: Encoding::ASCII_8BIT)
+            while !@finished
+              begin
+                chunk = io.readpartial(16384, buf)
+              rescue EOFError
+                break
+              end
+              break if chunk.nil?
+              next if chunk.empty?
+              feed_chunk(chunk, false)
+            end
+          else
+            while !@finished
+              begin
+                chunk = io.readpartial(16384)
+              rescue EOFError
+                break
+              end
+              break if chunk.nil?
+              next if chunk.empty?
+              feed_chunk(chunk, false)
+            end
+          end
+        else
+          arity = io.method(:read).arity
+          if arity == 0
+            data = io.read
+            feed_chunk(data, false) if data && !data.empty?
+          else
+            while !@finished
+              chunk = io.read(16384)
+              break if chunk.nil? || chunk.empty?
+              feed_chunk(chunk, false)
+            end
+          end
+        end
+
+        feed_chunk("", true) unless @finished
+        nil
+      end
+
       def feed_chunk(chunk, last_chunk = false)
         start_doc_once
 
         if chunk && !chunk.empty?
-          decoded = decode_chunk(chunk, last_chunk)
-          @buffer << decoded if decoded && !decoded.empty?
-        elsif last_chunk && !@raw_buf.empty?
-          decoded = decode_chunk("".b, true)
-          @buffer << decoded if decoded && !decoded.empty?
+          if @encoding.nil? && !@enc_resolved && chunk.encoding != Encoding::ASCII_8BIT &&
+              chunk.encoding != Encoding::UTF_8 && chunk.encoding != Encoding::US_ASCII
+            @stream_enc = chunk.encoding
+            @enc_resolved = true
+          end
+          @raw_buf << (chunk.encoding == Encoding::ASCII_8BIT ? chunk : chunk.b)
         end
 
-        consume_buffer(last_chunk)
+        unless @enc_resolved
+          if @raw_buf.bytesize == 0
+            if last_chunk
+              @enc_resolved = true
+              @stream_enc ||= Encoding::UTF_8
+              consume_buffer(true)
+              finish_document
+            end
+            return
+          end
+
+          unless last_chunk
+            rlen = @raw_buf.bytesize
+            b0 = @raw_buf.getbyte(0)
+            if b0 == 0xEF || b0 == 0xFF || b0 == 0xFE || b0 == 0x00
+              return if rlen < 4
+            elsif b0 == 60 # '<'
+              return if rlen < 2
+              b1 = @raw_buf.getbyte(1)
+              if b1 == 0x00
+                return if rlen < 4
+              elsif b1 == 63 && @encoding.nil? # '<?xml ... encoding="..." ?>'
+                return unless @raw_buf.byteindex(">")
+              end
+            end
+          end
+
+          resolve_stream_encoding
+          @enc_resolved = true
+        end
+
+        decode_and_consume(last_chunk)
         finish_document if last_chunk
       end
 
@@ -149,36 +233,162 @@ module Nokogiri
         @handler.end_document
       end
 
+      def classify_stream_io(io)
+        return [:read, false] unless io.respond_to?(:readpartial)
+
+        rm = io.method(:read)
+        rpm = io.method(:readpartial)
+        return [:read, false] if rpm.arity == 0
+
+        if rm.owner == rpm.owner
+          return [:readpartial, rpm.owner == IO]
+        end
+
+        if defined?(StringIO) && rm.owner == StringIO && rpm.owner == StringIO.instance_method(:readpartial).owner
+          return [:readpartial, true]
+        end
+
+        [:read, false]
+      rescue NameError
+        [:read, false]
+      end
+
+      # The HTML half of libxml2's xmlDetectEncoding: UTF-8/UTF-16 BOMs, or a BOM-less UTF-16 "<?".
+      # HTML never sniffs UTF-32, and never guesses UTF-16 from a plain "<".
+      # Returns [encoding or nil, BOM bytes to skip].
+      def detect_bom(raw)
+        return [nil, 0] if raw.bytesize < 4
+
+        b0 = raw.getbyte(0)
+        b1 = raw.getbyte(1)
+        b2 = raw.getbyte(2)
+        if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF
+          [Encoding::UTF_8, 3]
+        elsif b0 == 0xFF && b1 == 0xFE
+          [Encoding::UTF_16LE, 2]
+        elsif b0 == 0xFE && b1 == 0xFF
+          [Encoding::UTF_16BE, 2]
+        elsif @encoding.nil? && b0 == 0x3C && b1 == 0 && b2 == 0x3F && raw.getbyte(3) == 0
+          [Encoding::UTF_16LE, 0]
+        elsif @encoding.nil? && b0 == 0 && b1 == 0x3C && b2 == 0 && raw.getbyte(3) == 0x3F
+          [Encoding::UTF_16BE, 0]
+        else
+          [nil, 0]
+        end
+      end
+
       def prepare_full_input(raw_input)
         return "" if raw_input.empty?
 
-        # Determine encoding: explicit override wins; otherwise detect from <meta charset> / XML decl
-        source_enc = @encoding
+        bom_enc, bom_skip = detect_bom(raw_input)
+        work = raw_input
+        if bom_skip > 0 && (@encoding.nil? || bom_enc == @encoding || (@encoding == Encoding::US_ASCII && bom_enc == Encoding::UTF_8))
+          work = raw_input.byteslice(bom_skip, raw_input.bytesize - bom_skip)
+        else
+          bom_enc = nil if bom_skip > 0
+        end
+
+        # Determine encoding: explicit override wins; otherwise BOM, then <meta charset> / XML decl
+        source_enc = @encoding || bom_enc
         unless source_enc
-          detected = detect_meta_encoding_fast(raw_input)
-          if detected
-            source_enc = Nokogiri::EncodingHandler.resolve_encoding(detected)
-          end
+          detected = detect_meta_encoding_fast(work)
+          source_enc = resolve_declared_encoding(detected) if detected
         end
 
         if source_enc.nil?
-          if raw_input.encoding != Encoding::ASCII_8BIT && raw_input.encoding != Encoding::UTF_8 && raw_input.encoding != Encoding::US_ASCII
-            source_enc = raw_input.encoding
+          if work.encoding != Encoding::ASCII_8BIT && work.encoding != Encoding::UTF_8 && work.encoding != Encoding::US_ASCII
+            source_enc = work.encoding
           else
             source_enc = Encoding::UTF_8
           end
         end
 
-        transcode_with_errors(raw_input, source_enc)
+        transcode_with_errors(work, source_enc)
       end
 
-      def decode_chunk(chunk, last_chunk = true)
-        source_enc = @encoding
-        if source_enc.nil? || source_enc == Encoding::UTF_8 || source_enc == Encoding::US_ASCII
-          if chunk.encoding != Encoding::ASCII_8BIT && chunk.encoding != Encoding::UTF_8 && chunk.encoding != Encoding::US_ASCII
-            return transcode_with_errors(chunk, chunk.encoding)
+      def resolve_stream_encoding
+        raw = @raw_buf
+        bom_enc, bom_skip = detect_bom(raw)
+        if bom_skip > 0
+          if @encoding.nil? || bom_enc == @encoding || (@encoding == Encoding::US_ASCII && bom_enc == Encoding::UTF_8)
+            @raw_buf = raw.byteslice(bom_skip, raw.bytesize - bom_skip)
+            raw = @raw_buf
+            @bom_enc = bom_enc
           end
-          @raw_buf << (chunk.encoding == Encoding::ASCII_8BIT ? chunk : chunk.b)
+        elsif bom_enc
+          @bom_enc = bom_enc
+        end
+
+        if @encoding
+          @stream_enc = @encoding
+        elsif @bom_enc
+          @stream_enc = @bom_enc
+        else
+          detected = detect_meta_encoding_fast(raw)
+          if detected && (resolved = resolve_declared_encoding(detected))
+            @stream_enc = resolved
+            @meta_enc_applied = true
+          else
+            @stream_enc = Encoding::UTF_8
+          end
+        end
+      end
+
+      def append_to_buffer(decoded)
+        if @buffer.empty?
+          @buffer = decoded.frozen? ? decoded.dup : decoded
+        else
+          @buffer = @buffer.frozen? ? (@buffer + decoded) : (@buffer << decoded)
+        end
+      end
+
+      def first_non_ascii_index(raw)
+        return nil if raw.ascii_only?
+
+        i = 0
+        rlen = raw.bytesize
+        while i < rlen
+          return i if raw.getbyte(i) >= 128
+          i += 1
+        end
+        nil
+      end
+
+      def decode_and_consume(last_chunk)
+        loop do
+          if @raw_buf.empty?
+            if last_chunk && @enc_conv
+              decoded = decode_raw_buf_step(true)
+              append_to_buffer(decoded) if decoded && !decoded.empty?
+            end
+            consume_buffer(last_chunk)
+            return
+          end
+
+          # While still before <body> in autodetect mode, parse any ASCII prefix before the first
+          # non-ASCII byte so a chunk-split <meta charset="..."> switches @stream_enc in time.
+          if @encoding.nil? && @bom_enc.nil? && !@meta_enc_applied && !@in_body &&
+              (@stream_enc.nil? || @stream_enc == Encoding::UTF_8 || @stream_enc == Encoding::US_ASCII)
+            non_ascii = first_non_ascii_index(@raw_buf)
+            if non_ascii && non_ascii > 0
+              prefix = @raw_buf.byteslice(0, non_ascii).force_encoding(Encoding::UTF_8)
+              @raw_buf = @raw_buf.byteslice(non_ascii, @raw_buf.bytesize - non_ascii)
+              append_to_buffer(prefix)
+              consume_buffer(false)
+              next
+            end
+          end
+
+          decoded = decode_raw_buf_step(last_chunk)
+          append_to_buffer(decoded) if decoded && !decoded.empty?
+          consume_buffer(last_chunk)
+          return
+        end
+      end
+
+      def decode_raw_buf_step(last_chunk)
+        enc = @stream_enc || Encoding::UTF_8
+        if enc == Encoding::UTF_8 || enc == Encoding::US_ASCII
           rlen = @raw_buf.bytesize
           return "" if rlen == 0
 
@@ -201,7 +411,65 @@ module Nokogiri
           end
           s
         else
-          transcode_with_errors(chunk, source_enc)
+          ec = (@enc_conv ||= Encoding::Converter.new(enc, Encoding::UTF_8))
+          s = String.new("", encoding: Encoding::UTF_8)
+          loop do
+            res = ec.primitive_convert(@raw_buf, s, nil, nil, partial_input: !last_chunk)
+            if res == :finished || res == :source_buffer_empty
+              break
+            elsif res == :destination_buffer_full
+              next
+            else
+              msg = "Invalid bytes in character encoding"
+              @handler.error(msg)
+              if @push_mode && @encoding && (@options & XML::ParseOptions::RECOVER) == 0
+                raise XML::SyntaxError.new(msg, line: @line, column: @column, level: 2)
+              end
+              s << "\uFFFD"
+            end
+          end
+          s
+        end
+      end
+
+      def maybe_apply_meta_encoding(attrs)
+        charset = nil
+        has_content_type = false
+        content_val = nil
+        i = 0
+        len = attrs.length
+        while i < len
+          pair = attrs[i]
+          aname = pair[0]
+          aval = pair[1]
+          if aval
+            if aname == "charset"
+              cs = aval.strip
+              unless cs.empty?
+                charset = cs
+                break
+              end
+            elsif aname == "http-equiv"
+              has_content_type = true if aval.strip.casecmp?("content-type")
+            elsif aname == "content"
+              content_val = aval
+            end
+          end
+          i += 1
+        end
+
+        if charset.nil? && has_content_type && content_val
+          if (m = content_val.match(/\bcharset\s*=\s*["']?([\w\-]+)/i))
+            charset = m[1]
+          end
+        end
+        return unless charset && !charset.empty?
+
+        resolved = resolve_declared_encoding(charset)
+        if resolved
+          @stream_enc = resolved
+          @enc_conv = nil
+          @meta_enc_applied = true
         end
       end
 
@@ -244,6 +512,21 @@ module Nokogiri
       rescue Encoding::InvalidByteSequenceError, Encoding::UndefinedConversionError
         @handler.error("Invalid bytes in character encoding")
         raw.dup.force_encoding(Encoding::BINARY).encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      end
+
+      # libxml2 htmlCharEncCheckAsciiCompatible: a declaration we could read as ASCII cannot name an
+      # encoding that garbles ASCII (UTF-16/UTF-32/UTF-7), so such a <meta charset> is ignored.
+      # Probed rather than Encoding#ascii_compatible?, which is false for ISO-2022-JP.
+      ASCII_PROBE = "<a A=\"/>"
+      private_constant :ASCII_PROBE
+
+      def resolve_declared_encoding(label)
+        enc = Nokogiri::EncodingHandler.resolve_encoding(label)
+        return enc if enc.nil? || enc.ascii_compatible?
+
+        enc if ASCII_PROBE.dup.force_encoding(enc).encode(Encoding::UTF_8) == ASCII_PROBE
+      rescue EncodingError
+        nil
       end
 
       # Fast byte-level scan of head section for <meta charset=...> or <meta http-equiv="Content-Type" content="...charset=...">
@@ -311,12 +594,20 @@ module Nokogiri
               # Keep tail in buffer in case '</script>' (or '&entity' in RCDATA) straddles chunk boundary
               keep = @raw_mode_tag.bytesize + 4
               safe_end = len - keep
+              if safe_end > pos
+                pend = str.byterindex("</")
+                if pend && pend >= pos && pend < safe_end && pend + 2 + @raw_mode_tag.bytesize <= len
+                  if str.byteslice(pend + 2, @raw_mode_tag.bytesize).casecmp?(@raw_mode_tag)
+                    safe_end = pend
+                  end
+                end
+              end
               while safe_end > pos && (str.getbyte(safe_end) & 0xC0) == 0x80
                 safe_end -= 1
               end
               if @raw_mode_rcdata && safe_end > pos
                 bi = safe_end - 1
-                min_bi = safe_end - 12
+                min_bi = safe_end - 36
                 min_bi = pos if min_bi < pos
                 while bi >= min_bi
                   cb = str.getbyte(bi)
@@ -393,7 +684,7 @@ module Nokogiri
             # If streaming (not eof) and there's a dangling '&' near the end, hold it back
             if !eof && lt.nil?
               amp_tail = str.byterindex("&")
-              if amp_tail && amp_tail >= pos && (len - amp_tail) <= 12 && !str.byteindex(";", amp_tail)
+              if amp_tail && amp_tail >= pos && (len - amp_tail) <= 36 && !str.byteindex(";", amp_tail)
                 text_end = amp_tail
                 break if text_end == pos
               end
@@ -429,6 +720,7 @@ module Nokogiri
           end
         end
 
+        @at_doc_start = false if pos > 0
         @buffer = pos < len ? str.byteslice(pos, len - pos) : +""
       end
 
@@ -764,6 +1056,7 @@ module Nokogiri
               return nil unless eof
               @handler.error("AttValue: \" or ' expected")
               attrs << [attr_name, ""]
+              unclosed_eof = true
               break
             end
 
@@ -800,6 +1093,10 @@ module Nokogiri
             # Boolean / valueless attribute in HTML4 SAX passes nil as value (libxml2 compatible)
             attrs << [attr_name, nil]
           end
+        end
+
+        if tag_name == "meta" && @encoding.nil? && @bom_enc.nil? && !@meta_enc_applied && !attrs.empty?
+          maybe_apply_meta_encoding(attrs)
         end
 
         flags = TAG_FLAGS[tag_id]
@@ -890,19 +1187,23 @@ module Nokogiri
         elsif str.getbyte(pos) == 62 # '>'
           pos += 1
         else
-          @handler.error("expected '>'")
           if str.getbyte(pos) != 60
             gt = str.byteindex(">", pos)
             lt = str.byteindex("<", pos)
             if gt && (lt.nil? || gt < lt)
+              @handler.error("expected '>'")
               pos = gt + 1
             elsif lt
+              @handler.error("expected '>'")
               pos = lt
             elsif eof
+              @handler.error("expected '>'")
               pos = len
             else
               return nil
             end
+          else
+            @handler.error("expected '>'")
           end
         end
 
@@ -1006,7 +1307,7 @@ module Nokogiri
         return if tpos == tstart
 
         target = str.byteslice(tstart, tpos - tstart)
-        return if pos == 0 && target.casecmp?("xml")
+        return if @at_doc_start && pos == 0 && target.casecmp?("xml")
 
         dstart = tpos
         while dstart < inner_end && (table[str.getbyte(dstart)] & MASK_WS) != 0

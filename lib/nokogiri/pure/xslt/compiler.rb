@@ -28,6 +28,14 @@ module Nokogiri
         INS_MESSAGE         = 18
         INS_FUNC_RESULT     = 19
         INS_EXTENSION_ELEM  = 20
+        INS_DOCUMENT        = 21
+        INS_DEBUG           = 22
+
+        DocumentSpec = Struct.new(
+          :href_avt, :method_avt, :version_avt, :encoding_avt,
+          :omit_xml_decl_avt, :standalone_avt, :doctype_public_avt,
+          :doctype_system_avt, :indent_avt, :cdata_avt, :append_avt, :ns_map
+        )
 
         TOP_LEVEL_XSLT_ELEMENTS = {
           "import"          => true,
@@ -227,6 +235,8 @@ module Nokogiri
           end
 
           def candidates_for(node)
+            return EMPTY_ARRAY unless node.is_a?(XML::Node)
+
             t = node._node_type
             if t == XML::Node::ELEMENT_NODE
               @elem_by_name[node._name] || @elem_wildcards
@@ -420,6 +430,44 @@ module Nokogiri
           Builder.new(doc).compile
         end
 
+        # Downgrade Pure::XPathEvaluator fast paths that are unsafe in XSLT:
+        # - FAST_ATTR_EQ_VAR assumes variables are always Ruby Strings (in XSLT they can be RTFs, numbers, node-sets).
+        # - AXIS_DESCENDANT + FAST_POS_N in XPathEvaluator#append_descendant_elements passes 0 for fast_num.
+        # - Single-predicate child step with OP_VAR (e.g. item[$n]) where $n may be an RTF bypasses filter_by_predicate.
+        def self.sanitize_xpath_step(step)
+          if step.fast_kind == XPathParser::FAST_ATTR_EQ_VAR ||
+             (step.axis == XPathParser::AXIS_DESCENDANT && step.fast_kind == XPathParser::FAST_POS_N)
+            step.instance_variable_set(:@fast_kind, XPathParser::FAST_GENERAL)
+          end
+          preds = step.preds
+          if preds
+            if preds.length == 1 && !step.uses_last && preds[0].op == XPathParser::OP_VAR
+              step.instance_variable_set(:@uses_last, true)
+            end
+            preds.each { |p| sanitize_xpath_ast(p) }
+          end
+        end
+
+        def self.sanitize_xpath_ast(expr)
+          return expr unless expr.is_a?(XPathParser::Expr)
+
+          op = expr.op
+          if op == XPathParser::OP_PATH
+            expr.a&.each { |step| sanitize_xpath_step(step) }
+          elsif op == XPathParser::OP_FILTER_PATH
+            sanitize_xpath_ast(expr.a)
+            expr.b&.each { |p| sanitize_xpath_ast(p) }
+            expr.c&.each { |step| sanitize_xpath_step(step) }
+          elsif op == XPathParser::OP_FUNC
+            expr.b&.each { |arg| sanitize_xpath_ast(arg) }
+          else
+            sanitize_xpath_ast(expr.a) if expr.a.is_a?(XPathParser::Expr)
+            sanitize_xpath_ast(expr.b) if expr.b.is_a?(XPathParser::Expr)
+            sanitize_xpath_ast(expr.c) if expr.c.is_a?(XPathParser::Expr)
+          end
+          expr
+        end
+
         # Stateful compiler walking stylesheet documents (and imports/includes)
         class Builder
           def initialize(doc)
@@ -438,6 +486,8 @@ module Nokogiri
             @ns_aliases       = [] # [prec, order, style_uri, result_prefix, result_uri]
             @exslt_functions  = {}
             @top_ns_map       = {}
+            @forwards_compat  = false
+            @in_rtf           = false
             @deferred_templates = []
           end
 
@@ -466,18 +516,18 @@ module Nokogiri
             # Finalize space rules
             space_rules = @space_rules.sort_by { |r| [-r.import_precedence, -r.priority, -r.doc_order] }
 
-            # Finalize attribute sets (merge parts with same name)
-            attribute_sets = {}
+            # Finalize attribute sets (detect recursion and resolve in libxslt attributes.c order:
+            # highest-precedence own attrs first, then its use-attribute-sets, then lower-precedence parts,
+            # deduplicating static attribute names with first-wins priority).
+            raw_attr_sets = {}
             @attr_set_parts.each do |name, parts|
-              parts.sort_by! { |p| [p[0], p[1]] } # ascending prec, order so later overrides
+              parts.sort_by! { |p| [-p[0], p[1]] } # highest prec first; ascending doc order within same prec
               uses = []
-              attrs = []
-              parts.each do |part|
-                uses.concat(part[2]) if part[2]
-                attrs.concat(part[3])
-              end
-              attribute_sets[name] = AttributeSetDef.new(name, uses.uniq, attrs)
+              parts.each { |part| uses.concat(part[2]) if part[2] }
+              raw_attr_sets[name] = AttributeSetDef.new(name, uses.uniq, parts)
             end
+            check_attribute_set_recursion!(raw_attr_sets)
+            attribute_sets = resolve_attribute_sets(raw_attr_sets)
 
             # Finalize xsl:output
             output = merge_outputs
@@ -530,6 +580,7 @@ module Nokogiri
                 prec: prec,
                 ns_map: root_ns_map,
                 default_ns: default_ns,
+                forwards_compat: xsl_ver != "1.0",
               }
               return
             end
@@ -538,9 +589,8 @@ module Nokogiri
               raise RuntimeError, "Invalid XSLT root element 'xsl:#{root._name}'"
             end
 
-            unless root._get_attr_with_ns_raw("version", nil)
-              raise RuntimeError, "xsl:#{root._name}: missing required 'version' attribute"
-            end
+            ver = root._get_attr_with_ns_raw("version", nil)
+            mod_forwards = !ver.nil? && ver != "1.0"
 
             # Extract stylesheet-level exclude-result-prefixes & extension-element-prefixes
             excl_uris = { XSLT_NS => true }
@@ -557,7 +607,13 @@ module Nokogiri
 
             c = root._first_child
             while c
-              if c._node_type == XML::Node::ELEMENT_NODE
+              nt = c._node_type
+              if nt == XML::Node::TEXT_NODE || nt == XML::Node::CDATA_SECTION_NODE
+                txt = c._content
+                if txt && !txt.empty? && !XSLT.xml_whitespace?(txt)
+                  raise RuntimeError, "compilation error: misplaced text node"
+                end
+              elsif nt == XML::Node::ELEMENT_NODE
                 c_ns = c._namespace ? c._namespace.href : nil
                 if c_ns.nil? || c_ns.empty?
                   raise RuntimeError, "Found a top-level element #{c._name} with null namespace URI"
@@ -578,6 +634,10 @@ module Nokogiri
                   seen_non_import = true
                   if c_ns == XSLT_NS
                     unless TOP_LEVEL_XSLT_ELEMENTS[c._name]
+                      if mod_forwards
+                        c = c._next_sibling
+                        next
+                      end
                       raise RuntimeError, "Unknown top-level XSLT element: xsl:#{c._name}"
                     end
                     if c._name == "namespace-alias"
@@ -619,6 +679,7 @@ module Nokogiri
               excl_uris: excl_uris,
               ext_uris: ext_uris,
               elements: expanded,
+              forwards_compat: mod_forwards,
             }
           end
 
@@ -661,8 +722,13 @@ module Nokogiri
             raise RuntimeError, "xsl:namespace-alias requires stylesheet-prefix and result-prefix" unless sp && rp
 
             style_uri = (sp == "#default") ? default_ns : ns_map[sp]
-            result_prefix = (rp == "#default") ? nil : rp
-            result_uri = (rp == "#default") ? default_ns : ns_map[rp]
+            if rp == "#default"
+              result_prefix = nil
+              result_uri = default_ns || style_uri
+            else
+              result_prefix = (sp == "#default") ? rp : sp
+              result_uri = ns_map[rp]
+            end
             raise RuntimeError, "xsl:namespace-alias: undeclared stylesheet-prefix '#{sp}'" if sp != "#default" && style_uri.nil?
             raise RuntimeError, "xsl:namespace-alias: undeclared result-prefix '#{rp}'" if rp != "#default" && result_uri.nil?
 
@@ -678,6 +744,8 @@ module Nokogiri
           end
 
           def compile_module_body(mod)
+            prev_fc = @forwards_compat
+            @forwards_compat = mod[:forwards_compat] ? true : false
             prec = mod[:prec]
             if mod[:simplified]
               root = mod[:root]
@@ -723,6 +791,80 @@ module Nokogiri
               end
               # Other non-null, non-XSLT top-level elements are user data elements and ignored
             end
+          ensure
+            @forwards_compat = prev_fc
+          end
+
+          def resolve_attribute_sets(raw_sets)
+            resolved = {}
+            resolve_one = lambda do |name|
+              return resolved[name] if resolved.key?(name)
+              raw = raw_sets[name]
+              return nil unless raw
+
+              out_attrs = []
+              seen_idx = {} # key => [index, prec]
+              add_attr = lambda do |ainst, src_prec|
+                if ainst.a.is_a?(String) && (ainst.b.nil? || ainst.b.is_a?(String))
+                  key = [ainst.a, ainst.b]
+                  if (prev = seen_idx[key])
+                    # Same-precedence later attr overwrites in-place (bug-189);
+                    # lower-precedence or use-attribute-sets attr is skipped (bug-102, bug-188).
+                    out_attrs[prev[0]] = ainst if src_prec && prev[1] == src_prec
+                    return
+                  end
+                  seen_idx[key] = [out_attrs.length, src_prec]
+                end
+                out_attrs << ainst
+              end
+
+              # Group parts by import precedence (already sorted highest prec first, ascending doc order within prec)
+              by_prec = []
+              raw.attrs.each do |part|
+                if by_prec.empty? || by_prec[-1][0] != part[0]
+                  by_prec << [part[0], [part]]
+                else
+                  by_prec[-1][1] << part
+                end
+              end
+
+              by_prec.each do |prec, parts|
+                parts.each do |part|
+                  part[3].each { |ainst| add_attr.call(ainst, prec) }
+                end
+                parts.each do |part|
+                  if part[2]
+                    part[2].each do |use_name|
+                      sub = resolve_one.call(use_name)
+                      sub.attrs.each { |ainst| add_attr.call(ainst, nil) } if sub
+                    end
+                  end
+                end
+              end
+
+              resolved[name] = AttributeSetDef.new(name, [], out_attrs)
+            end
+
+            raw_sets.each_key { |k| resolve_one.call(k) }
+            resolved
+          end
+
+          def check_attribute_set_recursion!(attribute_sets)
+            state = {} # 1 = visiting, 2 = done
+            dfs = lambda do |name|
+              st = state[name]
+              if st == 1
+                raise RuntimeError, "compilation error: xsl:attribute-set : use-attribute-sets recursion detected on #{name}"
+              end
+              return if st == 2
+              state[name] = 1
+              aset = attribute_sets[name]
+              if aset && aset.use_sets
+                aset.use_sets.each { |u| dfs.call(u) if attribute_sets.key?(u) }
+              end
+              state[name] = 2
+            end
+            attribute_sets.each_key { |k| dfs.call(k) unless state[k] == 2 }
           end
 
           def compile_template(el, ns_map, default_ns, excl_uris, ext_uris, prec)
@@ -733,9 +875,6 @@ module Nokogiri
 
             if match_str.nil? && name_str.nil?
               raise RuntimeError, "xsl:template must have a 'match' or 'name' attribute"
-            end
-            if match_str.nil? && (mode_str || priority_str)
-              raise RuntimeError, "xsl:template with 'mode' or 'priority' must have a 'match' attribute"
             end
 
             explicit_prio = nil
@@ -755,7 +894,10 @@ module Nokogiri
 
             if name
               existing = @named_templates[name]
-              if existing.nil? || prec > existing.import_precedence || (prec == existing.import_precedence && order > existing.doc_order)
+              if existing && prec == existing.import_precedence
+                raise RuntimeError, "xsl:template: error duplicate name '#{name_str}'"
+              end
+              if existing.nil? || prec > existing.import_precedence
                 @named_templates[name] = TemplateRule.new(nil, nil, 0.0, prec, order, params, body, ns_map, name)
               end
             end
@@ -781,7 +923,10 @@ module Nokogiri
 
             order = next_order
             existing = @global_vars[name]
-            if existing.nil? || prec > existing.import_precedence || (prec == existing.import_precedence && order > existing.doc_order)
+            if existing && prec == existing.import_precedence
+              raise RuntimeError, "compilation error: redefinition of global variable #{name_str}"
+            end
+            if existing.nil? || prec > existing.import_precedence
               @global_vars[name] = GlobalVarDef.new(name, is_param, select_ast, children, ns_map, prec, order)
             end
           end
@@ -800,7 +945,7 @@ module Nokogiri
 
             if (cdata_str = el._get_attr_with_ns_raw("cdata-section-elements", nil))
               cdata_str.split.each do |qn|
-                uri, loc = XSLT.resolve_qname(qn, ns_map)
+                uri, loc = XSLT.resolve_qname(qn, ns_map, allow_default: true)
                 spec.cdata_section_elements[XSLT.expanded_name(uri, loc)] = true
               end
             end
@@ -881,7 +1026,13 @@ module Nokogiri
 
           def compile_decimal_format(el, ns_map)
             name_str = el._get_attr_with_ns_raw("name", nil)
-            name = name_str ? XSLT.expanded_name(*XSLT.resolve_qname(name_str, ns_map)) : nil
+            name = if name_str
+              begin
+                XSLT.expanded_name(*XSLT.resolve_qname(name_str, ns_map))
+              rescue RuntimeError
+                return
+              end
+            end
             df = DecimalFormat.new(
               decimal_separator:  el._get_attr_with_ns_raw("decimal-separator", nil)  || ".",
               grouping_separator: el._get_attr_with_ns_raw("grouping-separator", nil) || ",",
@@ -918,6 +1069,7 @@ module Nokogiri
             params = []
             body = []
             seen_body = false
+            seen_func_result = false
 
             c = parent._first_child
             while c
@@ -926,6 +1078,9 @@ module Nokogiri
                 txt = c._content
                 if txt && !txt.empty?
                   if preserve_ws || !XSLT.xml_whitespace?(txt)
+                    if seen_func_result
+                      raise RuntimeError, "exsltFuncResultElem: only xsl:fallback is allowed to follow func:result"
+                    end
                     seen_body = true
                     body << Instruction.new(INS_TEXT, txt, false)
                   end
@@ -946,20 +1101,33 @@ module Nokogiri
                   elsif lname == "fallback"
                     # Ignored inside supported instructions
                   else
+                    if seen_func_result
+                      raise RuntimeError, "exsltFuncResultElem: only xsl:fallback is allowed to follow func:result"
+                    end
                     seen_body = true
                     inst = compile_xslt_instruction(c, lname, c_ns_map, c_def, excl_uris, ext_uris, c_preserve)
                     body << inst if inst
                   end
                 elsif c_ns == EXSLT_FUNC && c._name == "result"
+                  if seen_func_result
+                    raise RuntimeError, "exsltFuncResultElem: only xsl:fallback is allowed to follow func:result"
+                  end
                   seen_body = true
+                  seen_func_result = true
                   select_str = c._get_attr_with_ns_raw("select", nil)
                   select_ast = select_str ? compile_xpath(select_str, "func:result") : nil
-                  children = select_ast ? nil : compile_children(c, c_ns_map, c_def, excl_uris, ext_uris, c_preserve)
+                  children = select_ast ? nil : compile_rtf_children(c, c_ns_map, c_def, excl_uris, ext_uris, c_preserve)
                   body << Instruction.new(INS_FUNC_RESULT, select_ast, children, nil, nil, c_ns_map)
                 elsif c_ns && ext_uris[c_ns]
+                  if seen_func_result
+                    raise RuntimeError, "exsltFuncResultElem: only xsl:fallback is allowed to follow func:result"
+                  end
                   seen_body = true
                   body << compile_extension_element(c, c_ns_map, c_def, excl_uris, ext_uris, c_preserve)
                 else
+                  if seen_func_result
+                    raise RuntimeError, "exsltFuncResultElem: only xsl:fallback is allowed to follow func:result"
+                  end
                   seen_body = true
                   body << compile_literal_element(c, c_ns_map, c_def, excl_uris, ext_uris, c_preserve)
                 end
@@ -1180,8 +1348,15 @@ module Nokogiri
               body = compile_children(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
               Instruction.new(INS_MESSAGE, terminate, body, nil, nil, ns_map)
 
+            when "document"
+              compile_document_element(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+
             else
-              raise RuntimeError, "Unknown XSLT instruction: xsl:#{lname}"
+              if @forwards_compat
+                compile_extension_element(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+              else
+                raise RuntimeError, "Unknown XSLT instruction: xsl:#{lname}"
+              end
             end
           end
 
@@ -1195,13 +1370,21 @@ module Nokogiri
             Instruction.new(INS_ATTRIBUTE, name_avt, ns_avt, body, nil, ns_map)
           end
 
+          def compile_rtf_children(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+            prev = @in_rtf
+            @in_rtf = true
+            compile_children(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+          ensure
+            @in_rtf = prev
+          end
+
           def compile_var_or_param(el, is_param, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
             name_str = el._get_attr_with_ns_raw("name", nil)
             raise RuntimeError, "xsl:#{el._name} missing required 'name' attribute" unless name_str
             name = XSLT.expanded_name(*XSLT.resolve_qname(name_str, ns_map))
             select_str = el._get_attr_with_ns_raw("select", nil)
             select_ast = select_str ? compile_xpath(select_str, "xsl:#{el._name}") : nil
-            children = select_ast ? nil : compile_children(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+            children = select_ast ? nil : compile_rtf_children(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
             Instruction.new(is_param ? INS_PARAM : INS_VARIABLE, name, select_ast, children, nil, ns_map)
           end
 
@@ -1226,6 +1409,18 @@ module Nokogiri
           end
 
           def compile_extension_element(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+            ns_href = el._namespace&.href
+            lname = el._name
+            if (ns_href == Functions::XT_NS && lname == "document") ||
+               (ns_href == EXSLT_COMMON && lname == "document") ||
+               (ns_href == Functions::SAXON_NS && lname == "output") ||
+               (ns_href == Functions::XALAN_REDIRECT_NS && lname == "write")
+              return compile_document_element(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+            end
+            if ns_href == Functions::LIBXSLT_NS && lname == "debug"
+              return Instruction.new(INS_DEBUG, nil, nil, nil, nil, ns_map)
+            end
+
             fallbacks = []
             c = el._first_child
             while c
@@ -1236,6 +1431,44 @@ module Nokogiri
               c = c._next_sibling
             end
             Instruction.new(INS_EXTENSION_ELEM, el.name, fallbacks, nil, nil, ns_map)
+          end
+
+          def compile_document_element(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+            ns_href = el._namespace&.href
+            href_str = if ns_href == Functions::SAXON_NS
+              el._get_attr_with_ns_raw("file", Functions::SAXON_NS) ||
+                el._get_attr_with_ns_raw("href", Functions::SAXON_NS) ||
+                el._get_attr_with_ns_raw("file", nil) ||
+                el._get_attr_with_ns_raw("href", nil)
+            elsif ns_href == Functions::XALAN_REDIRECT_NS
+              el._get_attr_with_ns_raw("file", Functions::XALAN_REDIRECT_NS) ||
+                el._get_attr_with_ns_raw("href", Functions::XALAN_REDIRECT_NS) ||
+                el._get_attr_with_ns_raw("file", nil) ||
+                el._get_attr_with_ns_raw("href", nil)
+            else
+              el._get_attr_with_ns_raw("href", nil)
+            end
+
+            avt_for = ->(name) {
+              v = el._get_attr_with_ns_raw(name, nil)
+              v ? compile_avt(v, ns_map) : nil
+            }
+            spec = DocumentSpec.new(
+              href_str ? compile_avt(href_str, ns_map) : nil,
+              avt_for.call("method"),
+              avt_for.call("version"),
+              avt_for.call("encoding"),
+              avt_for.call("omit-xml-declaration"),
+              avt_for.call("standalone"),
+              avt_for.call("doctype-public"),
+              avt_for.call("doctype-system"),
+              avt_for.call("indent"),
+              avt_for.call("cdata-section-elements"),
+              avt_for.call("append"),
+              ns_map
+            )
+            body = compile_children(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
+            Instruction.new(INS_DOCUMENT, spec, body, nil, nil, ns_map)
           end
 
           def compile_literal_element(el, ns_map, default_ns, excl_uris, ext_uris, preserve_ws)
@@ -1262,21 +1495,55 @@ module Nokogiri
               el_uri    = aliased[1]
             end
 
-            # Namespace nodes to copy onto result element: all in-scope non-excluded namespaces
+            # Namespace nodes to copy onto result element:
+            # Match libxslt transform.c:2922: inside RTFs (templ == NULL), only copy element's own ns
+            # and direct ns_defs on `el` (not inherited stylesheet-level namespaces).
             ns_defs = []
-            if default_ns && !default_ns.empty? && !local_excl[default_ns]
-              if (aliased = @alias_map[default_ns])
-                ns_defs << [aliased[0], aliased[1]] if aliased[1]
-              else
-                ns_defs << [nil, default_ns]
-              end
+            seen_ns_prefixes = {}
+            if el_uri && !el_uri.empty?
+              ns_defs << [el_prefix, el_uri]
+              seen_ns_prefixes[el_prefix] = true
             end
-            ns_map.each do |pref, uri|
-              next if pref == "xml" || local_excl[uri]
-              if (aliased = @alias_map[uri])
-                ns_defs << [aliased[0], aliased[1]] if aliased[1]
-              else
-                ns_defs << [pref, uri]
+            if @in_rtf
+              if (direct_defs = el._ns_defs)
+                direct_defs.each do |d|
+                  pref = (d.prefix.nil? || d.prefix.empty?) ? nil : d.prefix
+                  uri = d.href
+                  next if pref == "xml" || uri.nil? || uri.empty? || local_excl[uri]
+                  if (aliased = @alias_map[uri])
+                    if aliased[1] && !seen_ns_prefixes[aliased[0]]
+                      ns_defs << [aliased[0], aliased[1]]
+                      seen_ns_prefixes[aliased[0]] = true
+                    end
+                  elsif !seen_ns_prefixes[pref]
+                    ns_defs << [pref, uri]
+                    seen_ns_prefixes[pref] = true
+                  end
+                end
+              end
+            else
+              if default_ns && !default_ns.empty? && !local_excl[default_ns]
+                if (aliased = @alias_map[default_ns])
+                  if aliased[1] && !seen_ns_prefixes[aliased[0]]
+                    ns_defs << [aliased[0], aliased[1]]
+                    seen_ns_prefixes[aliased[0]] = true
+                  end
+                elsif !seen_ns_prefixes[nil]
+                  ns_defs << [nil, default_ns]
+                  seen_ns_prefixes[nil] = true
+                end
+              end
+              ns_map.each do |pref, uri|
+                next if pref.nil? || pref == "xml" || local_excl[uri]
+                if (aliased = @alias_map[uri])
+                  if aliased[1] && !seen_ns_prefixes[aliased[0]]
+                    ns_defs << [aliased[0], aliased[1]]
+                    seen_ns_prefixes[aliased[0]] = true
+                  end
+                elsif !seen_ns_prefixes[pref]
+                  ns_defs << [pref, uri]
+                  seen_ns_prefixes[pref] = true
+                end
               end
             end
 
@@ -1308,7 +1575,15 @@ module Nokogiri
               end
             end
 
-            children = compile_children(el, ns_map, default_ns, local_excl, local_ext, preserve_ws)
+            prev_fc = @forwards_compat
+            if (lv = el._get_attr_with_ns_raw("version", XSLT_NS))
+              @forwards_compat = (lv != "1.0")
+            end
+            children = begin
+              compile_children(el, ns_map, default_ns, local_excl, local_ext, preserve_ws)
+            ensure
+              @forwards_compat = prev_fc
+            end
             info = LiteralElemInfo.new(el._name, el_prefix, el_uri, ns_defs, compiled_attrs, use_attr_sets)
             Instruction.new(INS_LITERAL_ELEM, info, children, nil, nil, ns_map)
           end
@@ -1316,7 +1591,7 @@ module Nokogiri
           # --- Helpers ---
 
           def compile_xpath(str, element_name)
-            XPathParser.parse(str)
+            Compiler.sanitize_xpath_ast(XPathParser.parse(str))
           rescue XML::XPath::SyntaxError => e
             raise RuntimeError, "compilation error: element #{element_name}\n#{element_name} : could not compile expression '#{str}': #{e.message}"
           end
@@ -1403,6 +1678,12 @@ module Nokogiri
               d = defs[i]
               if d.prefix.nil? || d.prefix.empty?
                 new_def = (d.href && !d.href.empty?) ? d.href : nil
+                new_map ||= parent_map.dup
+                if new_def
+                  new_map[nil] = new_def
+                else
+                  new_map.delete(nil)
+                end
               else
                 new_map ||= parent_map.dup
                 new_map[d.prefix] = d.href

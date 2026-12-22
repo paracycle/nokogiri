@@ -465,7 +465,7 @@ The `generate-ci-images.yml` pipeline builds some containers used by the other p
 
 ### Valgrind and `ruby_memcheck`
 
-We rely heavily on Valgrind and [`ruby_memcheck`](https://github.com/Shopify/ruby_memcheck) to catch memory bugs by running in combination with every version of CRuby.
+We rely heavily on Valgrind and [`ruby_memcheck`](https://rubygems.org/gems/ruby_memcheck) to catch memory bugs by running in combination with every version of CRuby.
 
 We use suppressions primarily to quiet known small memory leaks or quirks of certain Ruby versions. See the files in the `/suppressions` directory and `/rakelib/test.rake` for more information.
 

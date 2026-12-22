@@ -81,17 +81,16 @@ module Nokogiri
           @encoding         = encoding
           @replace_entities = true
           @recovery         = true
-          @line             = 1
-          @column           = 1
+          @runner           = nil
           self
         end
 
         def line
-          @line
+          @runner ? @runner.line : 1
         end
 
         def column
-          @column
+          @runner ? @runner.column : 1
         end
 
         def parse_with(sax_parser)
@@ -99,44 +98,24 @@ module Nokogiri
             raise ArgumentError, "argument must be a Nokogiri::XML::SAX::Parser"
           end
 
-          data = case @kind
-          when :memory
-            @source
-          when :file
-            File.binread(@source)
-          when :io
-            read_all_io(@source)
-          else
-            ""
-          end
-
           runner = Pure::Html4SaxParser.new(
             sax_parser.document,
             @encoding,
             replace_entities: @replace_entities,
           )
-          runner.parse_complete(data)
-          @line   = runner.line
-          @column = runner.column
-          nil
-        end
+          @runner = runner
 
-        private
-
-        def read_all_io(io)
-          chunks = []
-          arity = io.method(:read).arity
-          if arity == 0
-            data = io.read
-            chunks << data if data && !data.empty?
-          else
-            while true
-              chunk = io.read(4096)
-              break if chunk.nil? || chunk.empty?
-              chunks << chunk
+          case @kind
+          when :memory
+            runner.parse_complete(@source)
+          when :file
+            File.open(@source, "rb") do |f|
+              runner.parse_io(f)
             end
+          when :io
+            runner.parse_io(@source)
           end
-          chunks.empty? ? "" : chunks.join
+          nil
         end
       end
     end

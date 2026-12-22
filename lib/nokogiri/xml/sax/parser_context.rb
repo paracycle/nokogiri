@@ -131,8 +131,9 @@ module Nokogiri
           when :memory
             engine.parse_memory(@source)
           when :file
-            data = File.binread(@source)
-            engine.parse_memory(data, @source)
+            File.open(@source, "rb") do |f|
+              engine.parse_io(f, @source)
+            end
           when :io
             engine.parse_io(@source)
           end

@@ -1,0 +1,285 @@
+# GitHub Actions CI workflow for paracycle/nokogiri (branch: pure-ruby)
+# Install into the public fork at: .github/workflows/ci.yml
+# Note: ensure `.github` is listed in `ignore_directories` in rakelib/check-manifest.rake
+# so `rake check_manifest` ignores `.github/workflows/ci.yml`.
+name: CI (Pure-Ruby Nokogiri)
+
+on:
+  push:
+    branches:
+      - pure-ruby
+  pull_request:
+    branches:
+      - pure-ruby
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MT_NO_PLUGINS: "1"
+  NOKOGIRI_TEST_GC_LEVEL: normal
+
+jobs:
+  test:
+    name: Ruby ${{ matrix.ruby }} (${{ matrix.jit }})
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ruby: "3.2"
+            jit: interp
+            rubyopt: ""
+            experimental: false
+          - ruby: "3.3"
+            jit: yjit
+            rubyopt: "--yjit"
+            experimental: false
+          - ruby: "3.4"
+            jit: yjit
+            rubyopt: "--yjit"
+            experimental: false
+          - ruby: "4.0"
+            jit: yjit
+            rubyopt: "--yjit"
+            experimental: false
+          - ruby: "head"
+            jit: yjit
+            rubyopt: "--yjit"
+            experimental: true
+          - ruby: "head"
+            jit: zjit
+            rubyopt: "--zjit"
+            experimental: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby & install dependencies (zero C extensions)
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+
+      - name: Verify pure-Ruby runtime & zero native extensions
+        run: |
+          bundle exec ruby ${{ matrix.rubyopt }} -Ilib -rnokogiri -e '
+            abort("Expected Nokogiri.pure_ruby? == true") unless Nokogiri.respond_to?(:pure_ruby?) && Nokogiri.pure_ruby? == true
+            abort("Expected zero C extension source files under ext/") unless Dir.glob("ext/**/*.{c,h}").empty?
+            spec = Gem::Specification.load("nokogiri.gemspec")
+            abort("Expected 0 C extensions, got #{spec.extensions.inspect}") unless spec.extensions.empty?
+            abort("Expected 0 runtime dependencies, got #{spec.runtime_dependencies.inspect}") unless spec.runtime_dependencies.empty?
+            puts "Pure-Ruby Nokogiri #{Nokogiri::VERSION} verified on #{RUBY_DESCRIPTION}"
+          '
+
+      - name: Run upstream Minitest suite (except native memory accounting)
+        run: |
+          bundle exec ruby ${{ matrix.rubyopt }} -Ilib -Itest -e '
+            files = Dir.glob("test/**/test_*.rb").sort.reject do |f|
+              # C extension allocation accounting does not apply to Ruby heap objects.
+              f == "test/test_memory_usage.rb" || f.start_with?("test/pure/")
+            end
+            abort("No upstream test files found") if files.empty?
+            puts "Loading #{files.size} upstream Minitest files..."
+            files.each { |f| require File.expand_path(f) }
+          '
+
+      - name: Check lib/**/*.rb syntax & load warnings (-w)
+        run: |
+          bundle exec ruby ${{ matrix.rubyopt }} -e '
+            require "open3"
+            require "rbconfig"
+            ruby_bin = RbConfig.ruby
+            jit_flags = "${{ matrix.rubyopt }}".split
+            rb_files = Dir.glob("lib/**/*.rb").sort
+            abort("No lib/**/*.rb files found") if rb_files.empty?
+
+            warnings = []
+            rb_files.each do |file|
+              _, stderr, status = Open3.capture3(ruby_bin, "-wc", file)
+              warnings.concat(stderr.lines.select { |l| l.include?(": warning:") })
+              warnings << "Syntax error in #{file}" unless status.success?
+            end
+
+            load_code = <<~RUBY
+              require "nokogiri"
+              Dir.glob("lib/nokogiri/**/*.rb").sort.each do |f|
+                next if f.end_with?("/jruby/dependencies.rb")
+                require File.expand_path(f)
+              end
+            RUBY
+            _, stderr, status = Open3.capture3(ruby_bin, *jit_flags, "-w", "-Ilib", "-e", load_code)
+            warnings.concat(stderr.lines.select { |l| l.include?(": warning:") })
+            warnings << "Live load exited #{status.exitstatus}: #{stderr.strip}" unless status.success?
+
+            warnings.uniq!
+            unless warnings.empty?
+              warn "lib/ warning check FAILED (#{warnings.size} warning(s)):"
+              warnings.each { |w| warn "  #{w}" }
+              exit 1
+            end
+            puts "lib/ -w check PASSED (#{rb_files.size} files, 0 warnings)"
+          '
+
+      - name: Run pure-Ruby test suite (test/pure/, -w, default + Ruby 3.2 BinaryBuffer::Fallback)
+        run: |
+          bundle exec ruby ${{ matrix.rubyopt }} -e '
+            require "open3"
+            require "rbconfig"
+            require "tmpdir"
+
+            ruby_bin = RbConfig.ruby
+            jit_flags = "${{ matrix.rubyopt }}".split
+            pure_files = Dir.glob("test/pure/test_*.rb").sort
+            abort("No test/pure/test_*.rb files found") if pure_files.empty?
+
+            fallback_shim = <<~RUBY
+              # frozen_string_literal: true
+              $LOAD_PATH.unshift(File.expand_path("lib"))
+              String.undef_method(:append_as_bytes) if String.method_defined?(:append_as_bytes)
+              Ractor.singleton_class.undef_method(:main?) if defined?(Ractor) && Ractor.respond_to?(:main?)
+              require "nokogiri"
+              raise "BinaryBuffer::Fallback was NOT activated" if Nokogiri::Pure::BinaryBuffer::HAS_APPEND_AS_BYTES
+              raise "Ractor.main? still defined" if defined?(Ractor) && Ractor.respond_to?(:main?)
+            RUBY
+
+            failures = []
+            warnings = []
+
+            Dir.mktmpdir("nokogiri-pure-ci-") do |tmpdir|
+              shim_path = File.join(tmpdir, "ruby32_fallback_shim.rb")
+              File.write(shim_path, fallback_shim)
+
+              [
+                ["default", []],
+                ["ruby32-fallback", ["-r#{shim_path}"]],
+              ].each do |mode, extra_args|
+                puts "--- Running #{pure_files.size} test/pure/ files (#{mode}) ---"
+                mode_runs = 0
+                mode_assertions = 0
+
+                pure_files.each do |file|
+                  cmd = [ruby_bin, *jit_flags, "-w", "-Ilib", "-Itest", *extra_args, file]
+                  stdout, stderr, status = Open3.capture3(*cmd)
+                  combined = "#{stdout}\n#{stderr}"
+                  warns = stderr.lines.select { |l| l.include?(": warning:") && !l.include?("minitest") }
+                  warnings.concat(warns)
+
+                  m = combined.scan(/(\d+)\s+runs,\s+(\d+)\s+assertions,\s+(\d+)\s+failures,\s+(\d+)\s+errors,\s+(\d+)\s+skips/).last
+                  if status.success? && m && m[2].to_i == 0 && m[3].to_i == 0
+                    mode_runs += m[0].to_i
+                    mode_assertions += m[1].to_i
+                    puts format("  [PASS] %-42s %3d runs, %5d assertions, %d warnings", file, m[0].to_i, m[1].to_i, warns.size)
+                  else
+                    failures << "[#{mode}] #{file} (exit #{status.exitstatus}): #{combined.lines.last(10).join.strip}"
+                    warn "  [FAIL] #{file} (exit #{status.exitstatus})"
+                  end
+                end
+
+                puts "Mode #{mode}: #{mode_runs} runs, #{mode_assertions} assertions"
+              end
+            end
+
+            warnings.uniq!
+            unless warnings.empty?
+              warn "\nUnexpected -w warnings (#{warnings.size}):"
+              warnings.each { |w| warn "  #{w}" }
+            end
+            unless failures.empty?
+              warn "\nPure-Ruby test failures (#{failures.size}):"
+              failures.each { |f| warn "  #{f}" }
+            end
+            exit(failures.empty? && warnings.empty? ? 0 : 1)
+          '
+
+  package:
+    name: Packaging & Manifest Gate
+    runs-on: ubuntu-latest
+    continue-on-error: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+
+      - name: Build gem & verify 0 warnings, 0 runtime deps, 0 C extensions
+        run: |
+          ruby -e '
+            require "open3"
+            require "rbconfig"
+            require "rubygems/package"
+            require "tmpdir"
+
+            spec = Gem::Specification.load("nokogiri.gemspec")
+            abort("Could not load nokogiri.gemspec") unless spec
+            abort("Expected 0 runtime deps, got #{spec.runtime_dependencies.inspect}") unless spec.runtime_dependencies.empty?
+            abort("Expected 0 C extensions, got #{spec.extensions.inspect}") unless spec.extensions.empty?
+            unless spec.required_ruby_version.satisfied_by?(Gem::Version.new("3.2.0"))
+              abort("required_ruby_version (#{spec.required_ruby_version}) does not allow Ruby 3.2.0")
+            end
+
+            Dir.mktmpdir("nokogiri-gem-ci-") do |tmpdir|
+              gem_file = File.join(tmpdir, "nokogiri-#{spec.version}.gem")
+              stdout, stderr, status = Open3.capture3("gem", "build", "nokogiri.gemspec", "--output", gem_file)
+              combined = "#{stdout}\n#{stderr}"
+              puts combined
+              abort("gem build exited #{status.exitstatus}") unless status.success?
+
+              gem_warnings = combined.lines.select { |l| l.match?(/\bWARNING:/i) }
+              unless gem_warnings.empty?
+                warn "gem build emitted #{gem_warnings.size} warning(s):"
+                gem_warnings.each { |w| warn "  #{w}" }
+                exit 1
+              end
+
+              unless Gem::Package.new(gem_file).contents.include?("lib/nokogiri/pure/xslt/exslt_date.rb")
+                abort("Built gem is missing EXSLT date support")
+              end
+
+              # Verify clean local installation into isolated GEM_HOME without compiling native code
+              gem_home = File.join(tmpdir, "gem_home")
+              out, err, st = Open3.capture3(
+                { "GEM_HOME" => gem_home, "GEM_PATH" => gem_home },
+                "gem", "install", "--local", "--no-document", "--ignore-dependencies", gem_file
+              )
+              abort("gem install failed:\n#{out}\n#{err}") unless st.success?
+
+              check_out, check_err, check_st = Open3.capture3(
+                { "GEM_HOME" => gem_home, "GEM_PATH" => gem_home },
+                RbConfig.ruby, "-rnokogiri", "-e",
+                "raise unless Nokogiri.pure_ruby? == true; puts \"Installed OK: \#{Nokogiri::VERSION} (pure_ruby=\#{Nokogiri.pure_ruby?})\""
+              )
+              puts check_out
+              abort("Installed gem smoke check failed:\n#{check_err}") unless check_st.success?
+            end
+          '
+
+      - name: Verify gemspec manifest (rake check_manifest)
+        run: |
+          ruby -e '
+            require "open3"
+            stdout, stderr, status = Open3.capture3("bundle", "exec", "rake", "check_manifest")
+            puts stdout unless stdout.empty?
+            warn stderr unless stderr.empty?
+            abort("rake check_manifest exited #{status.exitstatus}") unless status.success?
+
+            bad_lines = stdout.lines.select { |l| l.start_with?("missing:", "unexpected:", "- ", "+ ") }
+            unless bad_lines.empty?
+              warn "Manifest mismatch detected:"
+              bad_lines.each { |l| warn "  #{l}" }
+              exit 1
+            end
+            puts "rake check_manifest PASSED (0 missing, 0 unexpected)"
+          '

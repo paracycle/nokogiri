@@ -57,7 +57,9 @@ module Nokogiri
         end
 
         handler = SAXHandler.new
-        parser = Nokogiri::HTML4::SAX::PushParser.new(handler, nil, nil)
+        parser = Nokogiri::HTML4::SAX::PushParser.new(handler)
+        # Native reports invalid bytes only after parsing the chunk, so they must not hide a later <meta>
+        parser.options = Nokogiri::XML::ParseOptions::RECOVER
         begin
           parser << bin
         rescue Nokogiri::SyntaxError

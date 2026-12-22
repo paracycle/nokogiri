@@ -23,7 +23,8 @@ module Nokogiri
         NOTATION_NODE      = XML::Node::NOTATION_NODE
 
         TEXTNOENC_NAME = Pure::Serializer::TEXTNOENC_NAME
-        MAX_RECURSION_DEPTH = 1000
+        MAX_RECURSION_DEPTH = 500
+        MAX_FUNC_RECURSION_DEPTH = 250
 
         def self.transform(compiled, source_doc, raw_params)
           TransformContext.new(compiled, source_doc, raw_params).run
@@ -46,6 +47,10 @@ module Nokogiri
         end
 
         class TransformContext
+          # Sentinel passed as `out` inside func:function bodies so writing to the result tree raises
+          class ForbiddenFuncOut; end
+          FORBIDDEN_FUNC_OUT = ForbiddenFuncOut.new.freeze
+
           attr_reader :compiled, :source_doc, :current_node
 
           def initialize(compiled, source_doc, raw_params)
@@ -71,6 +76,8 @@ module Nokogiri
             @current_template  = nil
             @current_mode      = nil
             @depth             = 0
+            @func_depth        = 0
+            @errors            = []
             @ev                = XPathEvaluator.new(@source_doc, compiled.top_ns_map, self)
             @ext_handlers      = nil
             @doc_cache         = nil
@@ -84,9 +91,12 @@ module Nokogiri
 
           def run
             evaluate_passed_params
+            @compiled.global_vars.each_key { |k| lookup_variable(k, k) } unless @compiled.global_vars.empty?
 
             # Start template processing at root node '/'
             apply_template_to_node(@source_doc, 1, 1, nil, nil, @result_doc)
+
+            raise RuntimeError, @errors.join("\n") unless @errors.empty?
 
             # Determine HTML vs XML document node type per W3C XSLT 1.0 Section 16
             out_method = @compiled.output.method
@@ -95,6 +105,18 @@ module Nokogiri
             end
 
             @result_doc
+          end
+
+          def with_eval_depth
+            if @func_depth >= MAX_FUNC_RECURSION_DEPTH || @depth >= MAX_RECURSION_DEPTH
+              raise RuntimeError, "Recursion limit exceeded"
+            end
+            @depth += 1
+            @func_depth += 1
+            yield
+          ensure
+            @func_depth -= 1
+            @depth -= 1
           end
 
           # --- Variable & Parameter Lookup ---
@@ -172,9 +194,12 @@ module Nokogiri
           # --- EXSLT func:function Invocation ---
 
           def invoke_exslt_function(func_def, arg_values, ctx_node, pos, size)
-            @depth += 1
-            raise RuntimeError, "XSLT recursion depth exceeded" if @depth > MAX_RECURSION_DEPTH
+            if @func_depth >= MAX_FUNC_RECURSION_DEPTH || @depth >= MAX_RECURSION_DEPTH
+              raise RuntimeError, "Recursion limit exceeded"
+            end
 
+            @depth += 1
+            @func_depth += 1
             saved_node = @current_node
             saved_pos  = @current_pos
             saved_size = @current_size
@@ -185,37 +210,59 @@ module Nokogiri
             scope = {}
             @template_scopes.push([scope])
 
-            # Bind positional arguments to declared xsl:param elements
-            func_def.params.each_with_index do |pinst, idx|
-              if idx < arg_values.length
-                scope[pinst.a] = arg_values[idx]
-              else
-                scope[pinst.a] = eval_var_binding(pinst.b, pinst.c, pinst.ns_map)
+            begin
+              # Bind positional arguments to declared xsl:param elements
+              params = func_def.params
+              plen = params.length
+              idx = 0
+              while idx < plen
+                pinst = params[idx]
+                if idx < arg_values.length
+                  scope[pinst.a] = arg_values[idx]
+                else
+                  scope[pinst.a] = eval_var_binding(pinst.b, pinst.c, pinst.ns_map)
+                end
+                idx += 1
               end
-            end
 
-            dummy_doc = XML::Document.new
-            result = catch(:xslt_func_result) do
-              execute_instructions(func_def.body, dummy_doc)
-              ""
+              catch(:xslt_func_result) do
+                execute_instructions(func_def.body, FORBIDDEN_FUNC_OUT)
+                ""
+              end
+            ensure
+              @template_scopes.pop
+              @current_node = saved_node
+              @current_pos  = saved_pos
+              @current_size = saved_size
+              @func_depth -= 1
+              @depth -= 1
             end
-            result
-          ensure
-            @template_scopes.pop
-            @current_node = saved_node
-            @current_pos  = saved_pos
-            @current_size = saved_size
-            @depth -= 1
           end
 
           # --- generate-id() ---
 
           def generate_id_for(node)
+            if node.is_a?(XML::Namespace)
+              owner = node.instance_variable_get(:@_xpath_parent)
+              base = owner ? generate_id_for(owner) : "id0"
+              pref = node.prefix
+              return "#{base}ns" if pref.nil? || pref.empty?
+              hex = +""
+              i = 0
+              len = pref.bytesize
+              while i < len
+                b = pref.getbyte(i)
+                hex << Functions::HEX_UPPER.getbyte((b >> 4) & 0x0F).chr
+                hex << Functions::HEX_UPPER.getbyte(b & 0x0F).chr
+                i += 1
+              end
+              return "#{base}ns#{hex}"
+            end
             gids = (@generated_ids ||= {}.compare_by_identity)
             id = gids[node]
             return id if id
             @next_gen_id += 1
-            gids[node] = "idp#{@next_gen_id}"
+            gids[node] = "id#{@next_gen_id}"
           end
 
           # --- key() ---
@@ -265,21 +312,51 @@ module Nokogiri
               obj.each do |n|
                 href = ev.node_string_value(n)
                 base = explicit_base_url || n.document&.url
-                d = fetch_document(href, base)
-                if d && !seen[d]
-                  seen[d] = true
-                  out << d
+                fetch_document_nodes(href, base).each do |d|
+                  unless seen[d]
+                    seen[d] = true
+                    out << d
+                  end
                 end
               end
             else
               href = ev.to_string(obj)
-              d = fetch_document(href, explicit_base_url)
-              out << d if d
+              fetch_document_nodes(href, explicit_base_url).each do |d|
+                unless seen[d]
+                  seen[d] = true
+                  out << d
+                end
+              end
             end
             out
           end
 
           private
+
+          def fetch_document_nodes(href, base_url)
+            frag = nil
+            if (hash_idx = href.index("#"))
+              frag = href[(hash_idx + 1)..-1]
+              href = href[0, hash_idx]
+            end
+            doc = fetch_document(href, base_url)
+            return EMPTY_ARRAY unless doc
+            return [doc] unless frag && !frag.empty?
+
+            if frag =~ /\Axpointer\((.+)\)\z/
+              xp = Regexp.last_match(1)
+              begin
+                ast = XPathParser.parse(xp)
+                res = @ev.eval_in_xslt(ast, doc, 1, 1, @compiled.top_ns_map)
+                return res.is_a?(Array) ? res : EMPTY_ARRAY
+              rescue XML::XPath::SyntaxError, RuntimeError
+                return EMPTY_ARRAY
+              end
+            else
+              el = doc.at_xpath("//*[@id=#{frag.inspect} or @xml:id=#{frag.inspect}]")
+              el ? [el] : EMPTY_ARRAY
+            end
+          end
 
           def fetch_document(href, base_url)
             if href.empty?
@@ -288,22 +365,27 @@ module Nokogiri
             if href =~ %r{\Ahttps?://}i
               return nil # NONET
             end
-            resolved = if href.start_with?("file://")
-              href.sub(%r{\Afile://}, "")
-            elsif href.start_with?("/")
-              href
+            decoded = href.include?("%") ? Functions.exslt_decode_uri(href) : href
+            decoded = href if decoded.empty? && !href.empty?
+            resolved = if decoded.start_with?("file://")
+              decoded.sub(%r{\Afile://}, "")
+            elsif decoded.start_with?("/")
+              decoded
             elsif base_url && !base_url.empty?
               base_path = base_url.sub(%r{\Afile://}, "")
-              File.expand_path(href, File.dirname(base_path))
+              File.expand_path(decoded, File.dirname(base_path))
             else
-              File.expand_path(href)
+              File.expand_path(decoded)
             end
 
             cache = (@doc_cache ||= {})
             return cache[resolved] if cache.key?(resolved)
-            return nil unless File.file?(resolved)
+            unless File.file?(resolved)
+              @errors << "I/O warning : failed to load \"#{resolved}\": No such file or directory"
+              return nil
+            end
 
-            doc = XML::Document.parse(File.read(resolved), resolved, nil, XML::ParseOptions::DEFAULT_XML)
+            doc = XML::Document.parse(File.read(resolved), resolved, nil, XML::ParseOptions::DEFAULT_XSLT)
             doc = strip_whitespace_copy(doc) if @compiled.has_strip_space
             cache[resolved] = doc
           end
@@ -458,18 +540,20 @@ module Nokogiri
             if rule
               invoke_template(rule, node, pos, size, mode, with_params, out)
             else
-              apply_builtin_rule(node, mode, out)
+              apply_builtin_rule(node, mode, out, with_params)
             end
           end
 
-          def apply_builtin_rule(node, mode, out)
+          def apply_builtin_rule(node, mode, out, with_params = nil)
+            return unless node.is_a?(XML::Node)
+
             nt = node._node_type
             if nt == DOCUMENT_NODE || nt == HTML_DOCUMENT_NODE || nt == ELEMENT_NODE
               children = collect_xpath_children(node)
               len = children.length
               i = 0
               while i < len
-                apply_template_to_node(children[i], i + 1, len, mode, nil, out)
+                apply_template_to_node(children[i], i + 1, len, mode, with_params, out)
                 i += 1
               end
             elsif nt == TEXT_NODE || nt == CDATA_SECTION_NODE || nt == ATTRIBUTE_NODE
@@ -480,9 +564,9 @@ module Nokogiri
           end
 
           def invoke_template(rule, node, pos, size, mode, with_params, out)
-            @depth += 1
-            raise RuntimeError, "XSLT recursion depth exceeded" if @depth > MAX_RECURSION_DEPTH
+            raise RuntimeError, "XSLT recursion depth exceeded" if @depth >= MAX_RECURSION_DEPTH
 
+            @depth += 1
             saved_node = @current_node
             saved_pos  = @current_pos
             saved_size = @current_size
@@ -498,32 +582,34 @@ module Nokogiri
             scope = {}
             @template_scopes.push([scope])
 
-            # Bind xsl:param defaults or caller-supplied xsl:with-param values
-            params = rule.params
-            if params && !params.empty?
-              pi = 0
-              plen = params.length
-              while pi < plen
-                pinst = params[pi]
-                pname = pinst.a
-                if with_params && with_params.key?(pname)
-                  scope[pname] = with_params[pname]
-                else
-                  scope[pname] = eval_var_binding(pinst.b, pinst.c, pinst.ns_map)
+            begin
+              # Bind xsl:param defaults or caller-supplied xsl:with-param values
+              params = rule.params
+              if params && !params.empty?
+                pi = 0
+                plen = params.length
+                while pi < plen
+                  pinst = params[pi]
+                  pname = pinst.a
+                  if with_params && with_params.key?(pname)
+                    scope[pname] = with_params[pname]
+                  else
+                    scope[pname] = eval_var_binding(pinst.b, pinst.c, pinst.ns_map)
+                  end
+                  pi += 1
                 end
-                pi += 1
               end
-            end
 
-            execute_instructions(rule.body, out)
-          ensure
-            @template_scopes.pop
-            @current_node     = saved_node
-            @current_pos      = saved_pos
-            @current_size     = saved_size
-            @current_template = saved_tmpl
-            @current_mode     = saved_mode
-            @depth -= 1
+              execute_instructions(rule.body, out)
+            ensure
+              @template_scopes.pop
+              @current_node     = saved_node
+              @current_pos      = saved_pos
+              @current_size     = saved_size
+              @current_template = saved_tmpl
+              @current_mode     = saved_mode
+              @depth -= 1
+            end
           end
 
           # --- Instruction Execution ---
@@ -590,12 +676,14 @@ module Nokogiri
                   exec_attribute(inst, out)
 
                 elsif op == Compiler::INS_COMMENT
+                  check_result_tree!(out)
                   txt = eval_body_to_string(inst.a)
                   txt = txt.gsub("--", "- -")
                   txt = "#{txt} " if txt.end_with?("-")
                   out._append_child_fast(XML::Comment._fast_new(out.document, txt, 0))
 
                 elsif op == Compiler::INS_PI
+                  check_result_tree!(out)
                   pi_name = eval_avt(inst.a).strip
                   raise RuntimeError, "Invalid processing-instruction name '#{pi_name}'" if pi_name.empty? || pi_name.casecmp?("xml") || pi_name.include?(":")
                   txt = eval_body_to_string(inst.b).gsub("?>", "? >")
@@ -610,7 +698,7 @@ module Nokogiri
                   if inst.a
                     raise RuntimeError, msg
                   else
-                    $stderr.puts(msg) unless msg.empty?
+                    @errors << (msg.empty? ? "\n" : msg)
                   end
 
                 elsif op == Compiler::INS_FUNC_RESULT
@@ -623,6 +711,12 @@ module Nokogiri
                   else
                     raise RuntimeError, "Unsupported extension element '#{inst.a}'"
                   end
+
+                elsif op == Compiler::INS_DOCUMENT
+                  exec_document(inst)
+
+                elsif op == Compiler::INS_DEBUG
+                  @errors << "Templates:\n"
                 end
                 i += 1
               end
@@ -631,7 +725,54 @@ module Nokogiri
             end
           end
 
+          def exec_document(inst)
+            dspec = inst.a
+            return unless dspec.href_avt
+
+            href = eval_avt(dspec.href_avt)
+            return if href.nil? || href.empty?
+
+            out_spec = Compiler::OutputSpec.new
+            out_spec.method               = eval_avt(dspec.method_avt)         if dspec.method_avt
+            out_spec.version              = eval_avt(dspec.version_avt)        if dspec.version_avt
+            out_spec.encoding             = eval_avt(dspec.encoding_avt)       if dspec.encoding_avt
+            out_spec.omit_xml_declaration = eval_avt(dspec.omit_xml_decl_avt)  if dspec.omit_xml_decl_avt
+            out_spec.standalone           = eval_avt(dspec.standalone_avt)     if dspec.standalone_avt
+            out_spec.doctype_public       = eval_avt(dspec.doctype_public_avt) if dspec.doctype_public_avt
+            out_spec.doctype_system       = eval_avt(dspec.doctype_system_avt) if dspec.doctype_system_avt
+            out_spec.indent               = eval_avt(dspec.indent_avt)         if dspec.indent_avt
+            if dspec.cdata_avt
+              eval_avt(dspec.cdata_avt).split.each do |qn|
+                uri, loc = XSLT.resolve_qname(qn, dspec.ns_map, allow_default: true)
+                out_spec.cdata_section_elements[XSLT.expanded_name(uri, loc)] = true
+              end
+            end
+
+            append_val = dspec.append_avt ? eval_avt(dspec.append_avt) : nil
+            append = (append_val == "yes" || append_val == "true")
+            out_spec.omit_xml_declaration = "yes" if append
+
+            sub_doc = XML::Document.allocate._init_document("1.0")
+            sub_doc.encoding = out_spec.encoding if out_spec.encoding
+            execute_instructions(inst.b, sub_doc)
+
+            if out_spec.method == "html" || (out_spec.method.nil? && Processor.html_result_tree?(sub_doc))
+              sub_doc._node_type = HTML_DOCUMENT_NODE
+            end
+
+            serialized = Serializer.serialize(sub_doc, out_spec)
+            path = href.start_with?("file://") ? href.sub(%r{\Afile://}, "") : href
+            File.open(path, append ? "ab" : "wb") { |f| f.write(serialized.b) }
+          end
+
+          def check_result_tree!(out)
+            if out.equal?(FORBIDDEN_FUNC_OUT)
+              raise RuntimeError, "cannot write to result tree while executing a function"
+            end
+          end
+
           def exec_literal_element(inst, out)
+            check_result_tree!(out)
             info = inst.a
             doc = out.document
             elem = XML::Element.allocate._init_node(doc, ELEMENT_NODE, info.local, nil, 0)
@@ -675,6 +816,7 @@ module Nokogiri
           end
 
           def exec_element(inst, out)
+            check_result_tree!(out)
             qname = eval_avt(inst.a).strip
             raise RuntimeError, "xsl:element: invalid element name '#{qname}'" if qname.empty?
 
@@ -712,6 +854,7 @@ module Nokogiri
           end
 
           def exec_attribute(inst, out)
+            check_result_tree!(out)
             # Per XSLT 1.0 Section 7.1.3: attributes can only be added to an element before any children
             return unless out._node_type == ELEMENT_NODE && out._first_child.nil?
 
@@ -721,7 +864,7 @@ module Nokogiri
             if (colon = qname.byteindex(":"))
               prefix = qname.byteslice(0, colon)
               local  = qname.byteslice(colon + 1, qname.bytesize - colon - 1)
-              return if prefix == "xmlns" || local.empty?
+              return if local.empty?
             else
               prefix = nil
               local  = qname
@@ -731,12 +874,18 @@ module Nokogiri
               u = eval_avt(inst.b)
               u.empty? ? nil : u
             elsif prefix
+              return if prefix == "xmlns"
               u = inst.ns_map[prefix]
               u = XML_NS if u.nil? && prefix == "xml"
               raise RuntimeError, "xsl:attribute: undeclared namespace prefix '#{prefix}'" unless u
               u
             else
               nil
+            end
+
+            if prefix == "xmlns"
+              return if ns_uri.nil? || ns_uri == XMLNS_NS
+              prefix = nil # synthesize ns_1 prefix for non-xmlns URI
             end
 
             # If namespace URI specified without prefix, synthesize a prefix (attributes have no default ns!)
@@ -755,7 +904,14 @@ module Nokogiri
           end
 
           def exec_copy(inst, out)
+            check_result_tree!(out)
             node = @current_node
+            if node.is_a?(XML::Namespace)
+              if out._node_type == ELEMENT_NODE && out._first_child.nil? && node.prefix != "xml"
+                ensure_ns_def(out, node.prefix, node.href)
+              end
+              return
+            end
             nt = node._node_type
             doc = out.document
 
@@ -800,6 +956,7 @@ module Nokogiri
           end
 
           def exec_copy_of(val, out)
+            check_result_tree!(out)
             if val.is_a?(Array)
               i = 0
               len = val.length
@@ -819,9 +976,10 @@ module Nokogiri
             end
           end
 
-          def deep_copy_node_into(node, out)
+          def deep_copy_node_into(node, out, top_level: true)
             unless node.is_a?(XML::Node)
               if node.is_a?(XML::Namespace) && out._node_type == ELEMENT_NODE
+                return if node.prefix.nil? && out._namespace.nil?
                 ensure_ns_def(out, node.prefix, node.href)
               end
               return
@@ -832,7 +990,7 @@ module Nokogiri
             if nt == DOCUMENT_NODE || nt == HTML_DOCUMENT_NODE
               c = node._first_child
               while c
-                deep_copy_node_into(c, out)
+                deep_copy_node_into(c, out, top_level: true)
                 c = c._next_sibling
               end
 
@@ -840,9 +998,31 @@ module Nokogiri
               elem = XML::Element._fast_new(doc, node._name, 0)
               out._append_child_fast(elem)
 
-              # Copy namespace declarations
+              # Copy namespace declarations (on top-level copied element, also include
+              # in-scope namespaces inherited from ancestors in the source document)
+              seen_pref = nil
               if (defs = node._ns_defs)
-                defs.each { |d| ensure_ns_def(elem, d.prefix, d.href) unless d.prefix == "xml" }
+                seen_pref = {}
+                defs.each do |d|
+                  next if d.prefix == "xml"
+                  seen_pref[d.prefix] = true
+                  ensure_ns_def(elem, d.prefix, d.href)
+                end
+              end
+              if top_level
+                anc = node._parent
+                while anc && anc._node_type == ELEMENT_NODE
+                  if (adefs = anc._ns_defs)
+                    seen_pref ||= {}
+                    adefs.each do |d|
+                      next if d.prefix == "xml" || seen_pref.key?(d.prefix)
+                      seen_pref[d.prefix] = true
+                      next if d.prefix.nil? && node._namespace.nil?
+                      ensure_ns_def(elem, d.prefix, d.href)
+                    end
+                  end
+                  anc = anc._parent
+                end
               end
               if (ns = node._namespace)
                 elem._namespace = ensure_ns_def(elem, ns.prefix, ns.href)
@@ -862,7 +1042,7 @@ module Nokogiri
               # Copy children
               c = node._first_child
               while c
-                deep_copy_node_into(c, elem)
+                deep_copy_node_into(c, elem, top_level: false)
                 c = c._next_sibling
               end
 
@@ -1096,6 +1276,10 @@ module Nokogiri
               n = @ev.to_number(v)
               return "NaN" if n.nan?
               return (n > 0 ? "Infinity" : "-Infinity") if n.infinite?
+              if n < 0.0
+                @errors << "xsl-number : negative value"
+                return ""
+              end
               [(n + 0.5).floor]
             else
               compute_node_numbers(spec, @current_node)
@@ -1105,6 +1289,10 @@ module Nokogiri
             gsep = spec.group_sep_avt ? eval_avt(spec.group_sep_avt) : nil
             gsize = spec.group_size_avt ? eval_avt(spec.group_size_avt).to_i : 0
             format_number_list(numbers, fmt, gsep, gsize)
+          end
+
+          def node_parent_of(n)
+            n.is_a?(XML::Namespace) ? n.instance_variable_get(:@_xpath_parent) : n._parent
           end
 
           def compute_node_numbers(spec, node)
@@ -1125,7 +1313,7 @@ module Nokogiri
               while cur
                 break if from_pat && from_pat.matches?(cur, @ev)
                 ancestors << cur if count_match.call(cur)
-                cur = cur._parent
+                cur = node_parent_of(cur)
               end
               ancestors.reverse!
               ancestors.map { |a| count_preceding_siblings_matching(a, count_match) }
@@ -1133,7 +1321,17 @@ module Nokogiri
             when "any"
               # Count all matching nodes in document order up to & including node, starting after closest 'from'
               all = []
-              collect_nodes_up_to(@source_doc, node, all)
+              if node.is_a?(XML::Namespace)
+                par = node.instance_variable_get(:@_xpath_parent)
+                collect_nodes_up_to(@source_doc, par, all) if par
+                all << node
+              elsif node._node_type == ATTRIBUTE_NODE
+                par = node._parent
+                collect_nodes_up_to(@source_doc, par, all) if par
+                all << node
+              else
+                collect_nodes_up_to(@source_doc, node, all)
+              end
               start_idx = 0
               if from_pat
                 idx = all.length - 1
@@ -1162,17 +1360,17 @@ module Nokogiri
                   break
                 end
                 break if from_pat && from_pat.matches?(cur, @ev)
-                cur = cur._parent
+                cur = node_parent_of(cur)
               end
               return [] unless target
-              if from_pat
-                # Verify no 'from' ancestor between target and root prevents match? Actually we already stopped at 'from' above!
-              end
               [count_preceding_siblings_matching(target, count_match)]
             end
           end
 
           def same_node_kind_and_name?(a, b)
+            if a.is_a?(XML::Namespace) || b.is_a?(XML::Namespace)
+              return a.is_a?(XML::Namespace) && b.is_a?(XML::Namespace) && a.prefix == b.prefix
+            end
             return false unless a._node_type == b._node_type
             t = a._node_type
             if t == ELEMENT_NODE || t == ATTRIBUTE_NODE
@@ -1188,6 +1386,8 @@ module Nokogiri
           end
 
           def count_preceding_siblings_matching(node, matcher)
+            return 1 if node.is_a?(XML::Namespace)
+
             cnt = 1
             p = node._prev_sibling
             while p
@@ -1264,6 +1464,11 @@ module Nokogiri
             ch =~ /\A[[:alnum:]]\z/
           end
 
+          UNICODE_ZERO_DIGITS = [
+            0x0660, 0x06F0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66,
+            0x0C66, 0x0CE6, 0x0D66, 0x0E50, 0x0ED0, 0x0F20,
+          ].freeze
+
           def format_single_number(num, tok, gsep, gsize)
             case tok
             when "a"
@@ -1275,8 +1480,18 @@ module Nokogiri
             when "I"
               to_roman(num)
             else
+              zero_cp = 48 # '0'
+              first_cp = tok.ord
+              if first_cp > 127
+                UNICODE_ZERO_DIGITS.each do |z|
+                  if first_cp == z || first_cp == z + 1
+                    zero_cp = z
+                    break
+                  end
+                end
+              end
               s = num.to_s
-              if tok.length > 1 && tok.start_with?("0")
+              if tok.length > 1 && first_cp == zero_cp
                 s = s.rjust(tok.length, "0")
               end
               if gsep && !gsep.empty? && gsize > 0 && s.length > gsize
@@ -1289,7 +1504,15 @@ module Nokogiri
                 parts.unshift(s[0, idx])
                 s = parts.join(gsep)
               end
-              s
+              if zero_cp != 48
+                mapped = +""
+                s.each_byte do |b|
+                  mapped << ((b >= 48 && b <= 57) ? (zero_cp + (b - 48)).chr(Encoding::UTF_8) : b.chr)
+                end
+                mapped
+              else
+                s
+              end
             end
           end
 
@@ -1396,6 +1619,7 @@ module Nokogiri
 
           def append_text(out, str, doe)
             return if str.nil? || str.empty?
+            check_result_tree!(out)
             name = doe ? TEXTNOENC_NAME : "text"
             last = out._last_child
             if last && last._node_type == TEXT_NODE && last._name == name
@@ -1416,6 +1640,8 @@ module Nokogiri
           end
 
           def collect_xpath_children(node)
+            return [] unless node.is_a?(XML::Node)
+
             out = []
             c = node._first_child
             while c

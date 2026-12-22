@@ -208,31 +208,58 @@ module Nokogiri
         nil
       end
 
-      # --- One-shot IO Parsing ---
-      def parse_io(io)
+      # --- Incremental Streaming IO Parsing (O(1) buffer memory, emits callbacks before EOF) ---
+      def parse_io(io, base_url = nil)
+        @base_url = base_url || (io.respond_to?(:path) ? io.path : nil)
+        @raw_buf = String.new(encoding: Encoding::ASCII_8BIT)
         detect_handler_caps
-        chunks = []
-        arity = io.method(:read).arity
-        if arity == 0
-          data = io.read
-          chunks << data if data && !data.empty?
+
+        mode, reusable = classify_stream_io(io)
+        if mode == :readpartial
+          if reusable
+            buf = String.new(capacity: 16384, encoding: Encoding::ASCII_8BIT)
+            while !@stopped && !@doc_ended
+              begin
+                chunk = io.readpartial(16384, buf)
+              rescue EOFError
+                break
+              end
+              break if chunk.nil?
+              next if chunk.empty?
+              push_write(chunk, false)
+            end
+          else
+            while !@stopped && !@doc_ended
+              begin
+                chunk = io.readpartial(16384)
+              rescue EOFError
+                break
+              end
+              break if chunk.nil?
+              next if chunk.empty?
+              push_write(chunk, false)
+            end
+          end
         else
-          while true
-            chunk = io.read(16384)
-            break if chunk.nil? || chunk.empty?
-            chunks << chunk
+          arity = io.method(:read).arity
+          if arity == 0
+            data = io.read
+            push_write(data, false) if data && !data.empty?
+          else
+            while !@stopped && !@doc_ended
+              chunk = io.read(16384)
+              break if chunk.nil? || chunk.empty?
+              push_write(chunk, false)
+            end
           end
         end
 
-        if chunks.empty?
-          fire_start_document
-          record_error("Document is empty")
-          finish_document
-          return nil
+        if @stopped
+          finish_document unless @doc_ended
+        elsif !@doc_ended
+          push_write("", true)
         end
-
-        data = chunks.length == 1 ? chunks[0] : chunks.join
-        parse_memory(data, io.respond_to?(:path) ? io.path : nil)
+        nil
       end
 
       # --- Incremental Streaming PushParser ---
@@ -275,11 +302,20 @@ module Nokogiri
           end
 
           unless last_chunk
-            return nil if @raw_buf.bytesize < 5
+            rlen = @raw_buf.bytesize
             b0 = @raw_buf.getbyte(0)
-            b1 = @raw_buf.getbyte(1)
-            if b0 == 60 && b1 == 63
-              return nil unless @raw_buf.byteindex("?>")
+            if b0 == 0xEF || b0 == 0xFF || b0 == 0xFE || b0 == 0x00
+              return nil if rlen < 4
+            elsif b0 == 60 # '<'
+              return nil if rlen < 2
+              b1 = @raw_buf.getbyte(1)
+              if b1 == 0x00
+                return nil if rlen < 4
+              elsif b1 == 63 # '<?'
+                if @push_mode || @explicit_encoding.nil?
+                  return nil unless @raw_buf.byteindex("?>")
+                end
+              end
             end
           end
 
@@ -291,7 +327,7 @@ module Nokogiri
         @next_amp = @str.byteindex("&", @pos) || @len
         @next_cr  = @str.byteindex("\r", @pos) || @len
 
-        if @at_doc_start && (@len > 0 || last_chunk)
+        if !@stopped && @at_doc_start && (@len > 0 || last_chunk)
           if !last_chunk && @len < 5 && "<?xml".start_with?(@str)
             return nil
           end
@@ -523,7 +559,27 @@ module Nokogiri
         decl.byteslice(p, qend - p)
       end
 
-      # --- Streaming Encoding Helpers (PushParser) ---
+      # --- Streaming Encoding Helpers (PushParser & Streaming parse_io/parse_file) ---
+      def classify_stream_io(io)
+        return [:read, false] unless io.respond_to?(:readpartial)
+
+        rm = io.method(:read)
+        rpm = io.method(:readpartial)
+        return [:read, false] if rpm.arity == 0
+
+        if rm.owner == rpm.owner
+          return [:readpartial, rpm.owner == IO]
+        end
+
+        if defined?(StringIO) && rm.owner == StringIO && rpm.owner == StringIO.instance_method(:readpartial).owner
+          return [:readpartial, true]
+        end
+
+        [:read, false]
+      rescue NameError
+        [:read, false]
+      end
+
       def resolve_stream_encoding
         raw = @raw_buf
         rlen = raw.bytesize
@@ -551,9 +607,11 @@ module Nokogiri
           bom_enc = Encoding::UTF_32BE
           bom_skip = 4
         elsif b0 == 0x3C && b1 == 0x00
-          bom_enc = Encoding::UTF_16LE
+          bom_enc = (rlen >= 4 && raw.getbyte(2) == 0 && raw.getbyte(3) == 0) ? Encoding::UTF_32LE : Encoding::UTF_16LE
         elsif b0 == 0x00 && b1 == 0x3C
           bom_enc = Encoding::UTF_16BE
+        elsif b0 == 0 && b1 == 0 && rlen >= 4 && raw.getbyte(2) == 0 && raw.getbyte(3) == 0x3C
+          bom_enc = Encoding::UTF_32BE
         end
 
         if bom_skip > 0
@@ -561,7 +619,9 @@ module Nokogiri
           raw = @raw_buf
         end
 
-        if bom_enc
+        if !@push_mode && @explicit_encoding
+          @stream_enc = @explicit_encoding
+        elsif bom_enc && bom_enc != Encoding::UTF_8
           @stream_enc = bom_enc
         else
           decl_enc = sniff_xml_decl_encoding(raw)
@@ -621,7 +681,6 @@ module Nokogiri
               fire_start_document unless @doc_started
               record_error("Invalid byte in #{enc.name} input")
               return if @stopped && !@recovery
-              @raw_buf.byteslice!(0, 1) unless @raw_buf.empty?
               s << "\uFFFD"
             end
           end
@@ -2065,7 +2124,7 @@ module Nokogiri
         end
 
         if @cb_comment && content
-          if @next_cr < close && content.byteindex("\r")
+          if (close.nil? || @next_cr < close) && content.byteindex("\r")
             content.gsub!("\r\n", "\n")
             content.tr!("\r", "\n") if content.byteindex("\r")
           end
@@ -2087,7 +2146,7 @@ module Nokogiri
         end
 
         if @cb_cdata && content
-          if @next_cr < close && content.byteindex("\r")
+          if (close.nil? || @next_cr < close) && content.byteindex("\r")
             content.gsub!("\r\n", "\n")
             content.tr!("\r", "\n") if content.byteindex("\r")
           end
