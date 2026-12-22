@@ -128,6 +128,8 @@ module Nokogiri
         end
 
         class Writer
+          MAX_RECURSION_DEPTH = 128
+
           attr_reader :buf
 
           def initialize(capacity, preserve_newline, noscript_as_text)
@@ -136,6 +138,7 @@ module Nokogiri
             @aesc = Pure::BinaryBuffer.new(256)
             @preserve_newline = preserve_newline
             @noscript_as_text = noscript_as_text
+            @rec_depth = 0
             c = Thread.current[:nokogiri_html5_serializer_cache] || (Thread.current[:nokogiri_html5_serializer_cache] = Cache.new)
             @tag_keys  = c.tag_keys
             @tag_metas = c.tag_metas
@@ -169,6 +172,12 @@ module Nokogiri
           private
 
           def serialize_children(child, rawtext)
+            d = @rec_depth
+            if d >= MAX_RECURSION_DEPTH
+              serialize_children_iterative(child, rawtext)
+              return
+            end
+            @rec_depth = d + 1
             buf = @buf
             while child
               node_type = child._node_type
@@ -187,6 +196,97 @@ module Nokogiri
                 serialize_other(child, node_type)
               end
               child = child._next_sibling
+            end
+            @rec_depth = d
+          end
+
+          def serialize_children_iterative(first_child, first_rawtext)
+            buf = @buf
+            stack = []
+            cur = first_child
+            rawtext = first_rawtext
+
+            while true
+              if cur
+                node_type = cur._node_type
+                if node_type == ELEMENT_NODE
+                  name = cur._name
+                  namespace = cur._namespace
+                  attrs = cur._attrs
+                  meta = TAG_META[name]
+                  fc = cur._first_child
+
+                  if meta
+                    kind = namespace.nil? ? meta[0] : 0
+                    if attrs
+                      buf << meta[2]
+                      append_attrs(attrs)
+                      buf << ">"
+                    else
+                      buf << meta[1]
+                    end
+                    if kind == KIND_VOID
+                      cur = cur._next_sibling
+                      next
+                    end
+                    child_raw = false
+                    if kind == KIND_PRE
+                      if @preserve_newline && fc && fc._node_type == TEXT_NODE
+                        c = fc._content
+                        buf << "\n" if c && c.bytesize > 0 && c.getbyte(0) == 10
+                      end
+                    elsif kind != 0
+                      child_raw = kind == KIND_RAWTEXT || @noscript_as_text
+                    end
+                    if fc
+                      stack.push([cur._next_sibling, meta[3], rawtext])
+                      cur = fc
+                      rawtext = child_raw
+                      next
+                    else
+                      buf << meta[3]
+                    end
+                  else
+                    buf.append_as_bytes("<", name)
+                    append_attrs(attrs) if attrs
+                    buf << ">"
+                    if fc
+                      stack.push([cur._next_sibling, "</#{name}>", rawtext])
+                      cur = fc
+                      rawtext = false
+                      next
+                    else
+                      buf.append_as_bytes("</", name, ">")
+                    end
+                  end
+                elsif node_type == TEXT_NODE
+                  content = cur._content
+                  if content && !content.empty?
+                    if rawtext
+                      buf.append_as_bytes(content)
+                    else
+                      append_text(content)
+                    end
+                  end
+                elsif node_type == DOCUMENT_NODE || node_type == HTML_DOCUMENT_NODE || node_type == DOCUMENT_FRAG_NODE
+                  fc = cur._first_child
+                  if fc
+                    stack.push([cur._next_sibling, nil, rawtext])
+                    cur = fc
+                    rawtext = false
+                    next
+                  end
+                else
+                  serialize_other(cur, node_type)
+                end
+                cur = cur._next_sibling
+              else
+                break if stack.empty?
+                nxt, close_tag, parent_raw = stack.pop
+                buf << close_tag if close_tag
+                cur = nxt
+                rawtext = parent_raw
+              end
             end
           end
 

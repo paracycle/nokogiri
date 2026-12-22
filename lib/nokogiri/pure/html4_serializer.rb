@@ -119,6 +119,8 @@ module Nokogiri
       end
 
       class Writer
+        MAX_RECURSION_DEPTH = 128
+
         attr_reader :buf
 
         def initialize(encoding, indentation, save_options, cap)
@@ -127,6 +129,7 @@ module Nokogiri
           @indentation   = indentation
           @format        = (save_options & SO::FORMAT) != 0
           @indent_active = @format && !indentation.empty?
+          @max_indent_depth = (@indent_active && indentation.bytesize > 0) ? (60 / indentation.bytesize) : 0
           @no_decl       = (save_options & SO::NO_DECLARATION) != 0
           @no_empty_tags = (save_options & SO::NO_EMPTY_TAGS) != 0
           @as_html       = (save_options & SO::AS_HTML) != 0
@@ -697,6 +700,10 @@ module Nokogiri
         end
 
         def serialize_element(elem, depth, allow_indent = true)
+          if depth >= MAX_RECURSION_DEPTH
+            serialize_element_iterative(elem, depth, allow_indent)
+            return
+          end
           buf = @buf
           ns = elem._namespace
           prefix = ns ? ns.prefix : nil
@@ -826,11 +833,13 @@ module Nokogiri
 
             next_depth = depth + 1
             if should_indent
+              child_ind_n = next_depth > @max_indent_depth ? @max_indent_depth : next_depth
+              parent_ind_n = depth > @max_indent_depth ? @max_indent_depth : depth
               c = first
               while c
                 buf << "\n"
                 k = 0
-                while k < next_depth
+                while k < child_ind_n
                   buf.append_as_bytes(@indentation)
                   k += 1
                 end
@@ -839,7 +848,7 @@ module Nokogiri
               end
               buf << "\n"
               k = 0
-              while k < depth
+              while k < parent_ind_n
                 buf.append_as_bytes(@indentation)
                 k += 1
               end
@@ -894,6 +903,256 @@ module Nokogiri
             buf.append_as_bytes("</", prefix, ":", name, ">")
           else
             buf.append_as_bytes("</", name, ">")
+          end
+        end
+
+        def serialize_element_iterative(root_elem, root_depth, root_allow_indent)
+          buf = @buf
+          # Frame: [done_node, next_sibling, close_tag, parent_depth, parent_in_raw, parent_allow_indent, parent_mode, parent_arg1, parent_arg2]
+          stack = []
+          cur = root_elem
+          cur_depth = root_depth
+          cur_in_raw = false
+          cur_allow_indent = root_allow_indent
+          cur_mode = 0 # 0 = plain, 1 = xhtml_indent, 2 = html_format
+          cur_arg1 = false
+          cur_arg2 = false
+          cur_last = nil
+
+          while true
+            if cur
+              if cur_mode == 1
+                buf << "\n"
+                ind_n = cur_depth > @max_indent_depth ? @max_indent_depth : cur_depth
+                k = 0
+                while k < ind_n
+                  buf.append_as_bytes(@indentation)
+                  k += 1
+                end
+              end
+
+              t = cur._node_type
+              if t == XML::Node::ELEMENT_NODE
+                opened = emit_element_open_iterative(cur)
+                if opened
+                  first_child, close_tag, tflags, child_in_raw, inject_meta = opened
+                  child_depth = cur_depth + 1
+                  child_mode = 0
+                  child_allow_indent = cur_allow_indent
+                  child_arg1 = false
+                  child_arg2 = false
+
+                  if @as_xhtml && @indent_active && cur_allow_indent
+                    should_indent = true
+                    sc = first_child
+                    while sc
+                      ct = sc._node_type
+                      if ct == XML::Node::TEXT_NODE || ct == XML::Node::CDATA_SECTION_NODE || ct == XML::Node::ENTITY_REF_NODE
+                        should_indent = false
+                        break
+                      end
+                      sc = sc._next_sibling
+                    end
+                    if should_indent
+                      child_mode = 1
+                      child_allow_indent = true
+                    else
+                      child_mode = 0
+                      child_allow_indent = false
+                    end
+                  elsif @as_html && @format
+                    is_non_inline  = (tflags & TAG_NON_INLINE) != 0
+                    allow_child_nl = (tflags & TAG_NO_CHILD_NL) == 0
+                    has_multi      = !first_child._next_sibling.nil? || inject_meta
+                    if is_non_inline && allow_child_nl && has_multi && !inject_meta
+                      ft = first_child._node_type
+                      buf << "\n" if ft != XML::Node::TEXT_NODE && ft != XML::Node::ENTITY_REF_NODE
+                    end
+                    child_mode = 2
+                    child_allow_indent = true
+                    child_arg1 = allow_child_nl
+                    child_arg2 = is_non_inline && allow_child_nl && has_multi
+                  end
+
+                  nxt = stack.empty? ? nil : cur._next_sibling
+                  stack.push([cur, nxt, close_tag, cur_depth, cur_in_raw, cur_allow_indent, cur_mode, cur_arg1, cur_arg2])
+                  cur = first_child
+                  cur_depth = child_depth
+                  cur_in_raw = child_in_raw
+                  cur_allow_indent = child_allow_indent
+                  cur_mode = child_mode
+                  cur_arg1 = child_arg1
+                  cur_arg2 = child_arg2
+                  cur_last = nil
+                  next
+                end
+              elsif t == XML::Node::DOCUMENT_FRAG_NODE
+                fc = cur._first_child
+                if fc
+                  nxt = stack.empty? ? nil : cur._next_sibling
+                  stack.push([cur, nxt, nil, cur_depth, cur_in_raw, cur_allow_indent, cur_mode, cur_arg1, cur_arg2])
+                  cur = fc
+                  cur_last = nil
+                  next
+                end
+              else
+                serialize_node(cur, cur_depth, cur_in_raw, cur_allow_indent)
+              end
+
+              # Leaf / empty element done
+              break if stack.empty?
+              done = cur
+              cur_last = done
+              nxt = done._next_sibling
+              if nxt && cur_mode == 2 && cur_arg1 && done._node_type == XML::Node::ELEMENT_NODE &&
+                  done._namespace.nil? && tag_flag?(done._name, TAG_NON_INLINE)
+                nt = nxt._node_type
+                buf << "\n" if nt != XML::Node::TEXT_NODE && nt != XML::Node::ENTITY_REF_NODE
+              end
+              cur = nxt
+            else
+              break if stack.empty?
+              done, nxt, close_tag, parent_depth, parent_in_raw, parent_allow_indent, parent_mode, parent_arg1, parent_arg2 = stack.pop
+              if cur_mode == 1
+                buf << "\n"
+                ind_n = parent_depth > @max_indent_depth ? @max_indent_depth : parent_depth
+                k = 0
+                while k < ind_n
+                  buf.append_as_bytes(@indentation)
+                  k += 1
+                end
+              elsif cur_mode == 2 && cur_arg2 && cur_last
+                lt = cur_last._node_type
+                buf << "\n" if lt != XML::Node::TEXT_NODE && lt != XML::Node::ENTITY_REF_NODE
+              end
+
+              buf.append_as_bytes(close_tag) if close_tag
+
+              break if stack.empty?
+              cur_depth = parent_depth
+              cur_in_raw = parent_in_raw
+              cur_allow_indent = parent_allow_indent
+              cur_mode = parent_mode
+              cur_arg1 = parent_arg1
+              cur_arg2 = parent_arg2
+              cur_last = done
+              if nxt && cur_mode == 2 && cur_arg1 && done._node_type == XML::Node::ELEMENT_NODE &&
+                  done._namespace.nil? && tag_flag?(done._name, TAG_NON_INLINE)
+                nt = nxt._node_type
+                buf << "\n" if nt != XML::Node::TEXT_NODE && nt != XML::Node::ENTITY_REF_NODE
+              end
+              cur = nxt
+            end
+          end
+        end
+
+        def emit_element_open_iterative(elem)
+          buf = @buf
+          ns = elem._namespace
+          prefix = ns ? ns.prefix : nil
+          name = elem._name
+          defs = elem._ns_defs
+          attrs = elem._attrs
+          first = elem._first_child
+          inject_meta = false
+
+          if prefix.nil?
+            slot = cached_name_slot(name)
+            tflags = ns.nil? ? (slot >= 0 ? @cached_tag_flags[slot] : (TAG_META[name] || 0)) : 0
+            is_void = (tflags & TAG_VOID) != 0
+            in_raw  = @as_html && (tflags & TAG_RAW) != 0
+
+            inject_meta = @as_html && @encoding && !@encoding.empty? && name == "head" &&
+              (hp = elem._parent) && hp._node_type == XML::Node::ELEMENT_NODE && hp._name.casecmp?("html") &&
+              (hgp = hp._parent) && hgp._node_type == XML::Node::HTML_DOCUMENT_NODE &&
+              !head_has_meta_encoding?(first)
+
+            if first.nil? && defs.nil? && attrs.nil? && !inject_meta
+              if is_void
+                if slot >= 0
+                  buf.append_as_bytes(@attr_open_strs[slot], @as_xhtml ? (@use_xml_empty_tags ? "/>" : " />") : ">")
+                else
+                  buf.append_as_bytes("<", name, @as_xhtml ? (@use_xml_empty_tags ? "/>" : " />") : ">")
+                end
+              elsif @use_xml_empty_tags
+                if slot >= 0
+                  buf.append_as_bytes(@attr_open_strs[slot], "/>")
+                else
+                  buf.append_as_bytes("<", name, "/>")
+                end
+              elsif slot >= 0
+                buf.append_as_bytes(@empty_strs[slot])
+              else
+                buf.append_as_bytes("<", name, "></", name, ">")
+              end
+              return nil
+            end
+
+            if defs.nil? && attrs.nil?
+              close_s = (slot >= 0 ? @close_strs[slot] : nil) || "</#{name}>"
+              if @as_html && is_void
+                buf.append_as_bytes(slot >= 0 ? @open_strs[slot] : "<#{name}>")
+                return nil
+              end
+              if first && first._node_type == XML::Node::TEXT_NODE && first._next_sibling.nil? && !is_void && !inject_meta
+                s = first._content
+                open_s = slot >= 0 ? @open_strs[slot] : "<#{name}>"
+                if s && !s.empty?
+                  txt = in_raw ? s : escape_html_text_val(s)
+                  buf.append_as_bytes(open_s, txt, close_s)
+                else
+                  buf.append_as_bytes(open_s, close_s)
+                end
+                return nil
+              end
+              buf.append_as_bytes(slot >= 0 ? @open_strs[slot] : "<#{name}>")
+            else
+              close_s = (slot >= 0 ? @close_strs[slot] : nil) || "</#{name}>"
+              buf.append_as_bytes(slot >= 0 ? @attr_open_strs[slot] : "<#{name}")
+              serialize_ns_defs(elem, defs) if defs
+              serialize_attrs(name, attrs) if attrs
+              if @as_html && is_void
+                buf << ">"
+                return nil
+              end
+              if first.nil? && !inject_meta
+                if is_void
+                  buf << (@as_xhtml ? (@use_xml_empty_tags ? "/>" : " />") : ">")
+                elsif @use_xml_empty_tags
+                  buf << "/>"
+                else
+                  buf.append_as_bytes(">", close_s)
+                end
+                return nil
+              end
+              buf << ">"
+            end
+
+            if inject_meta
+              if first.nil?
+                buf.append_as_bytes('<meta charset="', @encoding, '">', close_s)
+                return nil
+              elsif @format
+                ft = first._node_type
+                buf << "\n"
+                buf.append_as_bytes('<meta charset="', @encoding, '">')
+                buf << "\n" if ft != XML::Node::TEXT_NODE && ft != XML::Node::ENTITY_REF_NODE
+              else
+                buf.append_as_bytes('<meta charset="', @encoding, '">')
+              end
+            end
+
+            [first, close_s, tflags, in_raw, inject_meta]
+          else
+            buf.append_as_bytes("<", prefix, ":", name)
+            serialize_ns_defs(elem, defs) if defs
+            serialize_attrs(name, attrs) if attrs
+            if first.nil?
+              buf.append_as_bytes("></", prefix, ":", name, ">")
+              return nil
+            end
+            buf << ">"
+            [first, "</#{prefix}:#{name}>", 0, false, false]
           end
         end
 

@@ -32,11 +32,15 @@ options = {
   warmup_interp: 0.5,
   time_interp: 1.5,
   record: false,
-  write: true,
+  write: !%w[1 true yes].include?(ENV["NO_WRITE"].to_s.downcase),
   label: nil,
   skip_native: false,
   ruby: DEFAULT_RUBY,
 }
+
+if ENV["ONLY"] && !ENV["ONLY"].strip.empty?
+  options[:only].concat(ENV["ONLY"].split(",").map(&:strip).reject(&:empty?))
+end
 
 OptionParser.new do |opts|
   opts.banner = "Usage: ruby scripts/run_benchmarks.rb [options]"
@@ -247,7 +251,7 @@ selected.each_with_index do |w, idx|
   print format("[%2d/%2d] %-26s ", idx + 1, selected.length, w.id)
   $stdout.flush
 
-  # 1. Native Nokogiri (--zjit)
+  # 1. Native Nokogiri (--zjit, --yjit, --disable-jit)
   cached = existing_by_id[w.id]
   native_error = nil
   if options[:skip_native] && cached && cached["native_zjit_ips"]
@@ -279,6 +283,53 @@ selected.each_with_index do |w, idx|
     native_error = native_res["error"] if native_status != "ok"
   end
 
+  native_yjit_ips = nil
+  native_yjit_stddev_pct = nil
+  native_interp_ips = nil
+  native_interp_stddev_pct = nil
+
+  if native_status == "ok"
+    if options[:skip_native] && cached && cached["native_yjit_ips"]
+      native_yjit_ips = cached["native_yjit_ips"]
+      native_yjit_stddev_pct = cached["native_yjit_stddev_pct"]
+    else
+      native_yjit_res = invoke_worker(
+        ruby_bin: options[:ruby],
+        jit_flags: ["--yjit"],
+        mode: "native",
+        phase: "bench",
+        workload_id: w.id,
+        warmup_s: options[:warmup_jit],
+        time_s: options[:time_jit],
+        env: native_env,
+      )
+      if native_yjit_res["status"] == "ok"
+        native_yjit_ips = native_yjit_res["ops_per_sec"] || native_yjit_res["ips"]
+        native_yjit_stddev_pct = native_yjit_res["stddev_pct"]
+      end
+    end
+
+    if options[:skip_native] && cached && cached["native_interp_ips"]
+      native_interp_ips = cached["native_interp_ips"]
+      native_interp_stddev_pct = cached["native_interp_stddev_pct"]
+    else
+      native_interp_res = invoke_worker(
+        ruby_bin: options[:ruby],
+        jit_flags: ["--disable-jit"],
+        mode: "native",
+        phase: "bench",
+        workload_id: w.id,
+        warmup_s: options[:warmup_interp],
+        time_s: options[:time_interp],
+        env: native_env,
+      )
+      if native_interp_res["status"] == "ok"
+        native_interp_ips = native_interp_res["ops_per_sec"] || native_interp_res["ips"]
+        native_interp_stddev_pct = native_interp_res["stddev_pct"]
+      end
+    end
+  end
+
   # 2. Pure-Ruby Nokogiri (--zjit)
   pure_zjit_res = invoke_worker(
     ruby_bin: options[:ruby],
@@ -303,7 +354,11 @@ selected.each_with_index do |w, idx|
   zjit_side_exits = nil
   zjit_probe_capped = nil
   ratio_vs_native = nil
+  ratio_vs_native_yjit = nil
+  ratio_vs_native_interp = nil
   zjit_speedup = nil
+  yjit_speedup = nil
+  zjit_vs_yjit = nil
   error_msg = nil
 
   final_status = if native_status != "ok"
@@ -338,10 +393,10 @@ selected.each_with_index do |w, idx|
       pure_yjit_stddev_pct = pure_yjit_res["stddev_pct"]
     end
 
-    # 4. Pure-Ruby (Interpreter, no JIT)
+    # 4. Pure-Ruby (Interpreter, --disable-jit)
     pure_interp_res = invoke_worker(
       ruby_bin: options[:ruby],
-      jit_flags: [],
+      jit_flags: ["--disable-jit"],
       mode: "pure",
       phase: "bench",
       workload_id: w.id,
@@ -369,7 +424,11 @@ selected.each_with_index do |w, idx|
     end
 
     ratio_vs_native = (pure_zjit_ips / native_ips).round(4) if native_ips && native_ips > 0
+    ratio_vs_native_yjit = (pure_yjit_ips / native_yjit_ips).round(4) if pure_yjit_ips && native_yjit_ips && native_yjit_ips > 0
+    ratio_vs_native_interp = (pure_interp_ips / native_interp_ips).round(4) if pure_interp_ips && native_interp_ips && native_interp_ips > 0
     zjit_speedup = (pure_zjit_ips / pure_interp_ips).round(4) if pure_interp_ips && pure_interp_ips > 0
+    yjit_speedup = (pure_yjit_ips / pure_interp_ips).round(4) if pure_yjit_ips && pure_interp_ips && pure_interp_ips > 0
+    zjit_vs_yjit = (pure_zjit_ips / pure_yjit_ips).round(4) if pure_zjit_ips && pure_yjit_ips && pure_yjit_ips > 0
     "ok"
   end
 
@@ -383,6 +442,10 @@ selected.each_with_index do |w, idx|
     "native_ips_sd" => native_ips_sd,
     "native_us_per_op" => native_us_per_op,
     "native_iterations" => native_iterations,
+    "native_yjit_ips" => native_yjit_ips,
+    "native_yjit_stddev_pct" => native_yjit_stddev_pct,
+    "native_interp_ips" => native_interp_ips,
+    "native_interp_stddev_pct" => native_interp_stddev_pct,
     "pure_zjit_ips" => pure_zjit_ips,
     "pure_zjit_stddev_pct" => pure_zjit_stddev_pct,
     "pure_zjit_ips_sd" => pure_zjit_ips_sd,
@@ -392,8 +455,16 @@ selected.each_with_index do |w, idx|
     "pure_yjit_stddev_pct" => pure_yjit_stddev_pct,
     "pure_interp_ips" => pure_interp_ips,
     "pure_interp_stddev_pct" => pure_interp_stddev_pct,
+    "pure_yjit" => pure_yjit_ips ? { "ips" => pure_yjit_ips, "stddev_pct" => pure_yjit_stddev_pct } : nil,
+    "native_yjit" => native_yjit_ips ? { "ips" => native_yjit_ips, "stddev_pct" => native_yjit_stddev_pct } : nil,
+    "pure_interp" => pure_interp_ips ? { "ips" => pure_interp_ips, "stddev_pct" => pure_interp_stddev_pct } : nil,
+    "native_interp" => native_interp_ips ? { "ips" => native_interp_ips, "stddev_pct" => native_interp_stddev_pct } : nil,
     "ratio_vs_native_zjit" => ratio_vs_native,
+    "ratio_vs_native_yjit" => ratio_vs_native_yjit,
+    "ratio_vs_native_interp" => ratio_vs_native_interp,
     "zjit_speedup" => zjit_speedup,
+    "yjit_speedup" => yjit_speedup,
+    "zjit_vs_yjit" => zjit_vs_yjit,
     "pure_allocs_per_op" => pure_allocs,
     "native_allocs_per_op" => native_allocs,
     "zjit_side_exits" => zjit_side_exits,
@@ -419,17 +490,18 @@ selected.each_with_index do |w, idx|
     end
     exits_str = zjit_probe_capped ? "#{zjit_side_exits.inspect}(cap)" : zjit_side_exits.inspect
     puts format(
-      "native=%9.1f (±%4.1f%%)  pure_zjit=%9.1f (±%4.1f%%) [%5.2fx native]%s  yjit=%9.1f  interp=%8.1f (zjit %5.2fx)  allocs=%s  exits=%s",
-      native_ips,
-      native_stddev_pct || 0.0,
+      "zjit=%9.1f/%9.1f [%5.2fx]%s  yjit=%9.1f/%9.1f [%5.2fx]  interp=%8.1f/%8.1f [%4.2fx]  z/y=%4.2fx  exits=%s",
       pure_zjit_ips,
-      pure_zjit_stddev_pct || 0.0,
+      native_ips,
       ratio_vs_native || 0.0,
       vs_base_str,
       pure_yjit_ips || 0.0,
+      native_yjit_ips || 0.0,
+      ratio_vs_native_yjit || 0.0,
       pure_interp_ips || 0.0,
-      zjit_speedup || 0.0,
-      pure_allocs.inspect,
+      native_interp_ips || 0.0,
+      ratio_vs_native_interp || 0.0,
+      zjit_vs_yjit || 0.0,
       exits_str,
     )
   elsif final_status == "pending"
@@ -465,9 +537,21 @@ ok_entries = final_list.select { |b| b["status"] == "ok" }
 error_count = final_list.count { |b| b["status"] == "error" }
 pending_count = final_list.count { |b| b["status"] == "pending" }
 ratios = ok_entries.map { |b| b["ratio_vs_native_zjit"] }
+yjit_ratios = ok_entries.map { |b| b["ratio_vs_native_yjit"] }
+interp_ratios = ok_entries.map { |b| b["ratio_vs_native_interp"] }
 geomean_ratio = geomean(ratios)
 median_ratio = median(ratios)
 geomean_speedup = geomean(ok_entries.map { |b| b["zjit_speedup"] })
+geomean_vs_native_yjit = geomean(yjit_ratios)
+median_vs_native_yjit = median(yjit_ratios)
+faster_than_native_yjit = ok_entries.count { |b| b["ratio_vs_native_yjit"] && b["ratio_vs_native_yjit"] >= 1.0 }
+at_native_parity_yjit = ok_entries.count { |b| b["ratio_vs_native_yjit"] && b["ratio_vs_native_yjit"] >= 0.95 }
+slower_than_native_yjit = ok_entries.count { |b| b["ratio_vs_native_yjit"] && b["ratio_vs_native_yjit"] < 1.0 }
+geomean_yjit_speedup = geomean(ok_entries.map { |b| b["yjit_speedup"] })
+geomean_zjit_vs_yjit = geomean(ok_entries.map { |b| b["zjit_vs_yjit"] })
+geomean_vs_native_interp = geomean(interp_ratios)
+median_vs_native_interp = median(interp_ratios)
+faster_than_native_interp = ok_entries.count { |b| b["ratio_vs_native_interp"] && b["ratio_vs_native_interp"] >= 1.0 }
 faster_than_native = ok_entries.count { |b| b["ratio_vs_native_zjit"] && b["ratio_vs_native_zjit"] >= 1.0 }
 at_native_parity = ok_entries.count { |b| b["ratio_vs_native_zjit"] && b["ratio_vs_native_zjit"] >= 0.95 }
 slower_than_native = ok_entries.count { |b| b["ratio_vs_native_zjit"] && b["ratio_vs_native_zjit"] < 1.0 }
@@ -491,6 +575,16 @@ payload = {
     "geomean_ratio_vs_native_zjit" => geomean_ratio,
     "median_ratio_vs_native" => median_ratio,
     "geomean_zjit_speedup" => geomean_speedup,
+    "geomean_vs_native_yjit" => geomean_vs_native_yjit,
+    "median_vs_native_yjit" => median_vs_native_yjit,
+    "faster_than_native_yjit" => faster_than_native_yjit,
+    "at_native_parity_yjit" => at_native_parity_yjit,
+    "slower_than_native_yjit" => slower_than_native_yjit,
+    "geomean_yjit_speedup" => geomean_yjit_speedup,
+    "geomean_zjit_vs_yjit" => geomean_zjit_vs_yjit,
+    "geomean_vs_native_interp" => geomean_vs_native_interp,
+    "median_vs_native_interp" => median_vs_native_interp,
+    "faster_than_native_interp" => faster_than_native_interp,
     "benchmarks_total" => final_list.length,
     "benchmarks_ok" => ok_entries.length,
     "benchmarks_faster_than_native" => faster_than_native,
@@ -523,19 +617,38 @@ end
 
 puts
 puts format(
-  "Summary: total=%d  ok=%d  errors=%d  pending=%d  faster(>=1x)=%d  parity(>=0.95x)=%d  slower(<1x)=%d  within_2x=%d  geomean=%s  median=%s  zjit_speedup=%s  wall=%.1fs",
+  "Summary: total=%d  ok=%d  errors=%d  pending=%d  wall=%.1fs",
   final_list.length,
   ok_entries.length,
   error_count,
   pending_count,
-  faster_than_native,
-  at_native_parity,
-  slower_than_native,
-  within_2x,
+  total_duration_s,
+)
+puts format(
+  "  ZJIT   vs Native: geomean=%s  median=%s  faster(>=1x)=%d/%d  parity(>=0.95x)=%d  speedup_vs_interp=%s",
   geomean_ratio ? "#{geomean_ratio}x" : "n/a",
   median_ratio ? "#{median_ratio}x" : "n/a",
+  faster_than_native,
+  ok_entries.length,
+  at_native_parity,
   geomean_speedup ? "#{geomean_speedup}x" : "n/a",
-  total_duration_s,
+)
+puts format(
+  "  YJIT   vs Native: geomean=%s  median=%s  faster(>=1x)=%d/%d  parity(>=0.95x)=%d  speedup_vs_interp=%s  zjit/yjit=%s",
+  geomean_vs_native_yjit ? "#{geomean_vs_native_yjit}x" : "n/a",
+  median_vs_native_yjit ? "#{median_vs_native_yjit}x" : "n/a",
+  faster_than_native_yjit,
+  yjit_ratios.compact.length,
+  at_native_parity_yjit,
+  geomean_yjit_speedup ? "#{geomean_yjit_speedup}x" : "n/a",
+  geomean_zjit_vs_yjit ? "#{geomean_zjit_vs_yjit}x" : "n/a",
+)
+puts format(
+  "  Interp vs Native: geomean=%s  median=%s  faster(>=1x)=%d/%d",
+  geomean_vs_native_interp ? "#{geomean_vs_native_interp}x" : "n/a",
+  median_vs_native_interp ? "#{median_vs_native_interp}x" : "n/a",
+  faster_than_native_interp,
+  interp_ratios.compact.length,
 )
 
 if options[:write]
@@ -562,6 +675,11 @@ if options[:write]
       "geomean_ratio_vs_native_zjit" => geomean_ratio,
       "median_ratio_vs_native" => median_ratio,
       "geomean_zjit_speedup" => geomean_speedup,
+      "geomean_vs_native_yjit" => geomean_vs_native_yjit,
+      "median_vs_native_yjit" => median_vs_native_yjit,
+      "geomean_yjit_speedup" => geomean_yjit_speedup,
+      "geomean_zjit_vs_yjit" => geomean_zjit_vs_yjit,
+      "geomean_vs_native_interp" => geomean_vs_native_interp,
       "by_category" => by_category,
     }
     File.open(history_path, "a") { |f| f.puts(JSON.generate(history_entry)) }

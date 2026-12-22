@@ -29,11 +29,17 @@ ruby --zjit -Ilib -Itest test/html4/bench_document_fragment.rb
 ruby --zjit -Ilib -Itest test/xml/bench_document_fragment.rb
 ```
 
-## Running Head-to-Head Benchmarks (Pure-Ruby vs Native Nokogiri)
+## Running Head-to-Head Benchmarks & Runtime Profiles (Pure-Ruby vs Native Nokogiri)
 
 ```bash
 # Requires native `nokogiri` gem installed for baseline comparison
 ruby scripts/run_benchmarks.rb --no-write
+ruby scripts/run_runtime_profile.rb --no-write
+
+# Official differential conformance suites (pass corpus paths via env vars or flags)
+ruby scripts/run_html5lib_conformance.rb
+ruby scripts/run_libxml2_conformance.rb
+ruby scripts/run_libxslt_conformance.rb
 ```
 
 ## Building the Gem

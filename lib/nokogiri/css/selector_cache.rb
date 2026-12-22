@@ -3,6 +3,8 @@
 module Nokogiri
   module CSS
     module SelectorCache # :nodoc:
+      CACHE_LIMIT = 1024
+
       @cache = {}
       @mutex = Mutex.new
 
@@ -17,9 +19,14 @@ module Nokogiri
 
         def []=(key, value)
           if !defined?(Ractor) || Ractor.current == Ractor.main
-            @mutex.synchronize { @cache[key] = value }
+            @mutex.synchronize do
+              @cache.clear if @cache.size >= CACHE_LIMIT
+              @cache[key] = value
+            end
           else
-            (Thread.current[:nokogiri_css_selector_cache] ||= {})[key] = value
+            cache = (Thread.current[:nokogiri_css_selector_cache] ||= {})
+            cache.clear if cache.size >= CACHE_LIMIT
+            cache[key] = value
           end
         end
 

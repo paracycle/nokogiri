@@ -65,16 +65,29 @@ module Nokogiri
           end
 
           def collect_text(node, buf)
-            c = node._first_child
-            while c
-              nt = c._node_type
+            cur = node._first_child
+            while cur
+              nt = cur._node_type
               if nt == TEXT_NODE || nt == CDATA_SECTION_NODE
-                s = c._content
+                s = cur._content
                 buf << s if s && !s.empty?
               elsif nt == ELEMENT_NODE || nt == DOCUMENT_FRAG_NODE
-                collect_text(c, buf)
+                fc = cur._first_child
+                if fc
+                  cur = fc
+                  next
+                end
               end
-              c = c._next_sibling
+              while true
+                nxt = cur._next_sibling
+                if nxt
+                  cur = nxt
+                  break
+                end
+                par = cur._parent
+                return if par.nil? || par.equal?(node)
+                cur = par
+              end
             end
           end
 
@@ -96,6 +109,8 @@ module Nokogiri
         end
 
         class XmlWriter
+          MAX_RECURSION_DEPTH = 128
+
           def initialize(spec)
             @spec        = spec
             @buf         = "".dup
@@ -215,6 +230,10 @@ module Nokogiri
           end
 
           def write_element(elem, depth)
+            if depth >= MAX_RECURSION_DEPTH
+              write_element_iterative(elem, depth)
+              return
+            end
             buf = @buf
             buf << "<"
             ns = elem._namespace
@@ -297,6 +316,108 @@ module Nokogiri
             buf << ">"
           end
 
+          def write_element_iterative(root_elem, root_depth)
+            buf = @buf
+            stack = []
+            cur = root_elem
+            cur_depth = root_depth
+            cur_cdata = false
+            cur_indent = false
+
+            while true
+              if cur
+                if cur_indent
+                  buf << "\n"
+                  ind_n = cur_depth > 30 ? 30 : cur_depth
+                  k = 0
+                  while k < ind_n
+                    buf << "  "
+                    k += 1
+                  end
+                end
+
+                nt = cur._node_type
+                if nt == ELEMENT_NODE
+                  buf << "<"
+                  ns = cur._namespace
+                  prefix = ns ? ns.prefix : nil
+                  name = cur._name
+                  if prefix
+                    buf << prefix
+                    buf << ":"
+                  end
+                  buf << name
+                  if (defs = cur._ns_defs)
+                    write_ns_defs(cur, defs)
+                  end
+                  if (attrs = cur._attrs)
+                    write_attrs(attrs)
+                  end
+                  first = cur._first_child
+                  if first.nil?
+                    buf << "/>"
+                  else
+                    buf << ">"
+                    cdata_child = false
+                    if @has_cdata
+                      exp = XSLT.expanded_name(ns&.href, name)
+                      cdata_child = @cdata_elems.key?(exp)
+                    end
+                    should_indent = false
+                    if @indent
+                      should_indent = true
+                      sc = first
+                      while sc
+                        ct = sc._node_type
+                        if ct == TEXT_NODE || ct == CDATA_SECTION_NODE
+                          should_indent = false
+                          break
+                        end
+                        sc = sc._next_sibling
+                      end
+                    end
+                    nxt = stack.empty? ? nil : cur._next_sibling
+                    stack.push([nxt, prefix, name, cur_depth, cur_cdata, cur_indent])
+                    cur = first
+                    cur_depth += 1
+                    cur_cdata = cdata_child
+                    cur_indent = should_indent
+                    next
+                  end
+                else
+                  write_node(cur, cur_depth, cur_cdata)
+                end
+
+                break if stack.empty?
+                cur = cur._next_sibling
+              else
+                break if stack.empty?
+                nxt, prefix, name, parent_depth, parent_cdata, parent_indent = stack.pop
+                if cur_indent
+                  buf << "\n"
+                  ind_n = parent_depth > 30 ? 30 : parent_depth
+                  k = 0
+                  while k < ind_n
+                    buf << "  "
+                    k += 1
+                  end
+                end
+                buf << "</"
+                if prefix
+                  buf << prefix
+                  buf << ":"
+                end
+                buf << name
+                buf << ">"
+                break if stack.empty?
+                cur = nxt
+                cur_depth = parent_depth
+                cur_cdata = parent_cdata
+                cur_indent = parent_indent
+              end
+            end
+          end
+
           def write_ns_defs(elem, defs)
             buf = @buf
             parent = elem._parent
@@ -348,6 +469,8 @@ module Nokogiri
         end
 
         class HtmlWriter
+          MAX_RECURSION_DEPTH = 128
+
           def initialize(spec)
             @spec   = spec
             @buf    = "".dup
@@ -434,6 +557,10 @@ module Nokogiri
           end
 
           def write_element(elem, depth)
+            if depth >= MAX_RECURSION_DEPTH
+              write_element_iterative(elem, depth)
+              return
+            end
             buf = @buf
             ns = elem._namespace
             in_html_ns = ns.nil? || ns.href.nil? || ns.href.empty?
@@ -501,6 +628,98 @@ module Nokogiri
             end
             buf << name
             buf << ">"
+          end
+
+          def write_element_iterative(root_elem, root_depth)
+            buf = @buf
+            stack = []
+            cur = root_elem
+            cur_depth = root_depth
+            cur_raw = false
+            cur_indent = false
+
+            while true
+              if cur
+                buf << "\n" if cur_indent
+                nt = cur._node_type
+                if nt == ELEMENT_NODE
+                  ns = cur._namespace
+                  in_html_ns = ns.nil? || ns.href.nil? || ns.href.empty?
+                  prefix = ns ? ns.prefix : nil
+                  name = cur._name
+                  buf << "<"
+                  if prefix
+                    buf << prefix
+                    buf << ":"
+                  end
+                  buf << name
+                  if (defs = cur._ns_defs)
+                    write_ns_defs(cur, defs)
+                  end
+                  if (attrs = cur._attrs)
+                    write_attrs(attrs, in_html_ns)
+                  end
+                  buf << ">"
+
+                  is_void = in_html_ns && (HTML_VOID_ELEMENTS[name] || (has_upper_ascii?(name) && HTML_VOID_ELEMENTS[name.downcase]))
+                  unless is_void
+                    first = cur._first_child
+                    if first
+                      raw_child = in_html_ns && (HTML_RAW_ELEMENTS[name] || (has_upper_ascii?(name) && HTML_RAW_ELEMENTS[name.downcase]))
+                      should_indent = false
+                      if @indent && !raw_child
+                        should_indent = true
+                        sc = first
+                        while sc
+                          ct = sc._node_type
+                          if ct == TEXT_NODE || ct == CDATA_SECTION_NODE
+                            should_indent = false
+                            break
+                          end
+                          sc = sc._next_sibling
+                        end
+                      end
+                      nxt = stack.empty? ? nil : cur._next_sibling
+                      stack.push([nxt, prefix, name, cur_depth, cur_raw, cur_indent])
+                      cur = first
+                      cur_depth += 1
+                      cur_raw = raw_child
+                      cur_indent = should_indent
+                      next
+                    else
+                      buf << "</"
+                      if prefix
+                        buf << prefix
+                        buf << ":"
+                      end
+                      buf << name
+                      buf << ">"
+                    end
+                  end
+                else
+                  write_node(cur, cur_depth, cur_raw)
+                end
+
+                break if stack.empty?
+                cur = cur._next_sibling
+              else
+                break if stack.empty?
+                nxt, prefix, name, parent_depth, parent_raw, parent_indent = stack.pop
+                buf << "\n" if cur_indent
+                buf << "</"
+                if prefix
+                  buf << prefix
+                  buf << ":"
+                end
+                buf << name
+                buf << ">"
+                break if stack.empty?
+                cur = nxt
+                cur_depth = parent_depth
+                cur_raw = parent_raw
+                cur_indent = parent_indent
+              end
+            end
           end
 
           def write_ns_defs(elem, defs)

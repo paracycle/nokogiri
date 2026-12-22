@@ -256,6 +256,7 @@ module Nokogiri
       class Writer
         ELEM_CLASS = XML::Element
         TEXT_CLASS = XML::Text
+        MAX_RECURSION_DEPTH = 128
 
         # Pre-built frozen indentation strings matching XmlParser::INDENT_STRINGS ("\n", "\n ", ..., "\n" + " "*16)
         INDENTS = Array.new(17) { |n| -("\n" + " " * n) }.freeze
@@ -320,6 +321,7 @@ module Nokogiri
           @no_decl        = (save_options & SO::NO_DECLARATION) != 0 ? 1 : 0
           @no_empty_tags  = (save_options & SO::NO_EMPTY_TAGS) != 0 ? 1 : 0
           @fmt_depth      = 0
+          @rec_depth      = 0
           @doc            = doc
           @escape_non_ascii = (encoding.nil? || encoding.empty?) ? 1 : 0
           @has_raw_attrs  = (doc && doc._has_attr_raw_values?) ? 1 : 0
@@ -404,12 +406,39 @@ module Nokogiri
         end
 
         def serialize_xhtml1_node(node, doc, encoding)
-          t = node._node_type
-          unless t == XML::Node::ELEMENT_NODE
-            serialize_node(node, 0)
-            return
+          stack = nil
+          cur = node
+          while true
+            if cur
+              t = cur._node_type
+              if t == XML::Node::ELEMENT_NODE
+                first = emit_xhtml1_element_open(cur, doc, encoding)
+                if first
+                  ns = cur._namespace
+                  prefix = ns ? ns.prefix : nil
+                  (stack ||= []) << [cur._next_sibling, prefix, cur._name]
+                  cur = first
+                  next
+                end
+              else
+                serialize_node(cur, 0)
+              end
+              break unless stack
+              cur = cur._next_sibling
+            else
+              break if stack.nil? || stack.empty?
+              nxt, prefix, name = stack.pop
+              if prefix
+                @buf.append_as_bytes("</", prefix, ":", name, ">")
+              else
+                @buf.append_as_bytes("</", name, ">")
+              end
+              cur = nxt
+            end
           end
+        end
 
+        def emit_xhtml1_element_open(node, doc, encoding)
           buf = @buf
           ns = node._namespace
           prefix = ns ? ns.prefix : nil
@@ -506,7 +535,7 @@ module Nokogiri
           if first.nil?
             if prefix.nil? && XHTML_VOID_ELEMENTS[name] && !addmeta
               buf << " />"
-              return
+              return nil
             end
             buf << ">"
             if addmeta
@@ -518,7 +547,7 @@ module Nokogiri
             else
               buf.append_as_bytes("</", name, ">")
             end
-            return
+            return nil
           end
 
           buf << ">"
@@ -526,18 +555,7 @@ module Nokogiri
             meta_enc = (encoding && !encoding.empty?) ? encoding : "UTF-8"
             buf.append_as_bytes('<meta http-equiv="Content-Type" content="text/html; charset=', meta_enc, '" />')
           end
-
-          c = first
-          while c
-            serialize_xhtml1_node(c, doc, encoding)
-            c = c._next_sibling
-          end
-
-          if prefix
-            buf.append_as_bytes("</", prefix, ":", name, ">")
-          else
-            buf.append_as_bytes("</", name, ">")
-          end
+          first
         end
 
         def finalize_node_buf
@@ -968,6 +986,12 @@ module Nokogiri
         end
 
         def serialize_children_formatted(first, buf)
+          rec = @rec_depth
+          if rec >= MAX_RECURSION_DEPTH
+            serialize_subtree_iterative(first, buf, true)
+            return
+          end
+          @rec_depth = rec + 1
           depth = @fmt_depth
           next_depth = depth + 1
           @fmt_depth = next_depth
@@ -1001,14 +1025,17 @@ module Nokogiri
             buf.append_as_bytes(parent_ind)
           end
           @fmt_depth = depth
+          @rec_depth = rec
         end
 
         # Unformatted child walker with pending INDENTS fusion:
-        # Keeps hot loop strictly bimorphic (XML::Text / XML::Element) so ZJIT NEVER hits no_side_exits
-        # or polymorphic fallback on Comment/CDATA/PI!
-        # Unformatted child walker with pending INDENTS fusion:
         # Keeps hot loop strictly monomorphic on TEXT_CLASS / ELEM_CLASS (0 side exits, 0 no_side_exits!).
         def serialize_children_unformatted(first, buf)
+          rec = @rec_depth
+          if rec >= MAX_RECURSION_DEPTH
+            return serialize_subtree_iterative(first, buf, false)
+          end
+          @rec_depth = rec + 1
           indents = INDENTS
           c = first
           pending = 0
@@ -1041,7 +1068,180 @@ module Nokogiri
               pending = 0
             end
           end
+          @rec_depth = rec
           pending
+        end
+
+        # Explicit-stack iterative fallback for deep subtrees (>= MAX_RECURSION_DEPTH):
+        # zero overhead on normal shallow DOMs, 100% stack-safe at depth 5,000-50,000+.
+        def serialize_subtree_iterative(first, buf, formatted)
+          indents = INDENTS
+          cur = first
+          cur_fmt = formatted
+          cur_pending = 0
+          cur_parent_fmt_depth = @fmt_depth
+          @fmt_depth = cur_parent_fmt_depth + 1 if cur_fmt
+          stack = []
+
+          while true
+            if cur
+              kc = cur.class
+              if cur_fmt
+                nd = @fmt_depth
+                buf << (@default_ind != 0 ? DEFAULT_INDENT_LINES[nd > 30 ? 30 : nd] : indent_line_for(nd))
+              end
+
+              if ELEM_CLASS.equal?(kc) || (!TEXT_CLASS.equal?(kc) && cur._node_type == XML::Node::ELEMENT_NODE)
+                lead_off = cur_fmt ? 0 : cur_pending
+                cur_pending = 0
+                first_child = emit_element_open_for_iterative(cur, buf, lead_off)
+                if first_child
+                  ns = cur._namespace
+                  prefix = ns ? ns.prefix : nil
+                  child_saved_indent = @indent_active
+                  if child_saved_indent != 0 && can_indent_children?(first_child)
+                    child_fmt = true
+                  else
+                    child_fmt = false
+                    @indent_active = 0 if child_saved_indent != 0
+                  end
+                  stack.push([cur._next_sibling, cur_fmt, cur_pending, cur_parent_fmt_depth, @fmt_depth, child_saved_indent, prefix, cur._name])
+                  cur = first_child
+                  cur_fmt = child_fmt
+                  cur_pending = 0
+                  cur_parent_fmt_depth = @fmt_depth
+                  @fmt_depth = cur_parent_fmt_depth + 1 if cur_fmt
+                  next
+                else
+                  cur = cur._next_sibling
+                  next
+                end
+              elsif TEXT_CLASS.equal?(kc)
+                s = cur._content
+                if s
+                  slen = s.bytesize
+                  if slen > 0
+                    if !cur_fmt && slen <= 17 && s.equal?(indents[slen - 1])
+                      buf << indents[cur_pending - 1] if cur_pending > 0
+                      cur_pending = slen
+                    else
+                      if cur_pending > 0
+                        buf << indents[cur_pending - 1]
+                        cur_pending = 0
+                      end
+                      append_text(buf, s)
+                    end
+                  end
+                end
+                cur = cur._next_sibling
+                next
+              else
+                if cur_pending > 0
+                  buf << indents[cur_pending - 1]
+                  cur_pending = 0
+                end
+                if cur._node_type == XML::Node::DOCUMENT_FRAG_NODE
+                  fc = cur._first_child
+                  if fc
+                    stack.push([cur._next_sibling, cur_fmt, cur_pending, cur_parent_fmt_depth, @fmt_depth, @indent_active, nil, nil])
+                    cur = fc
+                    next
+                  end
+                else
+                  serialize_node(cur, @fmt_depth)
+                end
+                cur = cur._next_sibling
+                next
+              end
+            end
+
+            if stack.empty?
+              if cur_fmt
+                buf << (@default_ind != 0 ? DEFAULT_INDENT_LINES[cur_parent_fmt_depth > 30 ? 30 : cur_parent_fmt_depth] : indent_line_for(cur_parent_fmt_depth))
+                @fmt_depth = cur_parent_fmt_depth
+              end
+              return cur_pending
+            end
+
+            nxt_sib, parent_fmt, parent_pending, parent_pfmt_depth, saved_fmt_depth, saved_indent, close_prefix, close_name = stack.pop
+            if cur_fmt
+              buf << (@default_ind != 0 ? DEFAULT_INDENT_LINES[cur_parent_fmt_depth > 30 ? 30 : cur_parent_fmt_depth] : indent_line_for(cur_parent_fmt_depth))
+            elsif cur_pending > 0
+              buf << indents[cur_pending - 1]
+            end
+            @fmt_depth = saved_fmt_depth
+            @indent_active = saved_indent
+            if close_name
+              if close_prefix
+                buf.append_as_bytes("</", close_prefix, ":", close_name, ">")
+              else
+                buf.append_as_bytes("</", close_name, ">")
+              end
+            end
+            cur = nxt_sib
+            cur_fmt = parent_fmt
+            cur_pending = parent_pending
+            cur_parent_fmt_depth = parent_pfmt_depth
+          end
+        end
+
+        def emit_element_open_for_iterative(elem, buf, lead_off)
+          buf << INDENTS[lead_off - 1] if lead_off > 0
+          ns = elem._namespace
+          prefix = ns ? ns.prefix : nil
+          name = elem._name
+          if prefix
+            buf.append_as_bytes("<", prefix, ":", name)
+          else
+            buf.append_as_bytes("<", name)
+          end
+
+          defs = elem._ns_defs
+          serialize_ns_defs(elem, defs, buf) if defs
+
+          attrs = elem._attrs
+          first = elem._first_child
+          if attrs
+            if @has_raw_attrs != 0
+              serialize_attrs_with_raw(elem, attrs, buf, (!first && @no_empty_tags == 0) ? 1 : 0)
+              return nil unless first || @no_empty_tags != 0
+              unless first
+                if prefix
+                  buf.append_as_bytes("</", prefix, ":", name, ">")
+                else
+                  buf.append_as_bytes("</", name, ">")
+                end
+                return nil
+              end
+            elsif first
+              serialize_attrs_multi(0, "", attrs, buf, 0)
+            elsif @no_empty_tags != 0
+              serialize_attrs_multi(0, "", attrs, buf, 0)
+              if prefix
+                buf.append_as_bytes("</", prefix, ":", name, ">")
+              else
+                buf.append_as_bytes("</", name, ">")
+              end
+              return nil
+            else
+              serialize_attrs_multi(0, "", attrs, buf, 1)
+              return nil
+            end
+          elsif first
+            buf << ">"
+          elsif @no_empty_tags != 0
+            if prefix
+              buf.append_as_bytes("></", prefix, ":", name, ">")
+            else
+              buf.append_as_bytes("></", name, ">")
+            end
+            return nil
+          else
+            buf << "/>"
+            return nil
+          end
+
+          first
         end
 
         def serialize_other_child(c, buf, pending)

@@ -15,6 +15,7 @@ module Nokogiri
       ATTR_STRUCT       = XML::SAX::Parser::Attribute
       EMPTY_ARR         = [].freeze
       OPT_RECOVER       = XML::ParseOptions::RECOVER
+      MAX_DEPTH         = 256
 
       class << self
         def handler_caps_for(handler)
@@ -1141,6 +1142,12 @@ module Nokogiri
             return if @stopped
           end
           @has_root = true
+        elsif !@push_mode && @depth > MAX_DEPTH
+          @pos = pos
+          record_error("Excessive depth in document: #{@depth} use XML_PARSE_HUGE option\n")
+          @stopped = true
+          @pos = len
+          return
         end
 
         fast_v1 = @cb_start && !@cb_start_ns

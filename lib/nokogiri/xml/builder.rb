@@ -6,6 +6,7 @@ module Nokogiri
       include Nokogiri::ClassResolver
 
       DEFAULT_DOCUMENT_OPTIONS = { namespace_inheritance: true }.freeze
+      CACHE_LIMIT = 1024
 
       attr_accessor :doc
       attr_accessor :parent
@@ -88,7 +89,8 @@ module Nokogiri
             s = method.name
             last_b = s.getbyte(s.bytesize - 1)
             tag = (last_b == 95 || last_b == 33) ? -s.byteslice(0, s.bytesize - 1) : s
-            cache[method] = tag if cache.size < 4096
+            cache.clear if cache.size >= CACHE_LIMIT
+            cache[method] = tag
           end
           node = _create_element_fast(tag, args)
           bind_ns(node) if @ns_prefix
@@ -122,7 +124,10 @@ module Nokogiri
                   elm.add_namespace_definition(ns_name, v)
                   next
                 elsif (Symbol === k || String === k) && key.byteindex(":").nil?
-                  attr_cache[k] = key if Symbol === k && attr_cache.size < 4096
+                  if Symbol === k
+                    attr_cache.clear if attr_cache.size >= CACHE_LIMIT
+                    attr_cache[k] = key
+                  end
                   plain_key = key
                 else
                   elm._attrs = attrs_arr if attrs_arr

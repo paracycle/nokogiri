@@ -336,11 +336,21 @@ module Nokogiri
         elsif op == OP_NEQ
           eval_equality(expr.a, expr.b, ctx_node, pos, size, true)
         elsif op == OP_AND
-          to_boolean(eval_expr(expr.a, ctx_node, pos, size)) &&
-            to_boolean(eval_expr(expr.b, ctx_node, pos, size))
+          a_expr = expr.a
+          if a_expr.op == OP_AND
+            eval_bool_chain(expr, OP_AND, ctx_node, pos, size)
+          else
+            to_boolean(eval_expr(a_expr, ctx_node, pos, size)) &&
+              to_boolean(eval_expr(expr.b, ctx_node, pos, size))
+          end
         elsif op == OP_OR
-          to_boolean(eval_expr(expr.a, ctx_node, pos, size)) ||
-            to_boolean(eval_expr(expr.b, ctx_node, pos, size))
+          a_expr = expr.a
+          if a_expr.op == OP_OR
+            eval_bool_chain(expr, OP_OR, ctx_node, pos, size)
+          else
+            to_boolean(eval_expr(a_expr, ctx_node, pos, size)) ||
+              to_boolean(eval_expr(expr.b, ctx_node, pos, size))
+          end
         elsif op == OP_UNION
           eval_union(expr.a, expr.b, ctx_node, pos, size)
         elsif op == OP_LITERAL
@@ -356,24 +366,49 @@ module Nokogiri
         elsif op == OP_GE
           eval_relational(expr.a, expr.b, ctx_node, pos, size, OP_GE)
         elsif op == OP_ADD
-          to_number(eval_expr(expr.a, ctx_node, pos, size)) +
-            to_number(eval_expr(expr.b, ctx_node, pos, size))
-        elsif op == OP_SUB
-          to_number(eval_expr(expr.a, ctx_node, pos, size)) -
-            to_number(eval_expr(expr.b, ctx_node, pos, size))
-        elsif op == OP_MUL
-          to_number(eval_expr(expr.a, ctx_node, pos, size)) *
-            to_number(eval_expr(expr.b, ctx_node, pos, size))
-        elsif op == OP_DIV
-          to_number(eval_expr(expr.a, ctx_node, pos, size)) /
-            to_number(eval_expr(expr.b, ctx_node, pos, size))
-        elsif op == OP_MOD
-          a = to_number(eval_expr(expr.a, ctx_node, pos, size))
-          b = to_number(eval_expr(expr.b, ctx_node, pos, size))
-          if b == 0.0 || b.nan? || a.nan? || a.infinite?
-            Float::NAN
+          a_expr = expr.a
+          if a_expr.op == OP_ADD || a_expr.op == OP_SUB
+            eval_additive_chain(expr, ctx_node, pos, size)
           else
-            a.remainder(b)
+            to_number(eval_expr(a_expr, ctx_node, pos, size)) +
+              to_number(eval_expr(expr.b, ctx_node, pos, size))
+          end
+        elsif op == OP_SUB
+          a_expr = expr.a
+          if a_expr.op == OP_ADD || a_expr.op == OP_SUB
+            eval_additive_chain(expr, ctx_node, pos, size)
+          else
+            to_number(eval_expr(a_expr, ctx_node, pos, size)) -
+              to_number(eval_expr(expr.b, ctx_node, pos, size))
+          end
+        elsif op == OP_MUL
+          a_expr = expr.a
+          if a_expr.op == OP_MUL || a_expr.op == OP_DIV || a_expr.op == OP_MOD
+            eval_multiplicative_chain(expr, ctx_node, pos, size)
+          else
+            to_number(eval_expr(a_expr, ctx_node, pos, size)) *
+              to_number(eval_expr(expr.b, ctx_node, pos, size))
+          end
+        elsif op == OP_DIV
+          a_expr = expr.a
+          if a_expr.op == OP_MUL || a_expr.op == OP_DIV || a_expr.op == OP_MOD
+            eval_multiplicative_chain(expr, ctx_node, pos, size)
+          else
+            to_number(eval_expr(a_expr, ctx_node, pos, size)) /
+              to_number(eval_expr(expr.b, ctx_node, pos, size))
+          end
+        elsif op == OP_MOD
+          a_expr = expr.a
+          if a_expr.op == OP_MUL || a_expr.op == OP_DIV || a_expr.op == OP_MOD
+            eval_multiplicative_chain(expr, ctx_node, pos, size)
+          else
+            a = to_number(eval_expr(a_expr, ctx_node, pos, size))
+            b = to_number(eval_expr(expr.b, ctx_node, pos, size))
+            if b == 0.0 || b.nan? || a.nan? || a.infinite?
+              Float::NAN
+            else
+              a.remainder(b)
+            end
           end
         elsif op == OP_NEG
           -to_number(eval_expr(expr.a, ctx_node, pos, size))
@@ -2170,11 +2205,38 @@ module Nokogiri
       # --- Union (Two-Pointer Document-Order Merge) ---
 
       def eval_union(left_expr, right_expr, ctx_node, pos, size)
+        if left_expr.op == OP_UNION
+          rights = [right_expr]
+          cur = left_expr
+          while cur.op == OP_UNION
+            rights << cur.b
+            cur = cur.a
+          end
+          acc = eval_expr(cur, ctx_node, pos, size)
+          unless acc.is_a?(Array)
+            raise XML::XPath::SyntaxError, "Invalid type: union requires node-sets"
+          end
+          idx = rights.length - 1
+          while idx >= 0
+            rhs = eval_expr(rights[idx], ctx_node, pos, size)
+            unless rhs.is_a?(Array)
+              raise XML::XPath::SyntaxError, "Invalid type: union requires node-sets"
+            end
+            acc = _merge_union(acc, rhs)
+            idx -= 1
+          end
+          return acc
+        end
+
         a = eval_expr(left_expr, ctx_node, pos, size)
         b = eval_expr(right_expr, ctx_node, pos, size)
         unless a.is_a?(Array) && b.is_a?(Array)
           raise XML::XPath::SyntaxError, "Invalid type: union requires node-sets"
         end
+        _merge_union(a, b)
+      end
+
+      def _merge_union(a, b)
         return b if a.empty?
         return a if b.empty?
 
@@ -2210,6 +2272,114 @@ module Nokogiri
         out
       end
 
+      def eval_bool_chain(expr, op, ctx_node, pos, size)
+        terms = []
+        cur = expr
+        while cur.op == op
+          terms << cur.b
+          cur = cur.a
+        end
+        acc = to_boolean(eval_expr(cur, ctx_node, pos, size))
+        idx = terms.length - 1
+        if op == OP_AND
+          while acc && idx >= 0
+            acc = to_boolean(eval_expr(terms[idx], ctx_node, pos, size))
+            idx -= 1
+          end
+        else
+          while !acc && idx >= 0
+            acc = to_boolean(eval_expr(terms[idx], ctx_node, pos, size))
+            idx -= 1
+          end
+        end
+        acc
+      end
+
+      def eval_additive_chain(expr, ctx_node, pos, size)
+        ops = []
+        rights = []
+        cur = expr
+        while cur.op == OP_ADD || cur.op == OP_SUB
+          ops << cur.op
+          rights << cur.b
+          cur = cur.a
+        end
+        acc = to_number(eval_expr(cur, ctx_node, pos, size))
+        idx = rights.length - 1
+        while idx >= 0
+          rhs = to_number(eval_expr(rights[idx], ctx_node, pos, size))
+          acc = ops[idx] == OP_ADD ? (acc + rhs) : (acc - rhs)
+          idx -= 1
+        end
+        acc
+      end
+
+      def eval_multiplicative_chain(expr, ctx_node, pos, size)
+        ops = []
+        rights = []
+        cur = expr
+        while cur.op == OP_MUL || cur.op == OP_DIV || cur.op == OP_MOD
+          ops << cur.op
+          rights << cur.b
+          cur = cur.a
+        end
+        acc = to_number(eval_expr(cur, ctx_node, pos, size))
+        idx = rights.length - 1
+        while idx >= 0
+          rhs = to_number(eval_expr(rights[idx], ctx_node, pos, size))
+          mop = ops[idx]
+          if mop == OP_MUL
+            acc = acc * rhs
+          elsif mop == OP_DIV
+            acc = acc / rhs
+          elsif rhs == 0.0 || rhs.nan? || acc.nan? || acc.infinite?
+            acc = Float::NAN
+          else
+            acc = acc.remainder(rhs)
+          end
+          idx -= 1
+        end
+        acc
+      end
+
+      def eval_equality_chain(expr, ctx_node, pos, size)
+        negs = []
+        rights = []
+        cur = expr
+        while cur.op == OP_EQ || cur.op == OP_NEQ
+          negs << (cur.op == OP_NEQ)
+          rights << cur.b
+          cur = cur.a
+        end
+        acc = eval_expr(cur, ctx_node, pos, size)
+        idx = rights.length - 1
+        while idx >= 0
+          rhs = eval_expr(rights[idx], ctx_node, pos, size)
+          acc = _compare_eq(acc, rhs, negs[idx])
+          idx -= 1
+        end
+        acc
+      end
+
+      def eval_relational_chain(expr, ctx_node, pos, size)
+        ops = []
+        rights = []
+        cur = expr
+        while cur.op == OP_LT || cur.op == OP_LE || cur.op == OP_GT || cur.op == OP_GE
+          ops << cur.op
+          rights << cur.b
+          cur = cur.a
+        end
+        acc = eval_expr(cur, ctx_node, pos, size)
+        idx = rights.length - 1
+        while idx >= 0
+          rhs = eval_expr(rights[idx], ctx_node, pos, size)
+          acc = _compare_rel_values(acc, rhs, ops[idx])
+          idx -= 1
+        end
+        acc
+      end
+
       def sort_doc_order!(arr)
         arr.sort! { |a, b| XPathEvaluator.doc_order_compare(a, b) }
         arr
@@ -2236,7 +2406,7 @@ module Nokogiri
           return _compare_attribute_scalar_eq(value, scalar, negate)
         end
 
-        a = eval_expr(lhs_expr, ctx_node, pos, size)
+        a = (lhs_expr.op == OP_EQ || lhs_expr.op == OP_NEQ) ? eval_equality_chain(lhs_expr, ctx_node, pos, size) : eval_expr(lhs_expr, ctx_node, pos, size)
         b = eval_expr(rhs_expr, ctx_node, pos, size)
         _compare_eq(a, b, negate)
       end
@@ -2407,9 +2577,13 @@ module Nokogiri
           return _relative_step_relational?(right_step, ctx_node, scalar, op, false)
         end
 
-        a = eval_expr(lhs_expr, ctx_node, pos, size)
+        lhs_op = lhs_expr.op
+        a = (lhs_op == OP_LT || lhs_op == OP_LE || lhs_op == OP_GT || lhs_op == OP_GE) ? eval_relational_chain(lhs_expr, ctx_node, pos, size) : eval_expr(lhs_expr, ctx_node, pos, size)
         b = eval_expr(rhs_expr, ctx_node, pos, size)
+        _compare_rel_values(a, b, op)
+      end
 
+      def _compare_rel_values(a, b, op)
         a_set = a.is_a?(Array)
         b_set = b.is_a?(Array)
 

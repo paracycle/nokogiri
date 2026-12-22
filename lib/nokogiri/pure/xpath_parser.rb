@@ -329,7 +329,8 @@ module Nokogiri
         t.freeze
       end
 
-      CACHE_LIMIT = 1024
+      CACHE_LIMIT         = 1024
+      MAX_RECURSION_DEPTH = 5000
 
       class << self
         def parse(expr_str)
@@ -383,55 +384,59 @@ module Nokogiri
         end
 
         def expr_uses_last?(expr)
-          op = expr.op
-          if op == OP_FUNC
-            fid = expr.a
-            return true if fid == FN_LAST || fid == FN_CUSTOM
-            args = expr.b
-            i = 0
-            len = args.length
-            while i < len
-              return true if expr_uses_last?(args[i])
-              i += 1
+          while expr
+            op = expr.op
+            if op == OP_FUNC
+              fid = expr.a
+              return true if fid == FN_LAST || fid == FN_CUSTOM
+              args = expr.b
+              i = 0
+              len = args.length
+              while i < len
+                return true if expr_uses_last?(args[i])
+                i += 1
+              end
+              return false
+            elsif op == OP_OR || op == OP_AND || op == OP_EQ || op == OP_NEQ ||
+                op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE ||
+                op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD || op == OP_UNION
+              return true if expr_uses_last?(expr.b)
+              expr = expr.a
+            elsif op == OP_NEG || op == OP_FILTER_PATH
+              expr = expr.a
+            else
+              return false
             end
-            false
-          elsif op == OP_OR || op == OP_AND || op == OP_EQ || op == OP_NEQ ||
-              op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE ||
-              op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD || op == OP_UNION
-            expr_uses_last?(expr.a) || expr_uses_last?(expr.b)
-          elsif op == OP_NEG
-            expr_uses_last?(expr.a)
-          elsif op == OP_FILTER_PATH
-            expr_uses_last?(expr.a)
-          else
-            false
           end
+          false
         end
 
         def expr_uses_pos_or_last?(expr)
-          op = expr.op
-          if op == OP_FUNC
-            fid = expr.a
-            return true if fid == FN_POSITION || fid == FN_LAST || fid == FN_CUSTOM
-            args = expr.b
-            i = 0
-            len = args.length
-            while i < len
-              return true if expr_uses_pos_or_last?(args[i])
-              i += 1
+          while expr
+            op = expr.op
+            if op == OP_FUNC
+              fid = expr.a
+              return true if fid == FN_POSITION || fid == FN_LAST || fid == FN_CUSTOM
+              args = expr.b
+              i = 0
+              len = args.length
+              while i < len
+                return true if expr_uses_pos_or_last?(args[i])
+                i += 1
+              end
+              return false
+            elsif op == OP_OR || op == OP_AND || op == OP_EQ || op == OP_NEQ ||
+                op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE ||
+                op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD || op == OP_UNION
+              return true if expr_uses_pos_or_last?(expr.b)
+              expr = expr.a
+            elsif op == OP_NEG || op == OP_FILTER_PATH
+              expr = expr.a
+            else
+              return false
             end
-            false
-          elsif op == OP_OR || op == OP_AND || op == OP_EQ || op == OP_NEQ ||
-              op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE ||
-              op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD || op == OP_UNION
-            expr_uses_pos_or_last?(expr.a) || expr_uses_pos_or_last?(expr.b)
-          elsif op == OP_NEG
-            expr_uses_pos_or_last?(expr.a)
-          elsif op == OP_FILTER_PATH
-            expr_uses_pos_or_last?(expr.a)
-          else
-            false
           end
+          false
         end
       end
 
@@ -442,6 +447,7 @@ module Nokogiri
         @tok_kind = TOK_EOF
         @tok_val  = nil
         @prev_tok = TOK_EOF
+        @depth    = 0
       end
 
       def parse
@@ -460,6 +466,16 @@ module Nokogiri
 
       def syntax_error!(msg)
         raise Nokogiri::XML::XPath::SyntaxError.new(msg, str1: @src)
+      end
+
+      def recursion_limit_error!
+        raise Nokogiri::XML::XPath::SyntaxError.new(
+          "Recursion limit exceeded",
+          domain: 12,
+          code: 1226,
+          level: 2,
+          str1: @src,
+        )
       end
 
       # Per W3C XPath 1.0 Section 3.7:
@@ -772,17 +788,27 @@ module Nokogiri
       # --- Recursive Descent Parser ---
 
       def parse_or_expr
+        d = @depth
+        recursion_limit_error! if d >= MAX_RECURSION_DEPTH
+        @depth = d + 10
         left = parse_and_expr
+        chain = 0
         while @tok_kind == TOK_OR
+          chain += 1
+          recursion_limit_error! if d + chain >= MAX_RECURSION_DEPTH - 1
           next_token
           left = Expr.new(OP_OR, left, parse_and_expr)
         end
+        @depth = d
         left
       end
 
       def parse_and_expr
         left = parse_equality_expr
+        chain = 0
         while @tok_kind == TOK_AND
+          chain += 1
+          recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
           next_token
           left = Expr.new(OP_AND, left, parse_equality_expr)
         end
@@ -791,11 +817,16 @@ module Nokogiri
 
       def parse_equality_expr
         left = parse_relational_expr
+        chain = 0
         while true
           if @tok_kind == TOK_EQ
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_EQ, left, parse_relational_expr)
           elsif @tok_kind == TOK_NEQ
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_NEQ, left, parse_relational_expr)
           else
@@ -807,18 +838,27 @@ module Nokogiri
 
       def parse_relational_expr
         left = parse_additive_expr
+        chain = 0
         while true
           case @tok_kind
           when TOK_LT
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_LT, left, parse_additive_expr)
           when TOK_LE
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_LE, left, parse_additive_expr)
           when TOK_GT
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_GT, left, parse_additive_expr)
           when TOK_GE
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_GE, left, parse_additive_expr)
           else
@@ -830,11 +870,16 @@ module Nokogiri
 
       def parse_additive_expr
         left = parse_multiplicative_expr
+        chain = 0
         while true
           if @tok_kind == TOK_PLUS
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_ADD, left, parse_multiplicative_expr)
           elsif @tok_kind == TOK_MINUS
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_SUB, left, parse_multiplicative_expr)
           else
@@ -846,15 +891,22 @@ module Nokogiri
 
       def parse_multiplicative_expr
         left = parse_unary_expr
+        chain = 0
         while true
           case @tok_kind
           when TOK_MUL
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_MUL, left, parse_unary_expr)
           when TOK_DIV
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_DIV, left, parse_unary_expr)
           when TOK_MOD
+            chain += 1
+            recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
             next_token
             left = Expr.new(OP_MOD, left, parse_unary_expr)
           else
@@ -866,8 +918,13 @@ module Nokogiri
 
       def parse_unary_expr
         if @tok_kind == TOK_MINUS
-          next_token
-          Expr.new(OP_NEG, parse_unary_expr)
+          neg_count = 0
+          while @tok_kind == TOK_MINUS
+            neg_count += 1
+            next_token
+          end
+          e = Expr.new(OP_NEG, parse_union_expr)
+          neg_count.even? ? Expr.new(OP_NEG, e) : e
         else
           parse_union_expr
         end
@@ -875,7 +932,10 @@ module Nokogiri
 
       def parse_union_expr
         left = parse_path_expr
+        chain = 0
         while @tok_kind == TOK_PIPE
+          chain += 1
+          recursion_limit_error! if (@depth - 10) + chain >= MAX_RECURSION_DEPTH - 1
           next_token
           left = Expr.new(OP_UNION, left, parse_path_expr)
         end

@@ -102,6 +102,8 @@ module Nokogiri
 
       MAX_ENTITY_EXPANSION_DEPTH = 40
       MAX_ENTITY_EXPANSION_BYTES = 10_000_000
+      MAX_DEPTH                  = 256
+      MAX_DEPTH_HUGE             = 2048
 
       OPT_RECOVER  = XML::ParseOptions::RECOVER
       OPT_NOENT    = XML::ParseOptions::NOENT
@@ -454,6 +456,8 @@ module Nokogiri
         @nocdata           = (options_int & OPT_NOCDATA) != 0
         @nsclean           = (options_int & OPT_NSCLEAN) != 0
         @huge              = (options_int & OPT_HUGE) != 0
+        @max_depth         = @huge ? MAX_DEPTH_HUGE : MAX_DEPTH
+        @halted            = false
         @old10             = (options_int & OPT_OLD10) != 0
         @big_lines         = (options_int & OPT_BIG_LINES) != 0
         @has_unloaded_ext_dtd = false
@@ -552,11 +556,13 @@ module Nokogiri
         parse_loop(@doc, false)
 
         # Check for unclosed elements at EOF
-        if @depth > 0
-          unclosed = @qname_stack[@depth]
-          record_error("Premature end of data in tag #{unclosed} line #{@line}")
-        elsif !@has_root
-          record_error("Start tag expected, '<' not found")
+        unless @halted
+          if @depth > 0
+            unclosed = @qname_stack[@depth]
+            record_error("Premature end of data in tag #{unclosed} line #{@line}")
+          elsif !@has_root
+            record_error("Start tag expected, '<' not found")
+          end
         end
 
         if @dtdvalid
@@ -642,7 +648,7 @@ module Nokogiri
 
         parse_loop(wrapper, true)
 
-        if @depth > 1
+        if !@halted && @depth > 1
           unclosed = @qname_stack[@depth]
           record_error("Premature end of data in tag #{unclosed} line #{@line}")
         end
@@ -1917,6 +1923,11 @@ module Nokogiri
             return parent
           end
           @has_root = true
+        elsif @depth >= @max_depth
+          @halted = true
+          record_error("Excessive depth in document: #{@max_depth}, use XML_PARSE_HUGE option", level: 3, code: 114, domain: 1)
+          @pos = len
+          return parent
         end
 
         pos = @pos
@@ -3202,9 +3213,12 @@ module Nokogiri
         val
       end
 
-      def _resolve_local_system_id(system_id, base_hint = nil)
+      def _resolve_local_system_id(system_id, base_hint = nil, report_network: false)
         return nil if system_id.nil? || system_id.empty?
-        if (@options & OPT_NONET) != 0 && system_id.match?(/\A[a-zA-Z][a-zA-Z0-9+.-]*:\/\//) && !system_id.start_with?("file://")
+        if system_id.match?(/\A[a-zA-Z][a-zA-Z0-9+.-]*:\/\//) && !system_id.start_with?("file://")
+          if report_network && (@options & OPT_NONET) != 0
+            record_error("failed to load \"#{system_id}\": Attempt to load network entity", level: 2, code: 1543, domain: 8)
+          end
           return nil
         end
 
@@ -3233,7 +3247,7 @@ module Nokogiri
         end
 
         base_hint = @ext_entity_bases ? @ext_entity_bases[decl.name] : nil
-        ext_path = _resolve_local_system_id(decl.system_id, base_hint)
+        ext_path = _resolve_local_system_id(decl.system_id, base_hint, report_network: true)
         return unless ext_path
 
         ext_raw = File.binread(ext_path)
@@ -3256,7 +3270,7 @@ module Nokogiri
       end
 
       def load_external_dtd(name, external_id, system_id)
-        path = _resolve_local_system_id(system_id)
+        path = _resolve_local_system_id(system_id, nil, report_network: true)
         return false unless path
 
         ext_dtd = XML::DTD._fast_new(@doc, name, external_id, system_id)
@@ -3378,7 +3392,11 @@ module Nokogiri
           pe_decl.content
         elsif pe_decl.system_id && !pe_decl.system_id.empty?
           base_hint = @ext_entity_bases ? @ext_entity_bases[active_key] : @dtd_base_dir
-          ext_path = _resolve_local_system_id(pe_decl.system_id, base_hint)
+          ext_path = _resolve_local_system_id(
+            pe_decl.system_id,
+            base_hint,
+            report_network: (@options & (OPT_DTDLOAD | OPT_DTDVALID | OPT_NOENT)) != 0,
+          )
           if ext_path
             pe_base = File.dirname(ext_path)
             read_xml_entity_file(ext_path)

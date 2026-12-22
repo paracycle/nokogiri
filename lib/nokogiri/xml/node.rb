@@ -1501,7 +1501,7 @@ module Nokogiri
         end
       end
 
-      def _copy_node_fast(level, target_doc, ns_map, has_dec)
+      def _copy_node_fast(level, target_doc, ns_map, has_dec, depth = 0)
         kc = self.class
         if XML::Text.equal?(kc)
           cstr = @content
@@ -1594,15 +1594,52 @@ module Nokogiri
 
           if level != 2
             c = @first_child
-            while c
-              copy._append_child_fast(c._copy_node_fast(level, target_doc, ns_map, has_dec))
-              c = c._next_sibling
+            if c
+              if depth >= 128
+                _copy_children_iterative(c, copy, target_doc, ns_map, has_dec)
+              else
+                next_depth = depth + 1
+                while c
+                  copy._append_child_fast(c._copy_node_fast(level, target_doc, ns_map, has_dec, next_depth))
+                  c = c._next_sibling
+                end
+              end
             end
           end
         end
 
         target_doc.decorate(copy) if has_dec
         copy
+      end
+
+      def _copy_children_iterative(first_child, root_copy, target_doc, ns_map, has_dec)
+        # Explicit stack of [next_orig_sibling, parent_copy, node_to_decorate_on_pop]
+        stack = []
+        cur = first_child
+        parent_copy = root_copy
+
+        while true
+          if cur
+            # Shallow copy (level 2 copies attrs & namespaces without recursing into children)
+            child_copy = cur._copy_node_fast(2, target_doc, ns_map, false, 0)
+            parent_copy._append_child_fast(child_copy)
+            fc = cur._first_child
+            if fc
+              stack.push([cur._next_sibling, parent_copy, child_copy])
+              cur = fc
+              parent_copy = child_copy
+            else
+              target_doc.decorate(child_copy) if has_dec
+              cur = cur._next_sibling
+            end
+          else
+            break if stack.empty?
+            nxt, prev_parent, finished_copy = stack.pop
+            target_doc.decorate(finished_copy) if has_dec
+            cur = nxt
+            parent_copy = prev_parent
+          end
+        end
       end
 
       protected
@@ -1805,7 +1842,12 @@ module Nokogiri
         Pure::BinaryBuffer.to_utf8_string(buf)
       end
 
-      def _collect_text_recursive(cur, buf)
+      def _collect_text_recursive(cur, buf, depth = 0)
+        if depth >= 128
+          _collect_text_iterative(cur, buf)
+          return
+        end
+        next_depth = depth + 1
         while cur
           kc = cur.class
           if XML::Text.equal?(kc)
@@ -1818,7 +1860,7 @@ module Nokogiri
                 s = fc._content
                 buf.append_as_bytes(s) if s
               else
-                _collect_text_recursive(fc, buf)
+                _collect_text_recursive(fc, buf, next_depth)
               end
             end
           else
@@ -1828,9 +1870,48 @@ module Nokogiri
               buf.append_as_bytes(s) if s
             end
             fc = cur._first_child
-            _collect_text_recursive(fc, buf) if fc
+            _collect_text_recursive(fc, buf, next_depth) if fc
           end
           cur = cur._next_sibling
+        end
+      end
+
+      def _collect_text_iterative(start, buf)
+        stop = start._parent
+        cur = start
+        while cur
+          kc = cur.class
+          if XML::Text.equal?(kc)
+            s = cur._content
+            buf.append_as_bytes(s) if s
+          elsif XML::Element.equal?(kc)
+            fc = cur._first_child
+            if fc
+              cur = fc
+              next
+            end
+          else
+            t = cur._node_type
+            if t == TEXT_NODE || t == CDATA_SECTION_NODE || t == ENTITY_REF_NODE
+              s = cur._content
+              buf.append_as_bytes(s) if s
+            end
+            fc = cur._first_child
+            if fc
+              cur = fc
+              next
+            end
+          end
+          while true
+            nxt = cur._next_sibling
+            if nxt
+              cur = nxt
+              break
+            end
+            par = cur._parent
+            return if par.nil? || par.equal?(stop)
+            cur = par
+          end
         end
       end
 

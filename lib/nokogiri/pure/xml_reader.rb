@@ -33,6 +33,9 @@ module Nokogiri
       STR_HASH_COMMENT = "#comment"
       STR_HASH_CDATA   = "#cdata-section"
 
+      MAX_DEPTH      = 256
+      MAX_DEPTH_HUGE = 2048
+
       # Shape-stable initialization: every single ivar initialized in fixed order!
       def _init_reader(source, mem_str, is_io, url, encoding, options_int)
         @source            = source
@@ -41,6 +44,7 @@ module Nokogiri
         @reported_encoding = @explicit_encoding
         @url               = url
         @options           = options_int
+        @max_depth         = (options_int & XML::ParseOptions::HUGE) != 0 ? MAX_DEPTH_HUGE : MAX_DEPTH
         @is_io             = is_io ? true : false
         @io                = is_io ? source : nil
         @io_eof            = !is_io
@@ -1229,6 +1233,9 @@ module Nokogiri
             raise_syntax_error("Extra content at the end of the document")
           end
           @has_root = true
+        elsif @elem_depth >= @max_depth
+          @pos = pos + 1
+          raise_syntax_error("Excessive depth in document: #{@max_depth}, use XML_PARSE_HUGE option", code: 114, domain: 1)
         end
 
         # Instant fast path for attribute-less start tags like <name>, <email>, <items>, <title>, <quantity> (~50% of all tags!)
@@ -2853,10 +2860,10 @@ module Nokogiri
         rel
       end
 
-      def raise_syntax_error(message)
+      def raise_syntax_error(message, code: nil, domain: nil)
         @state = 5
         @has_fatal_error = true
-        err = XML::SyntaxError.new(message, line: current_line, column: current_column, level: 3)
+        err = XML::SyntaxError.new(message, domain: domain, code: code, line: current_line, column: current_column, level: 3)
         errs = self.errors
         unless errs.is_a?(Array)
           raise TypeError, "wrong argument type #{errs.class} (expected Array)"
