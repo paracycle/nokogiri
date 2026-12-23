@@ -15,7 +15,7 @@ class PureLibxml2SubsystemsTest < Minitest::Test
     assert_in_delta(1230.0, doc.xpath("1.23e3"), 1e-9)
     assert_in_delta(0.00123, doc.xpath("1.23e-3"), 1e-12)
     # Older Ruby versions warn on the deliberate overflow/underflow in String#to_f.
-    _, warnings = capture_subprocess_io do
+    _, warnings = capture_io do
       assert_equal(Float::INFINITY, doc.xpath("1e2147483648"))
       assert_equal(Float::INFINITY, doc.xpath("1e18446744073709551616"))
       assert_equal(0.0, doc.xpath("1e-2147483649"))
