@@ -61,6 +61,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Set up Ruby & install dependencies (zero C extensions)
         uses: ruby/setup-ruby@v1
@@ -82,12 +84,14 @@ jobs:
       - name: Run upstream Minitest suite (except native memory accounting)
         run: |
           bundle exec ruby ${{ matrix.rubyopt }} -Ilib -Itest -e '
+            html5lib_fixtures = Dir.glob("test/html5lib-tests/tree-construction/*.dat").select { |f| File.file?(f) }.sort
+            abort("Missing pinned html5lib tree-construction fixtures under test/html5lib-tests/tree-construction/*.dat (expected checkout with submodules: recursive)") if html5lib_fixtures.empty?
             files = Dir.glob("test/**/test_*.rb").sort.reject do |f|
               # C extension allocation accounting does not apply to Ruby heap objects.
               f == "test/test_memory_usage.rb" || f.start_with?("test/pure/")
             end
             abort("No upstream test files found") if files.empty?
-            puts "Loading #{files.size} upstream Minitest files..."
+            puts "Loading #{files.size} upstream Minitest files (#{html5lib_fixtures.size} html5lib tree-construction fixtures)..."
             files.each { |f| require File.expand_path(f) }
           '
 
