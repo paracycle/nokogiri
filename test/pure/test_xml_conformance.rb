@@ -19,6 +19,11 @@ class PureXmlConformanceTest < Minitest::Test
     end
   end
 
+  def test_multibyte_numeric_character_references
+    doc = Nokogiri::XML('<r>a&#233;&#x20ac;&#x1f642;&#33;z</r>')
+    assert_equal("a\u00e9\u20ac\u{1f642}!z", doc.root.text)
+  end
+
   # --- 1. P0 Entity Recursion, Amplification, & External Entities ---
 
   def test_p0_circular_external_entity_does_not_stack_overflow

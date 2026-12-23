@@ -166,7 +166,8 @@ jobs:
                 mode_assertions = 0
 
                 pure_files.each do |file|
-                  cmd = [ruby_bin, *jit_flags, "-w", "-Ilib", "-Itest", *extra_args, file]
+                  # On stable Rubies the VM can announce Ractor as experimental. Keep all other -w diagnostics.
+                  cmd = [ruby_bin, *jit_flags, "-w", "-W:no-experimental", "-Ilib", "-Itest", *extra_args, file]
                   stdout, stderr, status = Open3.capture3(*cmd)
                   combined = "#{stdout}\n#{stderr}"
                   warns = stderr.lines.select { |l| l.include?(": warning:") && !l.include?("minitest") }
@@ -178,7 +179,7 @@ jobs:
                     mode_assertions += m[1].to_i
                     puts format("  [PASS] %-42s %3d runs, %5d assertions, %d warnings", file, m[0].to_i, m[1].to_i, warns.size)
                   else
-                    failures << "[#{mode}] #{file} (exit #{status.exitstatus}): #{combined.lines.last(10).join.strip}"
+                    failures << "[#{mode}] #{file} (exit #{status.exitstatus}):\n#{stdout.lines.last(16).join}#{stderr.lines.last(16).join}"
                     warn "  [FAIL] #{file} (exit #{status.exitstatus})"
                   end
                 end

@@ -318,7 +318,7 @@ class PureHtml5ConformanceTest < Minitest::Test
   def test_ractor_safety
     skip "Ractor not defined" unless defined?(Ractor)
 
-    result = Ractor.new do
+    ractor = Ractor.new do
       d1 = Nokogiri::HTML5.parse("\uFEFF<!DOCTYPE html><!--<!--><p>ok</p>", max_errors: -1)
       d2 = Nokogiri::HTML5.parse('<!DOCTYPE html PUBLIC ">x<a =><svg><![CDATA[' + "\u0000" + "]]></svg>", max_errors: -1)
       enc = Nokogiri::HTML4::EncodingReader.detect_encoding(("<!-- " + ("z" * 8200) + ' --><meta charset="iso-8859-2">').b)
@@ -329,7 +329,8 @@ class PureHtml5ConformanceTest < Minitest::Test
         d2.at_css("svg").text,
         enc,
       ]
-    end.value
+    end
+    result = ractor.respond_to?(:value) ? ractor.value : ractor.take
 
     assert_equal(0, result[0])
     assert_equal("ok", result[1])

@@ -17,7 +17,7 @@ XML and HTML4 SAX `parse_io` and `parse_file` read incremental chunks and emit c
 
 ## Verification
 
-- 6,794/6,795 runnable upstream tests (99.99%; one known native-only `ObjectSpace.memsize_of` assertion and 42 upstream skips). 189/189 local pure tests across 15 files (default and Ruby 3.2 `BinaryBuffer::Fallback`), plus 3/3 Ractor tests. 109 Ruby library files, 56,436 SLOC.
+- 6,794/6,795 runnable upstream tests (99.99%; one known native-only `ObjectSpace.memsize_of` assertion and 42 upstream skips). 190/190 local pure tests across 15 files (default and Ruby 3.2 `BinaryBuffer::Fallback`), plus 3/3 Ractor tests. 109 Ruby library files, 56,442 SLOC.
 - Native parity: WHATWG `html5lib-tests` **3,714/3,714**, `libxml2` 2.15.4 + `xmlconf` **4,117/4,184** (98.40%), and `libxslt` 1.1.45 **461/462** (99.78%; no crashes or timeouts).
 - 11/11 unmodified ecosystem suites with no pure regressions (9,570 runs), including Capybara 3.40.0 and Rails 8.1.4.1 ActiveSupport, ActionView and ActionText. The last 10,000-case differential fuzz run reported 0 high-priority divergences.
 - Pure/native throughput geomeans across 26 workloads: **2.0554× ZJIT** (26/26 at least as fast), **1.8444× YJIT** (24/26), and **0.3061× interpreter** (3/26). All 22 uncapped ZJIT probes recorded zero steady-state exits. Cold startup and major GC are slower, even though the sampled retained DOMs use less RSS. The throughput run shared a loaded 32-logical-CPU host; these ratios are not an idle-host guarantee.

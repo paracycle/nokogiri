@@ -254,7 +254,7 @@ class PureLoofahCompatTest < Minitest::Test
         d = PureLoofahCompatTest::DecoratedHtml4Document.parse("<p><span>ok</span></p>")
         [f1, f2, f3, f4, f5, d.at_css("span").respond_to?(:marked_node?)]
       end
-    end.map(&:value)
+    end.map { |ractor| ractor.respond_to?(:value) ? ractor.value : ractor.take }
 
     expected = [
       '<table title="1">foo</table>',

@@ -14,10 +14,14 @@ class PureLibxml2SubsystemsTest < Minitest::Test
     doc = Nokogiri::XML("<r/>")
     assert_in_delta(1230.0, doc.xpath("1.23e3"), 1e-9)
     assert_in_delta(0.00123, doc.xpath("1.23e-3"), 1e-12)
-    assert_equal(Float::INFINITY, doc.xpath("1e2147483648"))
-    assert_equal(Float::INFINITY, doc.xpath("1e18446744073709551616"))
-    assert_equal(0.0, doc.xpath("1e-2147483649"))
-    assert_equal(0.0, doc.xpath("1e-18446744073709551616"))
+    # Older Ruby versions warn on the deliberate overflow/underflow in String#to_f.
+    _, warnings = capture_subprocess_io do
+      assert_equal(Float::INFINITY, doc.xpath("1e2147483648"))
+      assert_equal(Float::INFINITY, doc.xpath("1e18446744073709551616"))
+      assert_equal(0.0, doc.xpath("1e-2147483649"))
+      assert_equal(0.0, doc.xpath("1e-18446744073709551616"))
+    end
+    assert_empty(warnings.lines.reject { |line| line.match?(/: warning: Float 1e-?\d[\d.]* out of range\s*\z/) })
   end
 
   def test_xpath_string_number_utf8_and_precision
@@ -480,7 +484,7 @@ class PureLibxml2SubsystemsTest < Minitest::Test
   def test_all_six_subsystems_are_ractor_safe
     skip("Ractor not available") unless defined?(Ractor)
 
-    result = Ractor.new do
+    ractor = Ractor.new do
       doc = Nokogiri::XML('<doc xmlns:ns="urn:test" xml:base="a/"><elem xml:base="b"/></doc>')
       x_sci = doc.xpath("1.23e3")
       x_str = doc.xpath("string(12345678901234567890)")
@@ -506,7 +510,8 @@ class PureLibxml2SubsystemsTest < Minitest::Test
         h4.at_css("script").children.first.cdata?,
         h4.at_css("p").text,
       ]
-    end.value
+    end
+    result = ractor.respond_to?(:value) ? ractor.value : ractor.take
 
     assert_equal([1230.0, "1.23456789012346e+19", "UTF-8", ["elem"], true, true, true, true, "\u0102"], result)
   end
@@ -528,14 +533,15 @@ class PureLibxml2SubsystemsTest < Minitest::Test
       xp = Nokogiri::CSS.xpath_for("div.foo > span")
       raise "xpath_for failed" unless xp == ["//div[contains(concat(' ',normalize-space(@class),' '),' foo ')]/span"]
 
-      ractor_res = Ractor.new do
+      ractor = Ractor.new do
         Nokogiri::CSS::SelectorCache["rk"] = "rv"
         got = Nokogiri::CSS::SelectorCache["rk"]
         Nokogiri::CSS::SelectorCache.clear_cache
         after = Nokogiri::CSS::SelectorCache["rk"]
         Nokogiri::CSS::SelectorCache.clear_cache(true)
         [got, after, Nokogiri::CSS.xpath_for("p > a")]
-      end.value
+      end
+      ractor_res = ractor.respond_to?(:value) ? ractor.value : ractor.take
       raise "ractor cache failed: \#{ractor_res.inspect}" unless ractor_res == ["rv", nil, ["//p/a"]]
 
       Nokogiri::CSS::SelectorCache.clear_cache(true)
@@ -543,7 +549,7 @@ class PureLibxml2SubsystemsTest < Minitest::Test
       print "OK"
     RUBY
 
-    out, err, status = Open3.capture3(RbConfig.ruby, "-w", "-I#{lib_dir}", "-e", script)
+    out, err, status = Open3.capture3(RbConfig.ruby, "-w", "-W:no-experimental", "-I#{lib_dir}", "-e", script)
     assert(status.success?, "Subprocess failed: stdout=#{out.inspect} stderr=#{err.inspect}")
     assert_equal("OK", out)
     assert_equal("", err, "Expected zero -w warnings, got: #{err}")

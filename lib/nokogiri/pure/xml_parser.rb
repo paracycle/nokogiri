@@ -53,6 +53,10 @@ module Nokogiri
       # Frozen ASCII single-character strings for zero-alloc 1-byte text/attr values ("1".."5", etc.)
       ASCII_CHARS = Array.new(128) { |i| -i.chr(Encoding::UTF_8) }.freeze
 
+      # Ruby 3.2 supports bytesplice but not its replacement-range arguments (added in 3.3).
+      BYTESPLICE_SOURCE_RANGE = !RUBY_VERSION.start_with?("3.2.")
+      private_constant :BYTESPLICE_SOURCE_RANGE
+
       # Per-Thread/Ractor bounded direct-mapped Fixnum-packed name & value interning caches.
       # Fetched ONCE per XmlParser#initialize (~8 ns/doc, 0 overhead in hot loops, 100% Thread- & Ractor-safe).
       class Cache
@@ -1391,7 +1395,11 @@ module Nokogiri
           cb.setbyte(3, 0x80 | (cp & 0x3F))
           clen = 4
         end
-        out.bytesplice(out_off, rlen, cb, 0, clen)
+        if BYTESPLICE_SOURCE_RANGE
+          out.bytesplice(out_off, rlen, cb, 0, clen)
+        else
+          out.bytesplice(out_off, rlen, cb.byteslice(0, clen))
+        end
         delta = rlen - clen
         switched ? -(delta + 1) : delta
       end
